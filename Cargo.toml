@@ -1,0 +1,52 @@
+[package]
+name = "side-channel-toolkit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Votura <contact@votura.io>"]
+license = "Apache-2.0"
+description = "Defences and checks against timing side channels in cryptographic code: Arm's data-independent timing for the length of a computation, and the hooks of a constant-time check under Valgrind"
+repository = "https://github.com/votura-io/side-channel-toolkit"
+documentation = "https://docs.rs/side-channel-toolkit"
+readme = "README.md"
+keywords = ["constant-time", "side-channel", "cryptography", "valgrind", "dit"]
+categories = ["cryptography", "development-tools::testing", "hardware-support", "no-std::no-alloc"]
+include = [
+    "/src",
+    "/examples",
+    "/tests",
+    "/scripts",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/SECURITY.md",
+]
+
+[dependencies]
+rayon = { version = "1.10", optional = true, default-features = false }
+
+[features]
+default = ["std"]
+# Detection of FEAT_DIT and FEAT_SB at run time (Linux, Android and Apple platforms). Without
+# it, `dit` knows only the features that the target guarantees at compile time.
+std = []
+# `dit::pool` and `dit::pool_builder`: rayon thread pools whose threads run with DIT set.
+rayon = ["std", "dep:rayon"]
+# The Valgrind client requests behind `ctgrind`, on x86-64 and AArch64. Without it the hooks
+# compile to nothing.
+ctgrind = []
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[[example]]
+name = "ctgrind_selftest"
+required-features = ["std"]
