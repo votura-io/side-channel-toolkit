@@ -7,13 +7,14 @@ Defences and checks against timing side channels, for cryptographic code in Rust
   parallel work with it.
 - [`ctgrind`]: the hooks of a constant-time check under Valgrind's Memcheck, which then reports
   every branch and every memory address that depends on data marked as secret.
+- [`wipe`]: wiping secrets from memory, by hand, on drop and on the stack.
 
-The crate is `no_std`, has no dependencies by default, and has `unsafe` code only for the
-instructions that set DIT and make Valgrind's requests.
+The crate is `no_std` and depends only on `zeroize` by default. Its `unsafe` code is the
+instructions that set DIT, Valgrind's requests and the volatile writes that wipe memory.
 
 ```toml
 [dependencies]
-side-channel-toolkit = "0.1"
+side-channel-toolkit = "0.1.1"
 ```
 
 ## Data-independent timing
@@ -116,6 +117,41 @@ Valgrind on x86-64 and arm64 Linux, in which Memcheck must report a branch and a
 depend on a secret, and a branch on a value marked after it was computed in a register, and
 nothing in the code that does not depend on a secret or decides on a declassified value.
 
+## Wiping secrets
+
+`wipe::wipe` overwrites bytes with zeros by volatile writes, which the compiler may neither
+remove nor move after a later access. `wipe::Secret` wraps a value that `zeroize` can wipe and
+wipes it when it is dropped, and `wipe::Scratch` (feature `alloc`) is a byte buffer wiped over
+its whole allocation when it is dropped. `wipe::wipe_stack` overwrites the stack below its
+caller's frame, where the functions that the caller called left copies of secrets that no type
+owns, such as the key schedule of a cipher.
+
+```rust
+use side_channel_toolkit::wipe::{self, Secret};
+
+fn derive(seed: &[u8; 32]) -> u8 {
+    let mut state = Secret::new(*seed);
+    state[0] ^= 0x5a;
+    state.iter().fold(0, |acc, &b| acc ^ b)
+    // `state` is wiped here, when it is dropped.
+}
+
+let mut seed = [7u8; 32];
+assert_eq!(derive(&seed), 0x5a);
+wipe::wipe(&mut seed);
+assert_eq!(seed, [0; 32]);
+wipe::wipe_stack_after::<4096>();
+```
+
+The functions wipe whenever they are called. What wipes by itself, the drops of `Secret` and
+`Scratch` and `wipe::wipe_stack_after`, does so only with the feature `zeroize`, on by default,
+so that a build can trade it for speed (`wipe::ENABLED`). Wiping is best effort: the compiler
+may copy a secret into registers and stack slots that no wiped object owns, a vector that grows
+leaves its old buffer to the allocator unwiped, and nothing here reaches pages swapped to disk or
+a core dump. This crate's tests check, with an allocator that inspects each freed block, that
+`Secret` and `Scratch` hand their memory back as zeros with the feature and untouched without
+it.
+
 ## Features
 
 | Feature | Default | Effect |
@@ -123,6 +159,8 @@ nothing in the code that does not depend on a secret or decides on a declassifie
 | `std` | yes | Detects DIT and the speculation barrier at run time. Without it, only the target's compile-time features count. |
 | `rayon` | no | `dit::pool` and `dit::pool_builder`. Implies `std`. |
 | `ctgrind` | no | The Valgrind client requests behind `ctgrind`, on x86-64 and AArch64. |
+| `alloc` | yes, through `std` | `wipe::Scratch`, `wipe::wipe_vec`, and the wiping of vectors by `zeroize`. |
+| `zeroize` | yes | What wipes by itself: the drops of `wipe::Secret` and `wipe::Scratch`, and `wipe::wipe_stack_after`. |
 
 ## Status
 
@@ -138,3 +176,4 @@ Copyright 2026 Votura. Licensed under the [Apache License, Version
 
 [`dit`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/dit/
 [`ctgrind`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/ctgrind/
+[`wipe`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/wipe/

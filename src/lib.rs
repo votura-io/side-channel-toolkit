@@ -4,5 +4,9 @@
 #[cfg(feature = "std")]
 extern crate std;
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 pub mod ctgrind;
 pub mod dit;
+pub mod wipe;

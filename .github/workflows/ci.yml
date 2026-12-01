@@ -58,6 +58,8 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
       - run: cargo test --locked
       - run: cargo test --locked --no-default-features
+      # Without `zeroize`: the drops of `wipe` leave memory as it was.
+      - run: cargo test --locked --no-default-features --features std
       - run: cargo test --locked --all-features
 
   no-std:

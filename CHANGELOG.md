@@ -3,6 +3,20 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [0.1.1] - 2026-12-01
+
+### Added
+
+- `wipe`: wiping secrets from memory. `wipe::wipe` overwrites bytes with zeros by volatile writes
+  of eight bytes where aligned, then a compiler fence. `wipe::wipe_vec` does the same to a
+  vector's whole allocation, spare capacity included, and `wipe::Scratch` is a byte buffer wiped
+  that way on drop (both with the feature `alloc`). `wipe::Secret` wipes any `zeroize::Zeroize`
+  value on drop. `wipe::wipe_stack` and `wipe::wipe_stack_after` overwrite the stack below the
+  caller's frame.
+- The features `zeroize` (on by default), for what wipes by itself (`wipe::ENABLED`), and
+  `alloc` (implied by `std`).
+- `zeroize` 1.9 as a dependency. The minimum supported Rust version stays 1.85.
+
 ## [0.1.0] - 2026-11-29
 
 First release.

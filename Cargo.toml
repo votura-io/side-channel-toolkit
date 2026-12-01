@@ -1,11 +1,11 @@
 [package]
 name = "side-channel-toolkit"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 authors = ["Votura <contact@votura.io>"]
 license = "Apache-2.0"
-description = "Defences and checks against timing side channels in cryptographic code: Arm's data-independent timing for the length of a computation, and the hooks of a constant-time check under Valgrind"
+description = "Defences and checks against side channels in cryptographic code: Arm's data-independent timing for the length of a computation, the hooks of a constant-time check under Valgrind, and the wiping of secrets from memory"
 repository = "https://github.com/votura-io/side-channel-toolkit"
 documentation = "https://docs.rs/side-channel-toolkit"
 readme = "README.md"
@@ -24,17 +24,24 @@ include = [
 
 [dependencies]
 rayon = { version = "1.10", optional = true, default-features = false }
+zeroize = { version = "1.9", default-features = false }
 
 [features]
-default = ["std"]
+default = ["std", "zeroize"]
 # Detection of FEAT_DIT and FEAT_SB at run time (Linux, Android and Apple platforms). Without
 # it, `dit` knows only the features that the target guarantees at compile time.
-std = []
+std = ["alloc"]
+# `wipe::Scratch` and `wipe::wipe_vec`, and the wiping of vectors by `zeroize`.
+alloc = ["zeroize/alloc"]
 # `dit::pool` and `dit::pool_builder`: rayon thread pools whose threads run with DIT set.
 rayon = ["std", "dep:rayon"]
 # The Valgrind client requests behind `ctgrind`, on x86-64 and AArch64. Without it the hooks
 # compile to nothing.
 ctgrind = []
+# What wipes by itself: the drops of `wipe::Scratch` and `wipe::Secret` and the calls of
+# `wipe::wipe_stack_after` (`wipe::ENABLED`). The other functions of `wipe` wipe whenever they are
+# called.
+zeroize = []
 
 [package.metadata.docs.rs]
 all-features = true
