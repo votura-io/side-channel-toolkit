@@ -3,6 +3,35 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- `ct`: constant-time selection, comparison and table lookup. `ct::Mask` is a secret condition,
+  all ones or all zeros where the compiler cannot see which. It comes from comparisons
+  (`Mask::eq`, `ne`, `lt`, `le`, `gt`, `ge`), from slices in Rust's order (`Mask::eq_slices`,
+  `lt_slices`, `le_slices`, `gt_slices`, `ge_slices`), from a raw condition by a named rule
+  (`Mask::nonzero`, `Mask::lsb`) or from a public `bool` (`Mask::from_bool`). It selects
+  (`select`), assigns and swaps (`assign`, `swap`, `assign_slice`, `swap_slices`), combines with
+  `&`, `|`, `^` and `!`, and becomes a `bool` only through `declassify`, which marks it as public
+  for `ctgrind` too. `ct::lookup` and `ct::lookup_into` read every entry of a table to fetch the
+  one at a secret index. The primitives take `u8` to `u128`, `i8` to `i128`, `usize` and `isize`
+  (the sealed trait `ct::Word`).
+- Inline assembly for `ct` on x86-64 (`neg`, `cmp`, `sbb`, `test`, `cmovnz`) and AArch64 (`cmp`,
+  `sbcs`, `csetm`, `tst`, `csel`) with the operands in registers, and a portable back end of mask
+  arithmetic behind `core::hint::black_box` elsewhere and under Miri. `--cfg
+  side_channel_toolkit_portable` selects the portable one on x86-64 and AArch64, and `ct::BACKEND`
+  names the back end of a build.
+- The features `subtle` and `ctutils`: conversions both ways between `ct::Mask` and their
+  `Choice`, where any value but 0 reads as true. ctutils needs Rust 1.87. The minimum supported
+  Rust version of the crate stays 1.85.
+- `ctgrind::error_count`: the number of errors that Valgrind's tool has recorded so far, so that a
+  check can tie each report to the code that caused it.
+- The self-test runs every primitive of `ct`, on every integer type, on secrets under Memcheck,
+  where it must report nothing, and a leaky twin of each, which it must report. CI runs it on
+  x86-64 and arm64 Linux with both back ends, runs the tests in release builds and on the portable
+  back end, and checks with cargo-semver-checks that the API of the last release still holds.
+
 ## [0.1.1] - 2026-12-01
 
 ### Added

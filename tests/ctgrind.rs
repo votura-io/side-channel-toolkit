@@ -26,6 +26,7 @@ fn the_hooks_leave_values_as_they_are() {
 #[test]
 fn outside_valgrind_the_requests_say_so() {
     assert!(!ctgrind::running_on_valgrind());
+    assert_eq!(ctgrind::error_count(), 0);
     assert_eq!(
         ctgrind::ENABLED,
         cfg!(all(

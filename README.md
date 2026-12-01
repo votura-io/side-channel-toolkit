@@ -2,6 +2,8 @@
 
 Defences and checks against timing side channels, for cryptographic code in Rust.
 
+- [`ct`]: constant-time selection, comparison and table lookup on a mask type that the compiler
+  cannot see into, in inline assembly on x86-64 and AArch64.
 - [`dit`]: Arm's data-independent timing (DIT) for the length of a computation. A guard sets
   it and restores it, a future wrapper sets it around every poll, and a rayon thread pool runs
   parallel work with it.
@@ -9,13 +11,55 @@ Defences and checks against timing side channels, for cryptographic code in Rust
   every branch and every memory address that depends on data marked as secret.
 - [`wipe`]: wiping secrets from memory, by hand, on drop and on the stack.
 
-The crate is `no_std` and depends only on `zeroize` by default. Its `unsafe` code is the
-instructions that set DIT, Valgrind's requests and the volatile writes that wipe memory.
+The crate is `no_std` and depends only on `zeroize` by default. Its `unsafe` code is the inline
+assembly of `ct`, the instructions that set DIT, Valgrind's requests and the volatile writes that
+wipe memory.
 
 ```toml
 [dependencies]
 side-channel-toolkit = "0.1.1"
 ```
+
+## Constant-time primitives
+
+A `ct::Mask` is a secret condition that the compiler cannot see. Comparisons make one, and it
+selects, assigns and swaps integers and slices without a branch or an address that depends on it.
+
+```rust
+use side_channel_toolkit::ct::{self, Mask};
+
+/// `a - q` if `a >= q`, else `a`, without a branch on `a`.
+fn reduce(a: u32, q: u32) -> u32 {
+    Mask::ge(a, q).select(a.wrapping_sub(q), a)
+}
+assert_eq!(reduce(12, 7), 5);
+
+// Every entry is read, and a mask keeps the one at the secret index.
+let table = [10u64, 20, 30, 40];
+assert_eq!(ct::lookup(&table, 2), 30);
+
+let tag = [7u8; 16];
+assert!(Mask::eq_slices(&tag, &[7u8; 16]).declassify());
+```
+
+The primitives take `u8` to `u128`, `i8` to `i128`, `usize` and `isize`. `Mask::eq`, `ne`, `lt`,
+`le`, `gt` and `ge` compare integers, signed ones as signed, and `Mask::eq_slices` and its kin
+compare slices in Rust's order. `Mask::nonzero` and `Mask::lsb` read a raw condition by a named
+rule, so that 2 counts as true everywhere. `select`, `assign` and `swap` act on a condition, as do
+`assign_slice` and `swap_slices` on slices, and `ct::lookup` and `ct::lookup_into` fetch the
+entry or the row at a secret index. A mask becomes a `bool` only through `Mask::declassify`, which
+also marks it public for `ctgrind`. With the features `subtle` and `ctutils`, it converts both ways
+to their `Choice` types, reading any value but 0 as true.
+
+On x86-64 and AArch64, each primitive ends in inline assembly with its operands in registers
+(`sbb` and `cmovnz`, `csetm` and `csel`), so the compiler can neither branch on the condition nor
+select between addresses. Elsewhere, and under Miri, the primitives are mask arithmetic behind
+`core::hint::black_box`, a best-effort barrier, and `ct::BACKEND` names the back end of a build.
+CI runs every primitive, on every integer type, on secrets under Valgrind's Memcheck on x86-64 and
+arm64 Linux, with both back ends. Memcheck must report nothing for the primitives, and it must
+report a leaky twin of each, a variable-time version of the same operation, which shows that it
+would see a leak there. Lengths of slices and tables are public. On AArch64 the timing of the
+instructions themselves is promised only with DIT, the next section.
 
 ## Data-independent timing
 
@@ -103,11 +147,12 @@ valgrind --error-exitcode=1 --track-origins=yes target/release/examples/my_check
 ```
 
 The check should assert `ctgrind::running_on_valgrind()`, so that a build without the requests
-fails instead of passing without checking anything. The hooks take a mutable reference, since
-through a shared one the compiler may keep using a copy of the value made before the hook,
-which the mark does not reach. They take only types whose bytes are all values
-(`ctgrind::Plain`): marking a vector or a reference would mark its pointer instead of the data,
-so it does not compile.
+fails instead of passing without checking anything. `ctgrind::error_count()` is the number of
+errors that Memcheck has recorded so far, so that a check can tie each report to the code that
+caused it without reading Valgrind's log. The hooks take a mutable reference, since through a
+shared one the compiler may keep using a copy of the value made before the hook, which the mark
+does not reach. They take only types whose bytes are all values (`ctgrind::Plain`): marking a
+vector or a reference would mark its pointer instead of the data, so it does not compile.
 
 Memcheck reports what the run executes. It does not report instructions whose time depends on
 their operands, such as division on most processors, code that the run does not reach, or
@@ -115,7 +160,8 @@ effects of the microarchitecture such as prefetchers. A run without reports is e
 the build and inputs that it ran, not a proof. This crate's own CI runs a self-test under
 Valgrind on x86-64 and arm64 Linux, in which Memcheck must report a branch and an address that
 depend on a secret, and a branch on a value marked after it was computed in a register, and
-nothing in the code that does not depend on a secret or decides on a declassified value.
+nothing in the code that does not depend on a secret or decides on a declassified value. The same
+self-test runs each primitive of `ct` and its leaky twin.
 
 ## Wiping secrets
 
@@ -161,12 +207,15 @@ it.
 | `ctgrind` | no | The Valgrind client requests behind `ctgrind`, on x86-64 and AArch64. |
 | `alloc` | yes, through `std` | `wipe::Scratch`, `wipe::wipe_vec`, and the wiping of vectors by `zeroize`. |
 | `zeroize` | yes | What wipes by itself: the drops of `wipe::Secret` and `wipe::Scratch`, and `wipe::wipe_stack_after`. |
+| `subtle` | no | Conversions between `ct::Mask` and `subtle::Choice`, both ways. |
+| `ctutils` | no | Conversions between `ct::Mask` and `ctutils::Choice`, both ways. Needs Rust 1.87. |
 
 ## Status
 
 Version 0.1, not audited. The API may change between minor versions before 1.0. The minimum
-supported Rust version is 1.85, and raising it is a minor change. Vulnerabilities are reported
-as [`SECURITY.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/SECURITY.md)
+supported Rust version is 1.85, and raising it is a minor change. The feature `ctutils` needs
+Rust 1.87. Vulnerabilities are reported as
+[`SECURITY.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/SECURITY.md)
 describes.
 
 ## License
@@ -174,6 +223,7 @@ describes.
 Copyright 2026 Votura. Licensed under the [Apache License, Version
 2.0](https://github.com/votura-io/side-channel-toolkit/blob/main/LICENSE).
 
+[`ct`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/ct/
 [`dit`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/dit/
 [`ctgrind`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/ctgrind/
 [`wipe`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/wipe/

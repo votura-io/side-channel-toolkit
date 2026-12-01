@@ -135,6 +135,18 @@ pub fn running_on_valgrind() -> bool {
     imp::running_on_valgrind()
 }
 
+/// The number of errors that Valgrind's tool has recorded in this run so far
+/// (`VALGRIND_COUNT_ERRORS`), 0 outside Valgrind and in a build where [`ENABLED`] does not hold.
+///
+/// A check can read it before and after the code under test, to tie each report to the code
+/// that caused it without reading Valgrind's log. Ask only whether the count grew across code that
+/// runs for the first time: whether a repeat of an error recorded before counts again is up to
+/// Valgrind.
+#[inline]
+pub fn error_count() -> usize {
+    imp::error_count()
+}
+
 #[cfg(all(
     feature = "ctgrind",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -144,6 +156,8 @@ mod imp {
 
     /// `VG_USERREQ__RUNNING_ON_VALGRIND` (`valgrind.h`).
     const RUNNING_ON_VALGRIND: usize = 0x1001;
+    /// `VG_USERREQ__COUNT_ERRORS` (`valgrind.h`).
+    const COUNT_ERRORS: usize = 0x1201;
     /// `VG_USERREQ__MAKE_MEM_UNDEFINED`, `VG_USERREQ_TOOL_BASE('M', 'C') + 1` (`memcheck.h`).
     pub(super) const MAKE_MEM_UNDEFINED: usize = 0x4d43_0001;
     /// `VG_USERREQ__MAKE_MEM_DEFINED`, `VG_USERREQ_TOOL_BASE('M', 'C') + 2`.
@@ -163,6 +177,12 @@ mod imp {
     #[inline]
     pub(super) fn running_on_valgrind() -> bool {
         client_request(0, RUNNING_ON_VALGRIND, 0, 0) != 0
+    }
+
+    #[inline]
+    pub(super) fn error_count() -> usize {
+        // `VALGRIND_COUNT_ERRORS` casts the result to `unsigned`.
+        client_request(0, COUNT_ERRORS, 0, 0) as u32 as usize
     }
 
     /// `VALGRIND_DO_CLIENT_REQUEST_EXPR` of `valgrind.h` on amd64: `default` outside Valgrind,
@@ -235,5 +255,10 @@ mod imp {
     #[inline(always)]
     pub(super) fn running_on_valgrind() -> bool {
         false
+    }
+
+    #[inline(always)]
+    pub(super) fn error_count() -> usize {
+        0
     }
 }

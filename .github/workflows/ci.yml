@@ -60,7 +60,18 @@ jobs:
       - run: cargo test --locked --no-default-features
       # Without `zeroize`: the drops of `wipe` leave memory as it was.
       - run: cargo test --locked --no-default-features --features std
+      # ctutils needs Rust 1.87, so 1.85 runs every feature but it.
       - run: cargo test --locked --all-features
+        if: matrix.toolchain != '1.85'
+      - run: cargo test --locked --features rayon,ctgrind,subtle
+        if: matrix.toolchain == '1.85'
+      # Optimized code, where the inline assembly of `ct` meets the register allocator, and the
+      # `subtle::Choice` of 2 that only a release build of subtle accepts.
+      - run: cargo test --locked --release --features subtle
+      # The portable back end of `ct`, on targets that have an assembly one.
+      - run: cargo test --locked --features subtle
+        env:
+          RUSTFLAGS: --cfg side_channel_toolkit_portable
 
   no-std:
     strategy:
@@ -76,6 +87,7 @@ jobs:
           targets: ${{ matrix.target }}
       - run: cargo build --locked --no-default-features --target ${{ matrix.target }}
       - run: cargo build --locked --no-default-features --features ctgrind --target ${{ matrix.target }}
+      - run: cargo build --locked --no-default-features --features subtle,ctutils --target ${{ matrix.target }}
 
   valgrind:
     strategy:
@@ -89,7 +101,12 @@ jobs:
         with:
           toolchain: stable
       - run: sudo apt-get update && sudo apt-get install -y valgrind
-      - run: cargo build --locked --release --features ctgrind --example ctgrind_selftest
+      - run: cargo build --locked --release --features ctgrind,subtle,ctutils --example ctgrind_selftest
+      - run: scripts/ctgrind-selftest.sh target/release/examples/ctgrind_selftest
+      # The same self-test on the portable back end of `ct`.
+      - run: cargo build --locked --release --features ctgrind,subtle,ctutils --example ctgrind_selftest
+        env:
+          RUSTFLAGS: --cfg side_channel_toolkit_portable
       - run: scripts/ctgrind-selftest.sh target/release/examples/ctgrind_selftest
 
   docs:
@@ -111,3 +128,10 @@ jobs:
         with:
           toolchain: stable
       - run: cargo package --locked
+
+  # A patch release must not break the API of the last release on crates.io.
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: obi1kenobi/cargo-semver-checks-action@v2

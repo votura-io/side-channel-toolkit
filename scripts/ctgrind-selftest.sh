@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Runs the self-test of the ctgrind hooks under Valgrind's Memcheck. The cases clean and
-# declassify must run without a report, the cases branch and register must be reported as a
-# conditional jump and the case address as an undefined address. Outside Valgrind the
-# self-test must refuse to run, so that a build without the client requests cannot pass.
+# Runs the self-test of the ctgrind hooks and of the primitives of ct under Valgrind's Memcheck.
+# The cases clean and declassify must run without a report, the cases branch and register must be
+# reported as a conditional jump and the case address as an undefined address. In ct-clean, every
+# primitive of ct runs on secrets and Memcheck must report nothing. In ct-leaky, a leaky twin of
+# each primitive runs, and each must be reported, which the self-test checks itself by counting
+# Memcheck's errors around each case. Outside Valgrind the self-test must refuse to run, so that a
+# build without the client requests cannot pass.
 #
 # Usage: scripts/ctgrind-selftest.sh target/release/examples/ctgrind_selftest
 
@@ -39,6 +42,25 @@ expect() {
 expect branch "Conditional jump or move depends on uninitialised value"
 expect address "Use of uninitialised value of size"
 expect register "Conditional jump or move depends on uninitialised value"
+
+if "${vg[@]}" "$bin" ct-clean >"$log" 2>&1; then
+    echo "ok: ct-clean runs without a report: $(grep -E '^clean:' "$log")"
+else
+    echo "FAIL: ct-clean was reported"
+    cat "$log"
+    status=1
+fi
+
+# Memcheck's exit status says nothing here, since every twin causes errors: the self-test's own
+# status tells whether each one did.
+if valgrind --tool=memcheck --leak-check=no "$bin" ct-leaky >"$log" 2>&1; then
+    echo "ok: ct-leaky reports every twin: $(grep -E '^leaky:' "$log")"
+else
+    echo "FAIL: ct-leaky, a twin was not reported or the run failed"
+    grep -E '^(FAIL|leaky:)' "$log"
+    tail -n 20 "$log"
+    status=1
+fi
 
 if "$bin" clean >/dev/null 2>&1; then
     echo "FAIL: the self-test ran outside Valgrind"

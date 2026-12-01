@@ -1,15 +1,18 @@
-//! The self-test of the `ctgrind` hooks, which `scripts/ctgrind-selftest.sh` runs under
-//! Valgrind's Memcheck: the cases `clean` and `declassify` must run without a report, and the
-//! cases `branch`, `address` and `register` must each be reported.
+//! The self-test of the `ctgrind` hooks and of the constant-time primitives of `ct`, which
+//! `scripts/ctgrind-selftest.sh` runs under Valgrind's Memcheck: the cases `clean` and
+//! `declassify` must run without a report, the cases `branch`, `address` and `register` must each
+//! be reported, and the cases `ct-clean` and `ct-leaky` check the primitives (`ct_cases`).
 //!
 //! ```text
-//! cargo build --release --features ctgrind --example ctgrind_selftest
+//! cargo build --release --features ctgrind,subtle,ctutils --example ctgrind_selftest
 //! scripts/ctgrind-selftest.sh target/release/examples/ctgrind_selftest
 //! ```
 
 use std::hint::black_box;
 
 use side_channel_toolkit::ctgrind;
+
+mod ct_cases;
 
 fn main() {
     let case = std::env::args().nth(1).unwrap_or_default();
@@ -29,8 +32,12 @@ fn main() {
         "branch" => branch(&key),
         "address" => address(&key),
         "register" => register(),
+        "ct-clean" => ct_cases::run(true),
+        "ct-leaky" => ct_cases::run(false),
         _ => {
-            eprintln!("usage: ctgrind_selftest clean|declassify|branch|address|register");
+            eprintln!(
+                "usage: ctgrind_selftest clean|declassify|branch|address|register|ct-clean|ct-leaky"
+            );
             std::process::exit(2);
         }
     }
