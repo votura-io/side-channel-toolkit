@@ -17,7 +17,7 @@ wipe memory.
 
 ```toml
 [dependencies]
-side-channel-toolkit = "0.1.1"
+side-channel-toolkit = "0.1.2"
 ```
 
 ## Constant-time primitives
