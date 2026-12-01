@@ -119,7 +119,8 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     env:
-      PROBES: target/release/examples/libasmcheck_probes.${{ runner.os == 'macOS' && 'dylib' || 'so' }}
+      # The runner context is not available here, the matrix is.
+      PROBES: target/release/examples/libasmcheck_probes.${{ matrix.os == 'macos-latest' && 'dylib' || 'so' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
