@@ -3,6 +3,27 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- `asmcheck` (feature `asmcheck`): a static check of the machine code of chosen functions, x86-64
+  and AArch64 in ELF and Mach-O files. It follows secrets through registers, flags and the stack on
+  every path to a fixed point, and follows direct calls and tail calls into other functions of a
+  linked file with the argument registers that hold a secret. It reports conditional branches on
+  secrets, memory accesses at secret addresses, divisions with secret operands, indirect jumps and
+  the calls that it cannot follow. A checked function takes public pointers and reads its secrets
+  through them. `asmcheck::check_object` checks the functions of a file whose symbol or demangled
+  name a predicate accepts, `asmcheck::check_code` the bytes of one function.
+- The binary `ct-asmcheck` (feature `asmcheck`): every function with a `--clean` prefix must have
+  no finding, every one with a `--leaky` prefix at least one.
+- The example `asmcheck_probes`, a `cdylib` of every primitive of `ct` on every integer type and of
+  functions with a planted leak: a branch, a loop and an early exit on a secret, a table indexed by
+  one, a division, a conditional move of an address followed by a load, and a branch in a callee.
+  CI checks it on x86-64 and arm64 Linux and on macOS, with both back ends of `ct`.
+- Dependencies of the feature `asmcheck`: object, iced-x86, yaxpeax-arm, yaxpeax-arch and
+  rustc-demangle. The minimum supported Rust version stays 1.85.
+
 ## [0.1.2] - 2026-12-01
 
 ### Added

@@ -1,0 +1,268 @@
+//! Functions for `ct-asmcheck`, built as a `cdylib`: every primitive of `ct` on every integer type,
+//! which must have no finding (`ct_probe_`), and functions with a leak planted, which must each have
+//! one (`ct_leaky_`). Each takes public pointers and reads its secrets through them, as the checker
+//! assumes.
+//!
+//! ```text
+//! cargo build --release --features asmcheck --bin ct-asmcheck --example asmcheck_probes
+//! target/release/ct-asmcheck target/release/examples/libasmcheck_probes.so \
+//!     --clean ct_probe_ --leaky ct_leaky_
+//! ```
+
+// The probes are exported by their symbol names, which say what each checks.
+#![allow(missing_docs, unreachable_pub)]
+
+use std::hint::black_box;
+
+use side_channel_toolkit::ct::{self, Mask};
+
+/// The probes of one integer type, in a module of their own, exported as `ct_probe_<op>_<type>`.
+macro_rules! probes {
+    ($($m:ident: $t:ident),* $(,)?) => {$(
+        mod $m {
+            use super::{Mask, ct};
+            type T = $t;
+            const ONE: T = 1;
+            const ZERO: T = 0;
+
+            #[unsafe(export_name = concat!("ct_probe_nonzero_", stringify!($t)))]
+            pub extern "C" fn nonzero(i: &[T; 1], o: &mut T) {
+                *o = Mask::nonzero(i[0]).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_lsb_", stringify!($t)))]
+            pub extern "C" fn lsb(i: &[T; 1], o: &mut T) {
+                *o = Mask::lsb(i[0]).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_eq_", stringify!($t)))]
+            pub extern "C" fn eq(i: &[T; 2], o: &mut T) {
+                *o = Mask::eq(i[0], i[1]).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_ne_", stringify!($t)))]
+            pub extern "C" fn ne(i: &[T; 2], o: &mut T) {
+                *o = Mask::ne(i[0], i[1]).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_lt_", stringify!($t)))]
+            pub extern "C" fn lt(i: &[T; 2], o: &mut T) {
+                *o = Mask::lt(i[0], i[1]).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_le_", stringify!($t)))]
+            pub extern "C" fn le(i: &[T; 2], o: &mut T) {
+                *o = Mask::le(i[0], i[1]).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_gt_", stringify!($t)))]
+            pub extern "C" fn gt(i: &[T; 2], o: &mut T) {
+                *o = Mask::gt(i[0], i[1]).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_ge_", stringify!($t)))]
+            pub extern "C" fn ge(i: &[T; 2], o: &mut T) {
+                *o = Mask::ge(i[0], i[1]).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_select_", stringify!($t)))]
+            pub extern "C" fn select(m: &Mask, i: &[T; 2], o: &mut T) {
+                *o = m.select(i[0], i[1]);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_assign_", stringify!($t)))]
+            pub extern "C" fn assign(m: &Mask, i: &[T; 1], o: &mut T) {
+                m.assign(o, i[0]);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_swap_", stringify!($t)))]
+            pub extern "C" fn swap(m: &Mask, a: &mut T, b: &mut T) {
+                m.swap(a, b);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_eq_slices_", stringify!($t)))]
+            pub extern "C" fn eq_slices(a: &[T; 33], b: &[T; 33], o: &mut T) {
+                *o = Mask::eq_slices(a, b).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_lt_slices_", stringify!($t)))]
+            pub extern "C" fn lt_slices(a: &[T; 33], b: &[T; 33], o: &mut T) {
+                *o = Mask::lt_slices(a, b).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_le_slices_", stringify!($t)))]
+            pub extern "C" fn le_slices(a: &[T; 33], b: &[T; 33], o: &mut T) {
+                *o = Mask::le_slices(a, b).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_gt_slices_", stringify!($t)))]
+            pub extern "C" fn gt_slices(a: &[T; 33], b: &[T; 33], o: &mut T) {
+                *o = Mask::gt_slices(a, b).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_ge_slices_", stringify!($t)))]
+            pub extern "C" fn ge_slices(a: &[T; 33], b: &[T; 33], o: &mut T) {
+                *o = Mask::ge_slices(a, b).select(ONE, ZERO);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_assign_slice_", stringify!($t)))]
+            pub extern "C" fn assign_slice(m: &Mask, src: &[T; 33], dst: &mut [T; 33]) {
+                m.assign_slice(dst, src);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_swap_slices_", stringify!($t)))]
+            pub extern "C" fn swap_slices(m: &Mask, a: &mut [T; 33], b: &mut [T; 33]) {
+                m.swap_slices(a, b);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_lookup_", stringify!($t)))]
+            pub extern "C" fn lookup(table: &[T; 37], index: &usize, o: &mut T) {
+                *o = ct::lookup(table, *index);
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_lookup_into_", stringify!($t)))]
+            pub extern "C" fn lookup_into(table: &[[T; 3]; 9], index: &usize, o: &mut [T; 3]) {
+                ct::lookup_into(table.as_flattened(), *index, o);
+            }
+        }
+    )*};
+}
+
+probes! {
+    m_u8: u8, m_u16: u16, m_u32: u32, m_u64: u64, m_u128: u128, m_usize: usize,
+    m_i8: i8, m_i16: i16, m_i32: i32, m_i64: i64, m_i128: i128, m_isize: isize,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_probe_from_bool(b: &bool, o: &mut u8) {
+    *o = Mask::from_bool(*b).select(1, 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_probe_combine(m: &[Mask; 2], o: &mut u32) {
+    *o = ((m[0] & m[1]) | (m[0] ^ !m[1])).select(7, 9);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_probe_lookup_long(table: &[u32; 300], index: &usize, o: &mut u32) {
+    *o = ct::lookup(table, *index);
+}
+
+/// A selection in a function that the probe calls, which the checker follows: no finding.
+#[inline(never)]
+fn select_through(x: &u64) -> u64 {
+    Mask::nonzero(*x).select(7, 9)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_probe_in_callee(i: &u64, o: &mut u64) {
+    *o = select_through(i);
+}
+
+/// A branch on a secret in a function that the probe calls, which the checker follows.
+#[inline(never)]
+fn branch_through(x: &u64) -> u64 {
+    if *x & 1 == 1 { black_box(7) } else { 9 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_in_callee(i: &u64, o: &mut u64) {
+    *o = branch_through(i);
+}
+
+/// A branch on a secret.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_branch(i: &[u64; 3], o: &mut u64) {
+    if i[0] & 1 == 1 {
+        *o = black_box(i[1]);
+    } else {
+        *o = i[2];
+    }
+}
+
+/// A loop as long as a secret.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_loop(i: &u8, o: &mut u64) {
+    let mut acc = 0u64;
+    for k in 0..(*i & 15) {
+        acc = black_box(acc + u64::from(k));
+    }
+    *o = acc;
+}
+
+/// A comparison that returns at the first difference. The side effect on the way out keeps the
+/// compiler from turning the loop into the branch-free comparison that it makes of `a == b` on
+/// short arrays.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_early_exit(a: &[u8; 64], b: &[u8; 64], o: &mut usize) {
+    for i in 0..64 {
+        if a[i] != b[i] {
+            *o = black_box(i);
+            return;
+        }
+    }
+    *o = 64;
+}
+
+/// A load at a secret index.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_index(table: &[u64; 16], index: &usize, o: &mut u64) {
+    *o = table[*index & 15];
+}
+
+/// A division by a secret.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_division(i: &[u64; 2], o: &mut u64) {
+    *o = i[0] / (i[1] | 1);
+}
+
+/// The sequence that rustc 1.100 made of a mask selection on x86-64, verbatim: a test of the
+/// secret's top bit, a conditional move of an address, and a load from it.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_cmov_address(secret: &u8, a: &u64, b: &u64, o: &mut u64) {
+    let value: u64;
+    // SAFETY: the block reads the byte at `secret` and the eight bytes at `a` or `b`, all valid for
+    // reads, and changes only the registers that it declares and the flags.
+    unsafe {
+        core::arch::asm!(
+            "mov dl, byte ptr [{secret}]",
+            "test dl, dl",
+            "cmovs rcx, rax",
+            "mov rax, qword ptr [rcx]",
+            secret = in(reg) secret,
+            inout("rax") a => value,
+            inout("rcx") b => _,
+            out("rdx") _,
+            options(nostack, readonly),
+        );
+    }
+    *o = value;
+}
+
+/// The AArch64 form of the same sequence: a test of the secret's top bit, a conditional select of
+/// an address, and a load from it.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_cmov_address(secret: &u8, a: &u64, b: &u64, o: &mut u64) {
+    let value: u64;
+    // SAFETY: the block reads the byte at `secret` and the eight bytes at `a` or `b`, all valid for
+    // reads, and changes only the registers that it declares and the flags. `t` and `p` are written
+    // before the inputs are all read, so they are `out`.
+    unsafe {
+        core::arch::asm!(
+            "ldrb {t:w}, [{secret}]",
+            "tst {t:w}, #0x80",
+            "csel {p}, {a}, {b}, ne",
+            "ldr {v}, [{p}]",
+            secret = in(reg) secret,
+            a = in(reg) a,
+            b = in(reg) b,
+            t = out(reg) _,
+            p = out(reg) _,
+            v = lateout(reg) value,
+            options(nostack, readonly),
+        );
+    }
+    *o = value;
+}

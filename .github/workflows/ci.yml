@@ -63,7 +63,7 @@ jobs:
       # ctutils needs Rust 1.87, so 1.85 runs every feature but it.
       - run: cargo test --locked --all-features
         if: matrix.toolchain != '1.85'
-      - run: cargo test --locked --features rayon,ctgrind,subtle
+      - run: cargo test --locked --features rayon,ctgrind,subtle,asmcheck
         if: matrix.toolchain == '1.85'
       # Optimized code, where the inline assembly of `ct` meets the register allocator, and the
       # `subtle::Choice` of 2 that only a release build of subtle accepts.
@@ -108,6 +108,30 @@ jobs:
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
       - run: scripts/ctgrind-selftest.sh target/release/examples/ctgrind_selftest
+
+  # The assembly checker on a probe of every primitive of `ct`, which must have no finding, and on
+  # probes with a planted leak, which must each have one, with both back ends, on x86-64 and arm64
+  # Linux and on macOS, whose Apple builds Memcheck cannot check.
+  asmcheck:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      PROBES: target/release/examples/libasmcheck_probes.${{ runner.os == 'macOS' && 'dylib' || 'so' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - run: cargo build --locked --release --features asmcheck --bin ct-asmcheck
+      - run: cargo build --locked --release --example asmcheck_probes
+      - run: target/release/ct-asmcheck "$PROBES" --clean ct_probe_ --leaky ct_leaky_
+      - run: cargo build --locked --release --example asmcheck_probes
+        env:
+          RUSTFLAGS: --cfg side_channel_toolkit_portable
+      - run: target/release/ct-asmcheck "$PROBES" --clean ct_probe_ --leaky ct_leaky_
 
   docs:
     runs-on: ubuntu-latest

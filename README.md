@@ -9,6 +9,8 @@ Defences and checks against timing side channels, for cryptographic code in Rust
   parallel work with it.
 - [`ctgrind`]: the hooks of a constant-time check under Valgrind's Memcheck, which then reports
   every branch and every memory address that depends on data marked as secret.
+- [`asmcheck`] (feature `asmcheck`): a static check of compiled x86-64 and AArch64 code for the
+  branches, memory addresses and divisions that depend on secrets, with the binary `ct-asmcheck`.
 - [`wipe`]: wiping secrets from memory, by hand, on drop and on the stack.
 
 The crate is `no_std` and depends only on `zeroize` by default. Its `unsafe` code is the inline
@@ -163,6 +165,29 @@ depend on a secret, and a branch on a value marked after it was computed in a re
 nothing in the code that does not depend on a secret or decides on a declassified value. The same
 self-test runs each primitive of `ct` and its leaky twin.
 
+## An assembly checker
+
+With the feature `asmcheck`, `ct-asmcheck` reads the machine code of chosen functions in an
+executable, a library or an object file, x86-64 or AArch64, ELF or Mach-O, and reports each
+conditional branch, memory access and division that depends on a secret. It follows secrets through
+registers, flags and the stack on every path, follows calls into other functions of the file, and
+counts as secret what a function loads through its arguments, which it takes as public pointers. It
+sees what the compiler made of the code: the conditional move of addresses that LLVM made of a mask
+selection, a branch for a fast path of a division, a table indexed by a secret.
+
+```text
+cargo install side-channel-toolkit --features asmcheck --bin ct-asmcheck
+ct-asmcheck target/release/libprobes.so --clean probe_ --leaky leaky_
+```
+
+Functions whose names start with a `--clean` prefix must have no finding, those with a `--leaky`
+prefix at least one, and the exit status says whether all are as expected. This crate's CI runs it
+on a probe of every primitive of `ct` on every integer type, with both back ends, on x86-64 and
+arm64 Linux and on macOS, whose Apple builds Memcheck cannot check, and on probes that plant a leak
+of each kind. The analysis knows nothing of declassification, sees no instruction whose time
+depends on its operands other than division, and takes memory outside the stack as secret as a
+whole: `asmcheck` documents its rules and limits.
+
 ## Wiping secrets
 
 `wipe::wipe` overwrites bytes with zeros by volatile writes, which the compiler may neither
@@ -209,6 +234,7 @@ it.
 | `zeroize` | yes | What wipes by itself: the drops of `wipe::Secret` and `wipe::Scratch`, and `wipe::wipe_stack_after`. |
 | `subtle` | no | Conversions between `ct::Mask` and `subtle::Choice`, both ways. |
 | `ctutils` | no | Conversions between `ct::Mask` and `ctutils::Choice`, both ways. Needs Rust 1.87. |
+| `asmcheck` | no | `asmcheck` and the binary `ct-asmcheck`. Implies `std`. |
 
 ## Status
 
@@ -226,4 +252,5 @@ Copyright 2026 Votura. Licensed under the [Apache License, Version
 [`ct`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/ct/
 [`dit`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/dit/
 [`ctgrind`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/ctgrind/
+[`asmcheck`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/asmcheck/
 [`wipe`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/wipe/
