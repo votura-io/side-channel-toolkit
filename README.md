@@ -11,11 +11,13 @@ Defences and checks against timing side channels, for cryptographic code in Rust
   every branch and every memory address that depends on data marked as secret.
 - [`asmcheck`] (feature `asmcheck`): a static check of compiled x86-64 and AArch64 code for the
   branches, memory addresses and divisions that depend on secrets, with the binary `ct-asmcheck`.
+- [`timing`] (feature `timing`): timing tests in the manner of dudect, with cropping, a
+  second-order test and cycle counters, that report the smallest leak they could have missed.
 - [`wipe`]: wiping secrets from memory, by hand, on drop and on the stack.
 
 The crate is `no_std` and depends only on `zeroize` by default. Its `unsafe` code is the inline
-assembly of `ct`, the instructions that set DIT, Valgrind's requests and the volatile writes that
-wipe memory.
+assembly of `ct`, the instructions that set DIT, Valgrind's requests, the volatile writes that
+wipe memory, and the reading of the processor's counters in `timing`.
 
 ```toml
 [dependencies]
@@ -188,6 +190,83 @@ of each kind. The analysis knows nothing of declassification, sees no instructio
 depends on its operands other than division, and takes memory outside the stack as secret as a
 whole: `asmcheck` documents its rules and limits.
 
+## Timing tests
+
+With the feature `timing`, `timing::Test` runs dudect's test on an operation: a fixed input
+against random ones, in a random order, in batches of calls with an input of its own for each.
+Welch's t-test compares the two classes on every measurement and on those at or below 20
+percentiles of a warm-up run, in the mean and in the spread (the second order). The report gives
+the measurements, the difference of the means with its 95 % interval, and the smallest difference
+that the run would have found, never a bare pass. The clock is the thread's cycles where Linux
+lets the program count them, otherwise the processor's counter.
+
+```rust,ignore
+use side_channel_toolkit::{ct::Mask, timing::Test};
+
+let secret = [0x5au8; 32];
+let report = Test::new("eq_slices, 32 bytes")
+    .run(
+        secret,
+        |rng| {
+            let mut guess = [0u8; 32];
+            rng.fill(&mut guess);
+            guess
+        },
+        |guess| {
+            let _ = core::hint::black_box(Mask::eq_slices(&secret, guess));
+        },
+    )
+    .expect("a clock");
+println!("{report}");
+```
+
+Every input is made by the same code whatever its class, and both classes run the same code on
+inputs in the same buffer: on an Apple M4, inputs equal in every byte but made by two different
+paths of the code that prepared them differed in time by about 4 %, and a control that gives both
+classes the fixed input catches a test that treats its classes differently. The example
+`timing_selftest` times the primitives of `ct`, four functions with a planted leak, and such a
+control for each:
+
+```text
+cargo run --release --features timing --example timing_selftest
+```
+
+Measured on 2 December 2026 (rustc 1.100, release build, the default clock, a million
+measurements per test): an Apple M4 with DIT set, where the counter counts nanoseconds in steps of
+about 42, and an AMD EPYC 7003 (Zen 3) virtual machine on a shared host under heavy load, pinned to
+one core, where it counts the ticks of the time stamp counter. The table gives the largest |t| of
+each test and, for the primitives, the smallest difference of the means per call that the run
+would have found.
+
+| Target | M4: \|t\| | M4: detectable | EPYC: \|t\| | EPYC: detectable |
+|---|---|---|---|---|
+| `Mask::eq_slices`, 64 bytes | 1.59 | 0.0028 ns | 1.89 | 0.027 ticks |
+| `Mask::lt_slices`, 64 bytes | 2.64 | 0.039 ns | 2.91 | 0.52 ticks |
+| `Mask::eq` and `select`, `u8` | 2.76 | 0.0014 ns | 1.79 | 0.020 ticks |
+| `Mask::lt` and `select`, `u64` | 1.22 | 0.0012 ns | 1.98 | 0.012 ticks |
+| `Mask::nonzero` and `select`, `u128` | 1.47 | 0.0013 ns | 1.96 | 0.015 ticks |
+| `Mask::swap_slices`, 64 bytes | **34.29** | 0.052 ns | 1.35 | 1.1 ticks |
+| `lookup`, 256 entries | 1.27 | 0.17 ns | 2.10 | 1.5 ticks |
+| `lookup_into`, 64 rows | 1.93 | 0.096 ns | 1.05 | 0.75 ticks |
+| leaky: comparison that stops early | 58,569 | | 135,414 | |
+| leaky: load at a secret index | 4,203 | | 8,189 | |
+| leaky: branch on a secret | 9,186 | | 22,159 | |
+| leaky: division by a secret | 117 | | 3,440 | |
+| the 12 controls | at most 3.43, one 4.85 | | at most 3.05 | |
+
+On the EPYC every test behaves as expected. On the M4, `swap_slices` shows a difference in the
+spread of its time (the second order). It stays when both classes swap, with conditions of 1
+against random odd numbers, which give the same mask, the same flags and the same instructions:
+the time depends on the value of the condition byte that is loaded, not on the code of `ct`. It is
+stronger with DIT set (|t| 44) than without (13) and absent on the efficiency cores (1.0). Its
+cause is not known, a load value predictor is one candidate. The portable back end of `ct`, which
+passes values through memory behind `black_box`, shows a larger effect on the M4:
+`Mask::eq` and `select` on `u8` gave |t| 138 to 184 at 100,000 measurements, equal inputs about
+6 % slower, where the assembly back end keeps the values in registers and shows nothing. On the
+EPYC the portable back end passes every test too. Of 105 controls in these runs, on both
+machines and both back ends, at 100,000 and a million measurements, one went beyond the threshold,
+at 4.85: repeat a test that lands just beyond 4.5, and read one far beyond it as a leak.
+
 ## Wiping secrets
 
 `wipe::wipe` overwrites bytes with zeros by volatile writes, which the compiler may neither
@@ -235,6 +314,7 @@ it.
 | `subtle` | no | Conversions between `ct::Mask` and `subtle::Choice`, both ways. |
 | `ctutils` | no | Conversions between `ct::Mask` and `ctutils::Choice`, both ways. Needs Rust 1.87. |
 | `asmcheck` | no | `asmcheck` and the binary `ct-asmcheck`. Implies `std`. |
+| `timing` | no | `timing` and the example `timing_selftest`. Implies `std`, adds libc on Linux. |
 
 ## Status
 
@@ -253,4 +333,5 @@ Copyright 2026 Votura. Licensed under the [Apache License, Version
 [`dit`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/dit/
 [`ctgrind`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/ctgrind/
 [`asmcheck`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/asmcheck/
+[`timing`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/timing/
 [`wipe`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/wipe/

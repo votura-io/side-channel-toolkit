@@ -63,7 +63,7 @@ jobs:
       # ctutils needs Rust 1.87, so 1.85 runs every feature but it.
       - run: cargo test --locked --all-features
         if: matrix.toolchain != '1.85'
-      - run: cargo test --locked --features rayon,ctgrind,subtle,asmcheck
+      - run: cargo test --locked --features rayon,ctgrind,subtle,asmcheck,timing
         if: matrix.toolchain == '1.85'
       # Optimized code, where the inline assembly of `ct` meets the register allocator, and the
       # `subtle::Choice` of 2 that only a release build of subtle accepts.
@@ -133,6 +133,24 @@ jobs:
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
       - run: target/release/ct-asmcheck "$PROBES" --clean ct_probe_ --leaky ct_leaky_
+
+  timing:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      # Shared runners are noisy, which hides small leaks but cannot make a constant-time
+      # primitive fail, since both classes of a test share the noise.
+      - run: cargo run --locked --release --features timing --example timing_selftest
+      - run: cargo run --locked --release --features timing --example timing_selftest
+        env:
+          RUSTFLAGS: --cfg side_channel_toolkit_portable
 
   docs:
     runs-on: ubuntu-latest

@@ -12,4 +12,6 @@ pub mod asmcheck;
 pub mod ct;
 pub mod ctgrind;
 pub mod dit;
+#[cfg(feature = "timing")]
+pub mod timing;
 pub mod wipe;

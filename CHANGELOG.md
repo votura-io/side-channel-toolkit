@@ -3,6 +3,26 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- `timing` (feature `timing`): timing tests in the manner of dudect. `timing::Test` times an
+  operation on a fixed input and on random ones in a random order, after a warm-up, in batches
+  of calls with an input of its own for each call. Every input of either class is made by the
+  same code, so that the classes differ only in their data. Welch's t-test runs on the
+  measurements and on their squared distances from the mean of their class (the second order),
+  uncropped and cropped at 20 percentiles of the warm-up, with dudect's threshold of 4.5.
+  `timing::Report` gives the measurements, the means per call, their difference with its 95 %
+  interval and the smallest difference that the run would have found. The clocks are `Instant`,
+  the processor's counter (`rdtsc` on x86-64, `cntvct_el0` on AArch64) and, on Linux, the cycles
+  of the thread in user space through `perf_event_open`. `timing::analyze` takes measurements
+  made another way.
+- The example `timing_selftest`: every primitive of `ct` that it times must show no leak, a
+  comparison that stops early, a load at a secret index, a branch and a division on a secret must
+  show one, and every target must show none when both classes get the fixed input.
+- Dependency of the feature `timing`: libc, on Linux only.
+
 ## [0.1.3] - 2026-12-02
 
 ### Added
