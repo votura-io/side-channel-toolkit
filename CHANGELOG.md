@@ -8,20 +8,33 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 ### Added
 
 - `timing` (feature `timing`): timing tests in the manner of dudect. `timing::Test` times an
-  operation on a fixed input and on random ones in a random order, after a warm-up, in batches
-  of calls with an input of its own for each call. Every input of either class is made by the
-  same code, so that the classes differ only in their data. Welch's t-test runs on the
-  measurements and on their squared distances from the mean of their class (the second order),
-  uncropped and cropped at 20 percentiles of the warm-up, with dudect's threshold of 4.5.
-  `timing::Report` gives the measurements, the means per call, their difference with its 95 %
-  interval and the smallest difference that the run would have found. The clocks are `Instant`,
-  the processor's counter (`rdtsc` on x86-64, `cntvct_el0` on AArch64) and, on Linux, the cycles
-  of the thread in user space through `perf_event_open`. `timing::analyze` takes measurements
-  made another way.
+  operation on inputs of a fixed class and a random one in a random order, after a warm-up, in
+  batches of calls with an input of its own for each call. Each class draws its inputs from a
+  generator of its own, and every input asks both generators, so that the classes differ only in
+  their data. Welch's t-test runs on the measurements and on their squared distances from the
+  mean of their class (the second order), uncropped and cropped at 20 percentiles of the warm-up,
+  with dudect's threshold of 4.5. `timing::Report` gives the measurements, the means per call,
+  their difference with its 95 % interval and the smallest difference that the run would have
+  found. The clocks are `Instant`, the processor's counter (`rdtsc` on x86-64, `cntvct_el0` on
+  AArch64) and, on Linux, the cycles of the thread in user space through `perf_event_open`.
+  `timing::analyze` takes measurements made another way.
 - The example `timing_selftest`: every primitive of `ct` that it times must show no leak, a
   comparison that stops early, a load at a secret index, a branch and a division on a secret must
-  show one, and every target must show none when both classes get the fixed input.
+  show one, and every target must show none when both classes get the fixed input. Secrets that
+  fit in a register enter in two random shares.
+- The example `timing_repeated_values`, which shows a property of the Apple M4: a loaded value
+  that the program computes with takes a time that depends on whether it repeats.
 - Dependency of the feature `timing`: libc, on Linux only.
+
+### Changed
+
+- The portable back end of `ct` keeps its intermediate values in registers, behind an empty
+  assembly block, where stable Rust has inline assembly for the target (x86, x86-64, Arm, AArch64,
+  RISC-V and LoongArch), and uses `core::hint::black_box` only elsewhere and under Miri.
+  `black_box` stores a value and reads it back, and on the Apple M4 the portable `Mask::eq` then
+  took longer for a fixed secret than for random ones, even with DIT set (|t| 138 to 184 in
+  `timing_selftest`), which it no longer does. In the scalar primitives compiled for riscv32imc,
+  the accesses to the stack fell from 238 to 2.
 
 ## [0.1.3] - 2026-12-02
 

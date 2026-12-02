@@ -57,8 +57,10 @@ to their `Choice` types, reading any value but 0 as true.
 
 On x86-64 and AArch64, each primitive ends in inline assembly with its operands in registers
 (`sbb` and `cmovnz`, `csetm` and `csel`), so the compiler can neither branch on the condition nor
-select between addresses. Elsewhere, and under Miri, the primitives are mask arithmetic behind
-`core::hint::black_box`, a best-effort barrier, and `ct::BACKEND` names the back end of a build.
+select between addresses. Elsewhere the primitives are mask arithmetic behind a best-effort
+barrier: an empty assembly block that keeps each value in its register where stable Rust has
+inline assembly for the target, `core::hint::black_box` elsewhere and under Miri. `ct::BACKEND`
+names the back end of a build.
 CI runs every primitive, on every integer type, on secrets under Valgrind's Memcheck on x86-64 and
 arm64 Linux, with both back ends. Memcheck must report nothing for the primitives, and it must
 report a leaky twin of each, a variable-time version of the same operation, which shows that it
@@ -206,7 +208,7 @@ use side_channel_toolkit::{ct::Mask, timing::Test};
 let secret = [0x5au8; 32];
 let report = Test::new("eq_slices, 32 bytes")
     .run(
-        secret,
+        |_| secret,
         |rng| {
             let mut guess = [0u8; 32];
             rng.fill(&mut guess);
@@ -231,41 +233,49 @@ control for each:
 cargo run --release --features timing --example timing_selftest
 ```
 
-Measured on 2 December 2026 (rustc 1.100, release build, the default clock, a million
-measurements per test): an Apple M4 with DIT set, where the counter counts nanoseconds in steps of
-about 42, and an AMD EPYC 7003 (Zen 3) virtual machine on a shared host under heavy load, pinned to
-one core, where it counts the ticks of the time stamp counter. The table gives the largest |t| of
-each test and, for the primitives, the smallest difference of the means per call that the run
-would have found.
+Measured on 2 December 2026 (rustc 1.100, release build, a million measurements per test, the
+default clock): an Apple M4 with DIT set, in desktop use (load average about 4), where the counter
+counts nanoseconds in steps of about 42, and an AMD EPYC 7003 (Zen 3) virtual machine on a shared
+host under heavy load (load average 122 to 220 on 128 vCPUs), pinned to one core, where it counts
+the ticks of the time stamp counter. The table gives the largest |t| of each test and, for the
+primitives, the smallest difference of the means per call that the run would have found.
 
 | Target | M4: \|t\| | M4: detectable | EPYC: \|t\| | EPYC: detectable |
 |---|---|---|---|---|
-| `Mask::eq_slices`, 64 bytes | 1.59 | 0.0028 ns | 1.89 | 0.027 ticks |
-| `Mask::lt_slices`, 64 bytes | 2.64 | 0.039 ns | 2.91 | 0.52 ticks |
-| `Mask::eq` and `select`, `u8` | 2.76 | 0.0014 ns | 1.79 | 0.020 ticks |
-| `Mask::lt` and `select`, `u64` | 1.22 | 0.0012 ns | 1.98 | 0.012 ticks |
-| `Mask::nonzero` and `select`, `u128` | 1.47 | 0.0013 ns | 1.96 | 0.015 ticks |
-| `Mask::swap_slices`, 64 bytes | **34.29** | 0.052 ns | 1.35 | 1.1 ticks |
-| `lookup`, 256 entries | 1.27 | 0.17 ns | 2.10 | 1.5 ticks |
-| `lookup_into`, 64 rows | 1.93 | 0.096 ns | 1.05 | 0.75 ticks |
-| leaky: comparison that stops early | 58,569 | | 135,414 | |
-| leaky: load at a secret index | 4,203 | | 8,189 | |
-| leaky: branch on a secret | 9,186 | | 22,159 | |
-| leaky: division by a secret | 117 | | 3,440 | |
-| the 12 controls | at most 3.43, one 4.85 | | at most 3.05 | |
+| `Mask::eq_slices`, 64 bytes | 2.05 | 0.24 ns | 3.06 | 0.024 ticks |
+| `Mask::lt_slices`, 64 bytes | 1.60 | 1.8 ns | 1.22 | 0.68 ticks |
+| `Mask::eq` and `select`, `u8` | 2.80 | 0.075 ns | 2.90 | 0.016 ticks |
+| `Mask::lt` and `select`, `u64` | 2.33 | 0.064 ns | 1.34 | 0.016 ticks |
+| `Mask::nonzero` and `select`, `u128` | 1.48 | 0.043 ns | 2.04 | 0.015 ticks |
+| `Mask::swap_slices`, 64 bytes | 2.22 | 1.5 ns | 1.71 | 0.98 ticks |
+| `lookup`, 256 entries | 3.09 | 14 ns | 1.90 | 1.6 ticks |
+| `lookup_into`, 64 rows | 1.93 | 4.2 ns | 1.58 | 0.79 ticks |
+| leaky: comparison that stops early | 23,003 | | 92,117 | |
+| leaky: load at a secret index | 2,891 | | 2,529 | |
+| leaky: branch on a secret | 19,933 | | 14,921 | |
+| leaky: division by a secret | 88 | | 575 | |
+| the 12 controls | at most 2.67 | | at most 2.95 | |
 
-On the EPYC every test behaves as expected. On the M4, `swap_slices` shows a difference in the
-spread of its time (the second order). It stays when both classes swap, with conditions of 1
-against random odd numbers, which give the same mask, the same flags and the same instructions:
-the time depends on the value of the condition byte that is loaded, not on the code of `ct`. It is
-stronger with DIT set (|t| 44) than without (13) and absent on the efficiency cores (1.0). Its
-cause is not known, a load value predictor is one candidate. The portable back end of `ct`, which
-passes values through memory behind `black_box`, shows a larger effect on the M4:
-`Mask::eq` and `select` on `u8` gave |t| 138 to 184 at 100,000 measurements, equal inputs about
-6 % slower, where the assembly back end keeps the values in registers and shows nothing. On the
-EPYC the portable back end passes every test too. Of 105 controls in these runs, on both
-machines and both back ends, at 100,000 and a million measurements, one went beyond the threshold,
-at 4.85: repeat a test that lands just beyond 4.5, and read one far beyond it as a leak.
+Every test behaves as expected on both machines, and did so too with the portable back end on
+both, with the cycle counter on the EPYC (as root, 100,000 measurements) and without DIT on the M4
+(100,000). Of 261 controls in the runs of that day, one went beyond the threshold, at 4.85: repeat
+a test that lands just beyond 4.5, and read one far beyond it as a leak.
+
+On the M4, a value that a program loads and then computes with takes a time that depends on
+whether it repeats from one call to the next, which a fixed class turns into a difference between
+the classes. `timing_repeated_values` swaps two arrays on a condition of 1 against 1 or 3, the same
+mask in both classes, so that only the repetition differs. Without DIT it showed |t| 15 to 44 for
+the condition loaded as it is and 37 to 38 through `black_box` (300,000 measurements, two runs).
+With DIT it showed nothing at 300,000, and at a million only the condition that went through
+memory and back (|t| 6.3). With the condition in two fresh random shares, recombined in a register,
+it showed nothing, and the EPYC showed nothing at all. A load value predictor is a likely cause,
+not checked here. So `timing_selftest` gives every secret that fits in a register in two shares,
+and the portable back end of `ct` keeps its values in registers: through `black_box` its
+`Mask::eq` had taken longer for a fixed secret on the M4 (|t| 138 to 184).
+
+```text
+cargo run --release --features timing --example timing_repeated_values -- [--no-dit]
+```
 
 ## Wiping secrets
 

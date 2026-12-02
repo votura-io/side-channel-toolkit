@@ -86,6 +86,10 @@ name = "timing_selftest"
 required-features = ["timing"]
 
 [[example]]
+name = "timing_repeated_values"
+required-features = ["timing"]
+
+[[example]]
 name = "asmcheck_probes"
 crate-type = ["cdylib"]
 required-features = ["std"]

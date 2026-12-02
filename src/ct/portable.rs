@@ -1,29 +1,112 @@
-//! The portable back end: mask arithmetic whose intermediate values pass through
-//! `core::hint::black_box`, which hides them from the optimizer on a best-effort basis.
+//! The portable back end: mask arithmetic whose intermediate values pass through an optimization
+//! barrier, which hides them from the optimizer on a best-effort basis.
 //!
 //! The barriers sit where an optimizer would otherwise recognize the arithmetic: the top bit that
 //! a comparison leaves, which it could rewrite as a comparison and materialize with a branch on
 //! some targets, and the mask itself, which it could turn into a branch or a load from a selected
 //! address once it knows that the mask is 0 or all ones.
-
-use core::hint::black_box;
+//!
+//! Where stable Rust has inline assembly for the target, a barrier is an empty assembly block that
+//! takes the value in a register and gives it back there, so that the value never goes to memory.
+//! Elsewhere, and under Miri, it is `core::hint::black_box`, which stores the value and reads it
+//! back. With `black_box`, `Mask::eq` took longer on the Apple M4 for a fixed secret than for
+//! random ones, even with DIT set (`timing`), so the values stay in registers where they can.
 
 #[cfg_attr(test, allow(dead_code))]
 pub(super) const NAME: &str = "portable";
 
+#[cfg(all(
+    not(miri),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+    )
+))]
+mod hide {
+    /// Hides a word from the optimizer without moving it out of its register.
+    #[inline(always)]
+    pub(super) fn usize(mut x: usize) -> usize {
+        // SAFETY: the block holds no instruction, only a comment that names the register, and
+        // leaves the register, memory, the stack and the flags as they were.
+        unsafe {
+            core::arch::asm!(
+                "/* {0} */",
+                inout(reg) x,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        x
+    }
+
+    /// A 32-bit word, in a register as wide as `usize`.
+    #[inline(always)]
+    pub(super) fn u32(x: u32) -> u32 {
+        usize(x as usize) as u32
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[inline(always)]
+    pub(super) fn u64(x: u64) -> u64 {
+        usize(x as usize) as u64
+    }
+
+    /// A 64-bit word on a target with 32-bit registers: each half in a register of its own.
+    #[cfg(not(target_pointer_width = "64"))]
+    #[inline(always)]
+    pub(super) fn u64(x: u64) -> u64 {
+        (u64::from(u32((x >> 32) as u32)) << 32) | u64::from(u32(x as u32))
+    }
+}
+
+#[cfg(not(all(
+    not(miri),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+    )
+)))]
+mod hide {
+    use core::hint::black_box;
+
+    #[inline(always)]
+    pub(super) fn u32(x: u32) -> u32 {
+        black_box(x)
+    }
+
+    #[inline(always)]
+    pub(super) fn u64(x: u64) -> u64 {
+        black_box(x)
+    }
+
+    #[inline(always)]
+    pub(super) fn usize(x: usize) -> usize {
+        black_box(x)
+    }
+}
+
 /// The mask of a bit that is 0 or 1, hidden from the optimizer.
 #[inline(always)]
 fn mask(bit: usize) -> usize {
-    black_box(bit.wrapping_neg())
+    hide::usize(bit.wrapping_neg())
 }
 
 macro_rules! portable {
-    ($($t:ty, $signed:ty, $nonzero:ident, $lt:ident, $select:ident;)*) => {$(
+    ($($t:ty, $signed:ty, $hide:ident, $nonzero:ident, $lt:ident, $select:ident;)*) => {$(
         /// All ones if `x` is not zero, else zero: the top bit of `x | -x` is set exactly when `x`
         /// is not zero.
         #[inline(always)]
         pub(super) fn $nonzero(x: $t) -> usize {
-            let top = black_box(x | x.wrapping_neg());
+            let top = hide::$hide(x | x.wrapping_neg());
             mask((top >> (<$t>::BITS - 1)) as usize)
         }
 
@@ -31,7 +114,7 @@ macro_rules! portable {
         /// borrow of `a - b` (Hacker's Delight, section 2-12).
         #[inline(always)]
         pub(super) fn $lt(a: $t, b: $t) -> usize {
-            let top = black_box((!a & b) | ((!a | b) & a.wrapping_sub(b)));
+            let top = hide::$hide((!a & b) | ((!a | b) & a.wrapping_sub(b)));
             mask((top >> (<$t>::BITS - 1)) as usize)
         }
 
@@ -39,15 +122,15 @@ macro_rules! portable {
         /// ones over any width.
         #[inline(always)]
         pub(super) fn $select(m: usize, a: $t, b: $t) -> $t {
-            let m = black_box(m) as isize as $signed as $t;
+            let m = hide::usize(m) as isize as $signed as $t;
             b ^ (m & (a ^ b))
         }
     )*};
 }
 
 portable! {
-    u32, i32, nonzero_u32, lt_u32, select_u32;
-    u64, i64, nonzero_u64, lt_u64, select_u64;
+    u32, i32, u32, nonzero_u32, lt_u32, select_u32;
+    u64, i64, u64, nonzero_u64, lt_u64, select_u64;
 }
 
 // The 128-bit primitives work on 64-bit halves. On targets with 32-bit registers, LLVM carries the
@@ -73,6 +156,6 @@ pub(super) fn lt_u128(a: u128, b: u128) -> usize {
 /// `a` where `m` is all ones, `b` where it is zero.
 #[inline(always)]
 pub(super) fn select_u128(m: usize, a: u128, b: u128) -> u128 {
-    let m = black_box(m) as isize as i128 as u128;
+    let m = hide::usize(m) as isize as i128 as u128;
     b ^ (m & (a ^ b))
 }

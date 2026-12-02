@@ -25,7 +25,7 @@
 //!     .run(
 //!         // the fixed input: equal to the secret, which a comparison that stops early treats
 //!         // differently from random ones
-//!         secret,
+//!         |_| secret,
 //!         // a random input, drawn outside the timed window
 //!         |rng| {
 //!             let mut guess = [0u8; 32];
@@ -48,8 +48,8 @@
 //!   Both classes run the same compiled code from the same place, on inputs in the same buffer.
 //!   A timing test that times each class through code of its own can report a leak when both
 //!   classes get the same input.
-//! * **Inputs made the same way.** Every input of either class is made by the same code: a random
-//!   one is drawn, the fixed one is cloned, and the same code keeps one of them. On an Apple M4,
+//! * **Inputs made the same way.** Every input of either class is made by the same code: both a
+//!   fixed and a random one are drawn, and the same code keeps one of them. On an Apple M4,
 //!   inputs equal in every byte but made by two different paths of the code that prepared them
 //!   differed in time by about 4 % (|t| above 80), so a test that lets each class make its inputs
 //!   its own way can report a leak where there is none.
@@ -89,16 +89,18 @@
 //! approximation, and the 42 statistics of a report together with less than 3 in 10,000.
 //! Measurements of real machines are not independent (caches, predictors, frequency), which is
 //! what the random order and the controls are for: a test with the fixed input in both classes
-//! must not report a leak either (`examples/timing_selftest.rs`). Of 105 such controls on an
+//! must not report a leak either (`examples/timing_selftest.rs`). Of 261 such controls on an
 //! Apple M4 and an AMD EPYC, at 100,000 and a million measurements, one went beyond the threshold,
 //! at 4.85, so the rate of the normal approximation is optimistic: repeat a test that lands just
 //! beyond 4.5, and read one far beyond it as a leak.
 //!
-//! On the Apple M4, the time of `ct::Mask::swap_slices` varied in its spread with the value of the
-//! loaded condition byte, even between conditions that give the same mask (|t| 44 at a million
-//! measurements, with DIT set), and with the portable back end of `ct`, which passes values
-//! through memory, `Mask::eq` and `select` on `u8` took about 6 % longer for equal inputs (|t| 138
-//! to 184 at 100,000). The README gives the measurements.
+//! On the Apple M4, a value that a program loads and then computes with takes a time that depends
+//! on whether it repeats from one call to the next: strongly without DIT, much less with it, and
+//! most when the value goes to memory and back (see the README and
+//! `examples/timing_repeated_values.rs`). A fixed class makes its secret repeat, so a test that
+//! loads the secret as it is measures how the program keeps it as much as the operation. Give a
+//! secret that fits in a register in two fresh random shares that the operation recombines, as
+//! `examples/timing_selftest.rs` does.
 
 use std::{fmt, hint::black_box, string::String, time::Instant, vec::Vec};
 
@@ -519,29 +521,33 @@ impl Test {
         self
     }
 
-    /// The seed of the [`Rng`] that orders the classes and that `random` receives.
+    /// The seed of the [`Rng`] that orders the classes and that `fixed` and `random` receive.
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
     }
 
-    /// Runs the test on `fixed` (the input of [`Class::Fixed`]) and on inputs that `random` draws
-    /// ([`Class::Random`]), timing `op` on each, a batch of calls per measurement. Fails only if the
-    /// clock cannot be used.
+    /// Runs the test: `fixed` draws the inputs of [`Class::Fixed`], `random` those of
+    /// [`Class::Random`], and `op` is timed on each, a batch of calls per measurement. Fails only
+    /// if the clock cannot be used.
     ///
-    /// Every input is made the same way, whatever its class: `random` draws one, `fixed` is
-    /// cloned, and the two pass through the same code that keeps one of them. So the classes
-    /// differ in their data and in nothing else, which matters: inputs that the two classes make
-    /// with different code can differ in their timing even when their bytes are equal (see
-    /// [the module](self)). All of it happens outside the timed window.
-    pub fn run<I: Clone>(
+    /// The secret of `fixed` must be the same every time. The rest of its input may be fresh:
+    /// public data drawn at random, or the secret itself in random shares that `op` recombines,
+    /// which keeps a processor that times loaded values by whether they repeat (the Apple M4, see
+    /// [the module](self)) out of the test.
+    ///
+    /// Every input is made the same way, whatever its class: both `fixed` and `random` draw one,
+    /// and the same code keeps one of the two. So the classes differ in their data and in nothing
+    /// else, which matters: inputs that the two classes make with different code can differ in
+    /// their timing even when their bytes are equal. All of it happens outside the timed window.
+    pub fn run<I>(
         &self,
-        fixed: I,
+        mut fixed: impl FnMut(&mut Rng) -> I,
         mut random: impl FnMut(&mut Rng) -> I,
         mut op: impl FnMut(&mut I),
     ) -> Result<Report, Error> {
         let mut prepare = |class: Class, rng: &mut Rng| {
-            let mut pair = [random(rng), fixed.clone()];
+            let mut pair = [random(rng), fixed(rng)];
             // the fixed input moves to the front for its class, with the same code either way
             pair.swap(0, usize::from(class == Class::Fixed));
             let [chosen, _] = pair;

@@ -42,10 +42,15 @@
 //! turn a selection into a load from an address that depends on them, which rustc 1.100 did to
 //! `b ^ (mask & (a ^ b))` on x86-64, as the crate's self-test records.
 //!
-//! Elsewhere, and under Miri, the primitives are mask arithmetic whose intermediate values pass
-//! through [`core::hint::black_box`], which keeps the optimizer from seeing through them on a
-//! best-effort basis. `--cfg side_channel_toolkit_portable` in `RUSTFLAGS` selects this back end on
-//! x86-64 and AArch64 too, to test it there. [`BACKEND`] names the back end of the build.
+//! Elsewhere the primitives are mask arithmetic whose intermediate values pass through a barrier
+//! that keeps the optimizer from seeing through them on a best-effort basis: an empty assembly
+//! block that takes and gives back the value in a register where stable Rust has inline assembly
+//! for the target (x86, x86-64, Arm, AArch64, RISC-V and LoongArch), and
+//! [`core::hint::black_box`] elsewhere and under Miri. The register keeps the values out of
+//! memory: with `black_box`, which stores a value and reads it back, `Mask::eq` took longer on the
+//! Apple M4 for a fixed secret than for random ones, even with DIT set. `--cfg
+//! side_channel_toolkit_portable` in `RUSTFLAGS` selects this back end on x86-64 and AArch64 too,
+//! to test it there. [`BACKEND`] names the back end of the build.
 //!
 //! # What is checked
 //!
@@ -94,7 +99,7 @@ mod portable;
 use portable as backend;
 
 /// The back end of this build: `"x86_64"` or `"aarch64"` for the inline assembly, `"portable"`
-/// for the mask arithmetic behind `black_box` (module docs).
+/// for the mask arithmetic behind a barrier (module docs).
 pub const BACKEND: &str = backend::NAME;
 
 /// A secret condition, true or false, held where the compiler cannot see which (module docs).

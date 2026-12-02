@@ -218,7 +218,7 @@ fn a_large_leak_is_found_with_every_clock() {
             .clock(clock)
             .measurements(4_000)
             .run(
-                0u32,
+                |_| 0u32,
                 |rng| 200 + rng.below(200) as u32,
                 |n| {
                     black_box(spin(*n));
@@ -242,7 +242,7 @@ fn the_batch_and_the_measurements_are_kept() {
         .batch(3)
         .measurements(2_000)
         .run(
-            1u64,
+            |_| 1u64,
             |rng| rng.next_u64(),
             |x| {
                 black_box(*x);
@@ -255,6 +255,34 @@ fn the_batch_and_the_measurements_are_kept() {
         2_000
     );
     assert_eq!(report.name, "fixed batch");
+}
+
+#[test]
+fn every_input_is_made_by_both_generators() {
+    use std::cell::Cell;
+    let (fixed, random) = (Cell::new(0usize), Cell::new(0usize));
+    let report = Test::new("both generators")
+        .clock(Clock::Instant)
+        .batch(2)
+        .measurements(2_000)
+        .run(
+            |_| {
+                fixed.set(fixed.get() + 1);
+                0u8
+            },
+            |rng| {
+                random.set(random.get() + 1);
+                rng.next_u64() as u8
+            },
+            |x| {
+                black_box(*x);
+            },
+        )
+        .expect("Instant works everywhere");
+    // whatever the classes, each input asks both generators once
+    assert_eq!(fixed.get(), random.get());
+    assert!(fixed.get() >= 2 * (2_000 + 1_000), "{}", fixed.get());
+    assert!(report.analysis.samples.iter().all(|&n| n > 0));
 }
 
 #[test]
@@ -272,7 +300,7 @@ fn the_best_clock_is_available() {
 fn cycles_need_linux() {
     let err = Test::new("cycles")
         .clock(Clock::Cycles)
-        .run(0u8, |_| 0, |_| {})
+        .run(|_| 0u8, |_| 0, |_| {})
         .unwrap_err();
     assert!(err.to_string().contains("Linux"), "{err}");
 }

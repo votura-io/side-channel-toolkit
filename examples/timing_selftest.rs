@@ -11,6 +11,18 @@
 //! Each line gives the report of one target (`timing::Report`), and the exit status is 0 when
 //! every target behaves as expected. On AArch64 the targets run with DIT set where the processor
 //! has it, unless `--no-dit`, since the primitives of `ct` rely on it there.
+//!
+//! A secret that fits in a register enters as two random shares, `s ^ r` and `r` with a fresh `r`
+//! for every input, which the operation recombines in a register. What the operation loads is then
+//! random in both classes, and only the recombined secret differs. On the Apple M4, a value that a
+//! program loads and then computes with takes a time that depends on whether it repeats from one
+//! call to the next, even with DIT set, and the fixed class makes the secret repeat: shares keep
+//! that property of how a program stores its secrets out of a test of the primitives
+//! (`timing_repeated_values` shows it). A primitive that moved the recombined secret to memory and
+//! back would still show, since that value repeats. The slices stay as they are, since recombining
+//! them would itself go through memory. The operations do not pass loaded values through
+//! `black_box`, which stores a value and reads it back: the input is hidden from the compiler
+//! already.
 
 #![allow(missing_docs)]
 
@@ -63,13 +75,57 @@ struct Target {
     run: fn(Test, bool) -> Report,
 }
 
-/// The random inputs of a target, or the fixed input again in the control.
-fn draw<I: Clone>(
+/// The random inputs of a target, or the fixed ones again in the control.
+fn draw<I>(
     control: bool,
-    fixed: I,
+    mut fixed: impl FnMut(&mut Rng) -> I,
     mut random: impl FnMut(&mut Rng) -> I,
 ) -> impl FnMut(&mut Rng) -> I {
-    move |rng| if control { fixed.clone() } else { random(rng) }
+    move |rng| if control { fixed(rng) } else { random(rng) }
+}
+
+/// Two shares of a secret: `s ^ r` and a fresh random `r`.
+fn share<T: Copy + core::ops::BitXor<Output = T>>(secret: T, r: T) -> (T, T) {
+    (secret ^ r, r)
+}
+
+/// A random value of the type, from the generator.
+trait Draw: Sized {
+    fn draw(rng: &mut Rng) -> Self;
+}
+
+impl Draw for u8 {
+    fn draw(rng: &mut Rng) -> Self {
+        rng.next_u64() as u8
+    }
+}
+
+impl Draw for u64 {
+    fn draw(rng: &mut Rng) -> Self {
+        rng.next_u64()
+    }
+}
+
+impl Draw for usize {
+    fn draw(rng: &mut Rng) -> Self {
+        rng.next_u64() as usize
+    }
+}
+
+impl Draw for u128 {
+    fn draw(rng: &mut Rng) -> Self {
+        u128::from(rng.next_u64()) << 64 | u128::from(rng.next_u64())
+    }
+}
+
+/// A secret in two fresh shares.
+fn shares<T: Copy + Draw + core::ops::BitXor<Output = T>>(secret: T, rng: &mut Rng) -> (T, T) {
+    share(secret, T::draw(rng))
+}
+
+/// The secret that two shares make.
+fn join<T: core::ops::BitXor<Output = T> + Copy>((a, b): (T, T)) -> T {
+    a ^ b
 }
 
 fn bytes(rng: &mut Rng) -> [u8; 64] {
@@ -121,7 +177,8 @@ const TARGETS: &[Target] = &[
         name: "ct::Mask::eq_slices, 64 bytes, equal against random",
         kind: Kind::Clean,
         run: |test, control| {
-            expect(test.run(SECRET, draw(control, SECRET, bytes), |x| {
+            let fixed = |_: &mut Rng| SECRET;
+            expect(test.run(fixed, draw(control, fixed, bytes), |x| {
                 let _ = black_box(Mask::eq_slices(black_box(&SECRET), x));
             }))
         },
@@ -130,7 +187,8 @@ const TARGETS: &[Target] = &[
         name: "ct::Mask::lt_slices, 64 bytes, equal against random",
         kind: Kind::Clean,
         run: |test, control| {
-            expect(test.run(SECRET, draw(control, SECRET, bytes), |x| {
+            let fixed = |_: &mut Rng| SECRET;
+            expect(test.run(fixed, draw(control, fixed, bytes), |x| {
                 let _ = black_box(Mask::lt_slices(black_box(&SECRET), x));
             }))
         },
@@ -139,10 +197,13 @@ const TARGETS: &[Target] = &[
         name: "ct::Mask::eq and select, u8, equal against random",
         kind: Kind::Clean,
         run: |test, control| {
-            let fixed = (0x5au8, 0x5au8);
-            let random = |rng: &mut Rng| (rng.next_u64() as u8, rng.next_u64() as u8);
+            let fixed = |rng: &mut Rng| (shares(0x5au8, rng), shares(0x5au8, rng));
+            let random = |rng: &mut Rng| {
+                let (a, b) = (u8::draw(rng), u8::draw(rng));
+                (shares(a, rng), shares(b, rng))
+            };
             expect(test.run(fixed, draw(control, fixed, random), |(a, b)| {
-                black_box(Mask::eq(black_box(*a), *b).select(1u8, 2u8));
+                black_box(Mask::eq(join(*a), join(*b)).select(1u8, 2u8));
             }))
         },
     },
@@ -150,10 +211,13 @@ const TARGETS: &[Target] = &[
         name: "ct::Mask::lt and select, u64, equal against random",
         kind: Kind::Clean,
         run: |test, control| {
-            let fixed = (0u64, 0u64);
-            let random = |rng: &mut Rng| (rng.next_u64(), rng.next_u64());
+            let fixed = |rng: &mut Rng| (shares(0u64, rng), shares(0u64, rng));
+            let random = |rng: &mut Rng| {
+                let (a, b) = (u64::draw(rng), u64::draw(rng));
+                (shares(a, rng), shares(b, rng))
+            };
             expect(test.run(fixed, draw(control, fixed, random), |(a, b)| {
-                black_box(Mask::lt(black_box(*a), *b).select(1u64, 2u64));
+                black_box(Mask::lt(join(*a), join(*b)).select(1u64, 2u64));
             }))
         },
     },
@@ -161,10 +225,13 @@ const TARGETS: &[Target] = &[
         name: "ct::Mask::nonzero and select, u128, zero against random",
         kind: Kind::Clean,
         run: |test, control| {
-            let random =
-                |rng: &mut Rng| u128::from(rng.next_u64()) << 64 | u128::from(rng.next_u64());
-            expect(test.run(0u128, draw(control, 0u128, random), |x| {
-                black_box(Mask::nonzero(black_box(*x)).select(3u128, 5u128));
+            let fixed = |rng: &mut Rng| shares(0u128, rng);
+            let random = |rng: &mut Rng| {
+                let x = u128::draw(rng);
+                shares(x, rng)
+            };
+            expect(test.run(fixed, draw(control, fixed, random), |x| {
+                black_box(Mask::nonzero(join(*x)).select(3u128, 5u128));
             }))
         },
     },
@@ -172,11 +239,14 @@ const TARGETS: &[Target] = &[
         name: "ct::Mask::swap_slices, 64 bytes, false against random",
         kind: Kind::Clean,
         run: |test, control| {
-            let fixed = (0u8, [1u8; 64], [2u8; 64]);
-            let random = |rng: &mut Rng| (rng.next_u64() as u8, bytes(rng), bytes(rng));
+            let fixed = |rng: &mut Rng| (shares(0u8, rng), bytes(rng), bytes(rng));
+            let random = |rng: &mut Rng| {
+                let condition = u8::draw(rng);
+                (shares(condition, rng), bytes(rng), bytes(rng))
+            };
             expect(
                 test.run(fixed, draw(control, fixed, random), |(condition, a, b)| {
-                    Mask::nonzero(black_box(*condition)).swap_slices(a, b);
+                    Mask::nonzero(join(*condition)).swap_slices(a, b);
                     black_box((a, b));
                 }),
             )
@@ -186,9 +256,13 @@ const TARGETS: &[Target] = &[
         name: "ct::lookup, 256 entries of u64, index 0 against random",
         kind: Kind::Clean,
         run: |test, control| {
-            let random = |rng: &mut Rng| rng.below(256) as usize;
-            expect(test.run(0usize, draw(control, 0, random), |i| {
-                black_box(ct::lookup(black_box(&SMALL[..]), *i));
+            let fixed = |rng: &mut Rng| shares(0usize, rng);
+            let random = |rng: &mut Rng| {
+                let i = rng.below(256) as usize;
+                shares(i, rng)
+            };
+            expect(test.run(fixed, draw(control, fixed, random), |i| {
+                black_box(ct::lookup(black_box(&SMALL[..]), join(*i)));
             }))
         },
     },
@@ -196,10 +270,14 @@ const TARGETS: &[Target] = &[
         name: "ct::lookup_into, 64 rows of 4 u64, row 0 against random",
         kind: Kind::Clean,
         run: |test, control| {
-            let random = |rng: &mut Rng| rng.below(64) as usize;
-            expect(test.run(0usize, draw(control, 0, random), |i| {
+            let fixed = |rng: &mut Rng| shares(0usize, rng);
+            let random = |rng: &mut Rng| {
+                let i = rng.below(64) as usize;
+                shares(i, rng)
+            };
+            expect(test.run(fixed, draw(control, fixed, random), |i| {
                 let mut row = [0u64; 4];
-                ct::lookup_into(black_box(&SMALL[..]), *i, &mut row);
+                ct::lookup_into(black_box(&SMALL[..]), join(*i), &mut row);
                 black_box(row);
             }))
         },
@@ -208,7 +286,8 @@ const TARGETS: &[Target] = &[
         name: "leaky: a comparison that stops early, 64 bytes, equal against random",
         kind: Kind::Leaky,
         run: |test, control| {
-            expect(test.run(SECRET, draw(control, SECRET, bytes), |x| {
+            let fixed = |_: &mut Rng| SECRET;
+            expect(test.run(fixed, draw(control, fixed, bytes), |x| {
                 black_box(early_exit_eq(black_box(&SECRET), x));
             }))
         },
@@ -217,9 +296,13 @@ const TARGETS: &[Target] = &[
         name: "leaky: a load at a secret index, 512 KiB, index 0 against random",
         kind: Kind::Leaky,
         run: |test, control| {
-            let random = |rng: &mut Rng| rng.below(LARGE.len() as u64) as usize;
-            expect(test.run(0usize, draw(control, 0, random), |i| {
-                black_box(black_box(&LARGE)[*i]);
+            let fixed = |rng: &mut Rng| shares(0usize, rng);
+            let random = |rng: &mut Rng| {
+                let i = rng.below(LARGE.len() as u64) as usize;
+                shares(i, rng)
+            };
+            expect(test.run(fixed, draw(control, fixed, random), |i| {
+                black_box(black_box(&LARGE)[join(*i)]);
             }))
         },
     },
@@ -227,9 +310,13 @@ const TARGETS: &[Target] = &[
         name: "leaky: a branch on a secret, even against random",
         kind: Kind::Leaky,
         run: |test, control| {
-            let random = |rng: &mut Rng| rng.next_u64();
-            expect(test.run(0u64, draw(control, 0, random), |x| {
-                black_box(branch(*x));
+            let fixed = |rng: &mut Rng| shares(0u64, rng);
+            let random = |rng: &mut Rng| {
+                let x = u64::draw(rng);
+                shares(x, rng)
+            };
+            expect(test.run(fixed, draw(control, fixed, random), |x| {
+                black_box(branch(join(*x)));
             }))
         },
     },
@@ -237,9 +324,13 @@ const TARGETS: &[Target] = &[
         name: "leaky: a division by a secret, u64, divisor 1 against random",
         kind: Kind::Leaky,
         run: |test, control| {
-            let random = |rng: &mut Rng| rng.next_u64();
-            expect(test.run(1u64, draw(control, 1, random), |d| {
-                black_box(divide(u64::MAX, *d));
+            let fixed = |rng: &mut Rng| shares(1u64, rng);
+            let random = |rng: &mut Rng| {
+                let d = u64::draw(rng);
+                shares(d, rng)
+            };
+            expect(test.run(fixed, draw(control, fixed, random), |d| {
+                black_box(divide(u64::MAX, join(*d)));
             }))
         },
     },
