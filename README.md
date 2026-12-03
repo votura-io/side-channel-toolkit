@@ -258,11 +258,13 @@ primitives, the smallest difference of the means per call that the run would hav
 
 Every test behaves as expected on both machines, and did so too with the portable back end on
 both, with the cycle counter on the EPYC (as root, 100,000 measurements) and without DIT on the M4
-(100,000). Of 261 controls in the runs of that day, one went beyond the threshold, at 4.85, and
-on 3 December one control did so once on GitHub's arm64 runner (|t| 8.42) and not on the next
-run. So the self-test runs a test whose verdict is not the expected one once more, with another
-seed, and fails only if the repeat agrees: a leak, and a leaky twin that works, shows every time.
-In your own tests, likewise repeat a test that lands beyond 4.5 before reading it as a leak.
+(100,000). Of 261 controls in the runs of that day, one went beyond the threshold, at 4.85. On
+GitHub's arm64 runner, the control of `lt_slices` with the assembly back end went beyond it in
+two of three runs on 3 December (|t| 8.42 and 13.71, the same seed both times) and not with
+another seed. Its cause is not found yet. So the self-test runs a test whose verdict is not the
+expected one once more, with another seed, and fails only if the repeat agrees: a leak, and a
+leaky twin that works, shows every time. In your own tests, likewise repeat a test that lands
+beyond 4.5 before reading it as a leak.
 
 On the M4, a value that a program loads and then computes with takes a time that depends on
 whether it repeats from one call to the next, which a fixed class turns into a difference between
