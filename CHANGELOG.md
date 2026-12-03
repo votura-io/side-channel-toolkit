@@ -19,9 +19,10 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   AArch64) and, on Linux, the cycles of the thread in user space through `perf_event_open`.
   `timing::analyze` takes measurements made another way.
 - The example `timing_selftest`: every primitive of `ct` that it times must show no leak, a
-  comparison that stops early, a load at a secret index, a branch and a division on a secret must
-  show one, and every target must show none when both classes get the fixed input. Secrets that
-  fit in a register enter in two random shares.
+  comparison that stops early, a load at a secret index, a branch and a chain of divisions by a
+  secret must show one, and every target must show none when both classes get the fixed input.
+  Secrets that fit in a register enter in two random shares. A test whose verdict is not the
+  expected one runs once more with another seed and fails only if the repeat agrees.
 - The example `timing_repeated_values`, which shows a property of the Apple M4: a loaded value
   that the program computes with takes a time that depends on whether it repeats.
 - Dependency of the feature `timing`: libc, on Linux only.

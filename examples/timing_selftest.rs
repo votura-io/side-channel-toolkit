@@ -9,8 +9,12 @@
 //! ```
 //!
 //! Each line gives the report of one target (`timing::Report`), and the exit status is 0 when
-//! every target behaves as expected. On AArch64 the targets run with DIT set where the processor
-//! has it, unless `--no-dit`, since the primitives of `ct` rely on it there.
+//! every target behaves as expected. A test whose verdict is not the expected one runs once more
+//! with another seed, and fails only if the repeat agrees: a statistic lands beyond the threshold
+//! now and then without a leak (one control in 261 on an Apple M4 and an AMD EPYC, once on
+//! GitHub's arm64 runner), while a leak, and a leaky twin that works, shows every time. On AArch64
+//! the targets run with DIT set where the processor has it, unless `--no-dit`, since the
+//! primitives of `ct` rely on it there.
 //!
 //! A secret that fits in a register enters as two random shares, `s ^ r` and `r` with a fresh `r`
 //! for every input, which the operation recombines in a register. What the operation loads is then
@@ -145,10 +149,17 @@ fn early_exit_eq(a: &[u8; 64], b: &[u8; 64]) -> bool {
     true
 }
 
-/// A division, whose time depends on its operands on some processors.
+/// Eight divisions by a secret in a chain, each waiting for the one before. The dividend keeps its
+/// top bit, so that a divisor of 1 gives a quotient of 64 bits and a random divisor one of a few
+/// bits: a divider whose time depends on its operands adds the difference eight times.
 #[inline(never)]
-fn divide(n: u64, d: u64) -> u64 {
-    black_box(n) / black_box(d | 1)
+fn divide(d: u64) -> u64 {
+    let d = black_box(d | 1);
+    let mut x = black_box(u64::MAX);
+    for _ in 0..8 {
+        x = (x | 1 << 63) / d;
+    }
+    x
 }
 
 /// Cheap work for an even secret, more work for an odd one.
@@ -330,7 +341,7 @@ const TARGETS: &[Target] = &[
                 shares(d, rng)
             };
             expect(test.run(fixed, draw(control, fixed, random), |d| {
-                black_box(divide(u64::MAX, join(*d)));
+                black_box(divide(join(*d)));
             }))
         },
     },
@@ -383,21 +394,32 @@ fn main() -> ExitCode {
         ct::BACKEND,
     );
     let (mut checked, mut failed) = (0, 0);
+    let mut repeated = 0;
     for target in TARGETS.iter().filter(|t| t.name.contains(&filter)) {
         for control in [false, true] {
-            let mut test = Test::new(target.name).clock(clock);
-            if let Some(n) = measurements {
-                test = test.measurements(n);
-            }
-            let report = (target.run)(test, control);
             let expected = !control && target.kind == Kind::Leaky;
-            let ok = report.leak() == expected;
             let label = match (control, target.kind) {
                 (true, _) => "control",
                 (false, Kind::Clean) => "clean",
                 (false, Kind::Leaky) => "leaky",
             };
-            println!("{:<5} {label:<8} {report}", if ok { "ok" } else { "FAIL" });
+            // a verdict that is not the expected one is tested again, with another seed
+            let mut name = target.name.to_string();
+            let ok = loop {
+                let mut test = Test::new(name.as_str()).clock(clock);
+                if let Some(n) = measurements {
+                    test = test.measurements(n);
+                }
+                let report = (target.run)(test, control);
+                let ok = report.leak() == expected;
+                if ok || name != target.name {
+                    println!("{:<5} {label:<8} {report}", if ok { "ok" } else { "FAIL" });
+                    break ok;
+                }
+                println!("{:<5} {label:<8} {report}", "again");
+                name.push_str(" (repeat)");
+                repeated += 1;
+            };
             checked += 1;
             if !ok {
                 failed += 1;
@@ -408,11 +430,15 @@ fn main() -> ExitCode {
         eprintln!("timing_selftest: no target matches {filter:?}");
         return ExitCode::from(2);
     }
+    let note = match repeated {
+        0 => String::new(),
+        n => format!(" ({n} repeated)"),
+    };
     if failed == 0 {
-        println!("timing_selftest: {checked} tests, all as expected");
+        println!("timing_selftest: {checked} tests, all as expected{note}");
         ExitCode::SUCCESS
     } else {
-        println!("timing_selftest: {failed} of {checked} tests not as expected");
+        println!("timing_selftest: {failed} of {checked} tests not as expected{note}");
         ExitCode::FAILURE
     }
 }

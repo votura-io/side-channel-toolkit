@@ -233,7 +233,7 @@ control for each:
 cargo run --release --features timing --example timing_selftest
 ```
 
-Measured on 2 December 2026 (rustc 1.100, release build, a million measurements per test, the
+Measured on 2 and 3 December 2026 (rustc 1.100, release build, a million measurements per test, the
 default clock): an Apple M4 with DIT set, in desktop use (load average about 4), where the counter
 counts nanoseconds in steps of about 42, and an AMD EPYC 7003 (Zen 3) virtual machine on a shared
 host under heavy load (load average 122 to 220 on 128 vCPUs), pinned to one core, where it counts
@@ -253,13 +253,16 @@ primitives, the smallest difference of the means per call that the run would hav
 | leaky: comparison that stops early | 23,003 | | 92,117 | |
 | leaky: load at a secret index | 2,891 | | 2,529 | |
 | leaky: branch on a secret | 19,933 | | 14,921 | |
-| leaky: division by a secret | 88 | | 575 | |
+| leaky: eight divisions by a secret | 794 | | 76,853 | |
 | the 12 controls | at most 2.67 | | at most 2.95 | |
 
 Every test behaves as expected on both machines, and did so too with the portable back end on
 both, with the cycle counter on the EPYC (as root, 100,000 measurements) and without DIT on the M4
-(100,000). Of 261 controls in the runs of that day, one went beyond the threshold, at 4.85: repeat
-a test that lands just beyond 4.5, and read one far beyond it as a leak.
+(100,000). Of 261 controls in the runs of that day, one went beyond the threshold, at 4.85, and
+on 3 December one control did so once on GitHub's arm64 runner (|t| 8.42) and not on the next
+run. So the self-test runs a test whose verdict is not the expected one once more, with another
+seed, and fails only if the repeat agrees: a leak, and a leaky twin that works, shows every time.
+In your own tests, likewise repeat a test that lands beyond 4.5 before reading it as a leak.
 
 On the M4, a value that a program loads and then computes with takes a time that depends on
 whether it repeats from one call to the next, which a fixed class turns into a difference between
