@@ -21,7 +21,7 @@ wipe memory, and the reading of the processor's counters in `timing`.
 
 ```toml
 [dependencies]
-side-channel-toolkit = "0.1.3"
+side-channel-toolkit = "0.1.4"
 ```
 
 ## Constant-time primitives
