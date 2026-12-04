@@ -138,6 +138,20 @@ pub extern "C" fn ct_probe_from_bool(b: &bool, o: &mut u8) {
     *o = Mask::from_bool(*b).select(1, 0);
 }
 
+/// `spec::index` on a secret index: the clamp has no branch and no address that depends on it.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_probe_spec_index(index: &usize, len: &usize, o: &mut usize) {
+    *o = side_channel_toolkit::spec::index(*index, *len);
+}
+
+/// `spec::barrier` between two loads of secrets: the barrier itself must decode.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_probe_spec_barrier(a: &u64, b: &u64, o: &mut u64) {
+    let x = *a;
+    side_channel_toolkit::spec::barrier();
+    *o = x ^ *b;
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ct_probe_combine(m: &[Mask; 2], o: &mut u32) {
     *o = ((m[0] & m[1]) | (m[0] ^ !m[1])).select(7, 9);

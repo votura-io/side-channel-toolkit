@@ -45,12 +45,14 @@
 //! Elsewhere the primitives are mask arithmetic whose intermediate values pass through a barrier
 //! that keeps the optimizer from seeing through them on a best-effort basis: an empty assembly
 //! block that takes and gives back the value in a register where stable Rust has inline assembly
-//! for the target (x86, x86-64, Arm, AArch64, RISC-V and LoongArch), and
+//! for the target (x86, x86-64, Arm, AArch64, RISC-V, LoongArch and s390x), and
 //! [`core::hint::black_box`] elsewhere and under Miri. The register keeps the values out of
 //! memory: with `black_box`, which stores a value and reads it back, `Mask::eq` took longer on the
 //! Apple M4 for a fixed secret than for random ones, even with DIT set. `--cfg
 //! side_channel_toolkit_portable` in `RUSTFLAGS` selects this back end on x86-64 and AArch64 too,
-//! to test it there. [`BACKEND`] names the back end of the build.
+//! to test it there, and so does `--cfg side_channel_toolkit_msan`, with `black_box` as the
+//! barrier, since MemorySanitizer reports a secret that enters inline assembly at the assembly
+//! ([`ctgrind`](crate::ctgrind#memorysanitizer)). [`BACKEND`] names the back end of the build.
 //!
 //! # What is checked
 //!
@@ -73,14 +75,26 @@
 use core::fmt;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
 
-#[cfg(all(target_arch = "x86_64", not(any(miri, side_channel_toolkit_portable))))]
+#[cfg(all(
+    target_arch = "x86_64",
+    not(any(miri, side_channel_toolkit_portable, side_channel_toolkit_msan))
+))]
 mod x86_64;
-#[cfg(all(target_arch = "x86_64", not(any(miri, side_channel_toolkit_portable))))]
+#[cfg(all(
+    target_arch = "x86_64",
+    not(any(miri, side_channel_toolkit_portable, side_channel_toolkit_msan))
+))]
 use x86_64 as backend;
 
-#[cfg(all(target_arch = "aarch64", not(any(miri, side_channel_toolkit_portable))))]
+#[cfg(all(
+    target_arch = "aarch64",
+    not(any(miri, side_channel_toolkit_portable, side_channel_toolkit_msan))
+))]
 mod aarch64;
-#[cfg(all(target_arch = "aarch64", not(any(miri, side_channel_toolkit_portable))))]
+#[cfg(all(
+    target_arch = "aarch64",
+    not(any(miri, side_channel_toolkit_portable, side_channel_toolkit_msan))
+))]
 use aarch64 as backend;
 
 // Compiled in tests on every target, so that the tests can hold the assembly against it.
@@ -88,13 +102,13 @@ use aarch64 as backend;
     test,
     not(all(
         any(target_arch = "x86_64", target_arch = "aarch64"),
-        not(any(miri, side_channel_toolkit_portable))
+        not(any(miri, side_channel_toolkit_portable, side_channel_toolkit_msan))
     ))
 ))]
 mod portable;
 #[cfg(not(all(
     any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(any(miri, side_channel_toolkit_portable))
+    not(any(miri, side_channel_toolkit_portable, side_channel_toolkit_msan))
 )))]
 use portable as backend;
 

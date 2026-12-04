@@ -13,9 +13,10 @@
 //! 2025), observations of researchers and not guarantees from Apple.
 //!
 //! A [`DitGuard`] sets DIT where the processor has it, follows it with a speculation barrier
-//! (`SB`, or `DSB NSH` and `ISB` where `SB` is missing, as Apple's guide to arm64 code
-//! recommends), and restores the previous value when it is dropped, also when a panic unwinds. Guards nest. DIT is a property of the thread that
-//! sets it, so a guard cannot be sent to another thread. [`WithDit`] sets it around every poll
+//! ([`spec::barrier`](crate::spec::barrier): `SB`, or `DSB NSH` and `ISB` where `SB` is
+//! missing, as Apple's guide to arm64 code recommends), and restores the previous value when it
+//! is dropped, also when a panic unwinds. Guards nest. DIT is a property of the thread that sets
+//! it, so a guard cannot be sent to another thread. [`WithDit`] sets it around every poll
 //! of a future instead, and with the feature `rayon`, `pool` runs parallel work on threads that
 //! all have it set.
 //!
@@ -242,19 +243,6 @@ mod aarch64 {
         }
     }
 
-    /// FEAT_SB, the same way.
-    #[inline]
-    fn has_sb() -> bool {
-        #[cfg(feature = "std")]
-        {
-            cfg!(target_feature = "sb") || std::arch::is_aarch64_feature_detected!("sb")
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            cfg!(target_feature = "sb")
-        }
-    }
-
     /// Sets DIT and returns the previous value of the register, to restore, or `None` when
     /// there is nothing to restore: without FEAT_DIT, or when DIT is set already (an outer
     /// guard holds it, and its barrier has run).
@@ -263,20 +251,15 @@ mod aarch64 {
         if !has_dit() {
             return None;
         }
-        // SAFETY: FEAT_DIT was detected above, and FEAT_SB is checked before `sb` runs.
-        unsafe {
-            let previous = read();
-            if previous & DIT_BIT != 0 {
-                return None;
-            }
-            set();
-            if has_sb() {
-                sb()
-            } else {
-                barrier()
-            }
-            Some(previous)
+        // SAFETY: FEAT_DIT was detected above.
+        let previous = unsafe { read() };
+        if previous & DIT_BIT != 0 {
+            return None;
         }
+        // SAFETY: as above.
+        unsafe { set() };
+        crate::spec::barrier();
+        Some(previous)
     }
 
     /// Whether DIT is set, `false` without FEAT_DIT.
@@ -308,19 +291,5 @@ mod aarch64 {
     unsafe fn set() {
         // SAFETY: the caller checked FEAT_DIT.
         unsafe { asm!("msr dit, #1", options(nostack, preserves_flags)) };
-    }
-
-    /// The speculation barrier: nothing after it runs, even speculatively, before DIT is set.
-    #[target_feature(enable = "sb")]
-    unsafe fn sb() {
-        // SAFETY: the caller checked FEAT_SB.
-        unsafe { asm!("sb", options(nostack, preserves_flags)) };
-    }
-
-    /// Without FEAT_SB, the heavier barrier that takes its place.
-    #[inline]
-    fn barrier() {
-        // SAFETY: DSB and ISB exist on every AArch64 processor.
-        unsafe { asm!("dsb nsh", "isb sy", options(nostack, preserves_flags)) };
     }
 }

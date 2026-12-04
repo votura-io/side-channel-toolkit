@@ -6,7 +6,8 @@
 //! clean run would see a leak in that place. The self-test counts Memcheck's errors before and after
 //! each case (`ctgrind::error_count`), so that a report is tied to its case without reading
 //! Valgrind's log. Each twin is a function of its own and runs once, so the count grows for it even
-//! if Valgrind does not count a repeat of an error again.
+//! if Valgrind does not count a repeat of an error again. In a MemorySanitizer build each twin runs
+//! in a window where a report is expected instead (`crate::expect_report`).
 
 use std::any::type_name;
 use std::fmt::Debug;
@@ -64,6 +65,17 @@ impl Run {
     /// Runs `case` and checks the reports that it caused: none in the clean run, at least one in
     /// the leaky run.
     fn case(&mut self, op: &str, ty: &str, case: impl FnOnce()) {
+        if ctgrind::MSAN {
+            // MemorySanitizer ends the program at a report in the clean run, and at a window
+            // without one in the leaky run (`crate::expect_report`).
+            self.cases += 1;
+            if self.clean {
+                case();
+            } else {
+                crate::expect_report(&format!("leaky {op} on {ty}"), case);
+            }
+            return;
+        }
         let before = ctgrind::error_count();
         case();
         let reports = ctgrind::error_count().saturating_sub(before);

@@ -7,17 +7,22 @@ Defences and checks against timing side channels, for cryptographic code in Rust
 - [`dit`]: Arm's data-independent timing (DIT) for the length of a computation. A guard sets
   it and restores it, a future wrapper sets it around every poll, and a rayon thread pool runs
   parallel work with it.
-- [`ctgrind`]: the hooks of a constant-time check under Valgrind's Memcheck, which then reports
-  every branch and every memory address that depends on data marked as secret.
+- [`ctgrind`]: the hooks of a constant-time check under Valgrind's Memcheck, on six
+  architectures, or under MemorySanitizer, which then report every branch and every memory
+  address that depends on data marked as secret.
+- [`spec`]: a speculation barrier, and an index clamped into bounds without a branch for the
+  processor to guess on (Spectre variant 1).
 - [`asmcheck`] (feature `asmcheck`): a static check of compiled x86-64 and AArch64 code for the
   branches, memory addresses and divisions that depend on secrets, with the binary `ct-asmcheck`.
 - [`timing`] (feature `timing`): timing tests in the manner of dudect, with cropping, a
   second-order test and cycle counters, that report the smallest leak they could have missed.
 - [`wipe`]: wiping secrets from memory, by hand, on drop and on the stack.
+- [`zkt`]: whether a RISC-V processor has Zkt, its promise of data-independent latency.
 
 The crate is `no_std` and depends only on `zeroize` by default. Its `unsafe` code is the inline
-assembly of `ct`, the instructions that set DIT, Valgrind's requests, the volatile writes that
-wipe memory, and the reading of the processor's counters in `timing`.
+assembly of `ct` and `spec`, the instructions that set DIT, Valgrind's requests and
+MemorySanitizer's interface, the volatile writes that wipe memory, the reading of the processor's
+counters in `timing`, and the system call that asks Linux for Zkt.
 
 ```toml
 [dependencies]
@@ -143,9 +148,10 @@ let chosen = ctgrind::declassify(chosen);
 assert_eq!(chosen, 9);
 ```
 
-With the feature `ctgrind`, on x86-64 and AArch64, the hooks are Valgrind's client requests,
-which do nothing outside Valgrind. Without it they compile to nothing, so library code can call
-them unconditionally and its users enable the feature for the check alone:
+With the feature `ctgrind`, on x86-64, AArch64, x86, RISC-V 64, s390x and PowerPC 64, the hooks
+are Valgrind's client requests, which do nothing outside Valgrind. PowerPC needs Rust 1.95, the
+first with stable inline assembly there. Without the feature they compile to nothing, so library
+code can call them unconditionally and its users enable the feature for the check alone:
 
 ```text
 cargo build --release --example my_check --features side-channel-toolkit/ctgrind
@@ -168,6 +174,67 @@ Valgrind on x86-64 and arm64 Linux, in which Memcheck must report a branch and a
 depend on a secret, and a branch on a value marked after it was computed in a register, and
 nothing in the code that does not depend on a secret or decides on a declassified value. The same
 self-test runs each primitive of `ct` and its leaky twin.
+
+On the other architectures, CI runs the self-test on 32-bit x86 natively, and with the Valgrind of
+PowerPC 64 (3.24) and RISC-V 64 (3.27.1) under QEMU's user mode for want of hardware
+(`scripts/valgrind-emulated.sh`): every case behaves as on x86-64. On s390x, Valgrind under QEMU
+honors the requests too, reporting every leaky twin and nothing in the cases `clean` and
+`declassify`, but it also reports 77 of the 1661 clean cases of the primitives, at a comparison
+of a value that a client request has just marked defined, with Valgrind 3.24 and 3.27.1 alike. The
+compiled code makes the request before the comparison, the same sequence in a smaller program is
+not reported, and the cause, QEMU's emulation of Valgrind's own code or Memcheck on s390x, is not
+settled without hardware. The requests on RISC-V 64, PowerPC 64 and s390x run in CI natively,
+under QEMU, where they must do nothing.
+
+### MemorySanitizer
+
+With `--cfg side_channel_toolkit_msan`, on a nightly compiler, the hooks poison and unpoison
+memory for MemorySanitizer instead, which then reports a branch, an address or a divisor that
+depends on a secret at its source line, in builds where Valgrind cannot run:
+
+```text
+RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-recover=memory -Cllvm-args=-msan-eager-checks=0 \
+    -Cllvm-args=-msan-check-access-address=1 --cfg side_channel_toolkit_msan" \
+cargo +nightly run -Zbuild-std --target x86_64-unknown-linux-gnu --release --example my_check
+```
+
+Without `-msan-eager-checks=0` it reports every secret passed to a function, and without
+`-msan-check-access-address=1` it reports no addresses. It reports a secret that enters inline
+assembly at the assembly, whatever the code does with the result, so in this build `ct` runs its
+portable back end with `core::hint::black_box` as the barrier. CI runs the self-test this way
+(`scripts/msan-selftest.sh`): nothing in 1661 clean cases, a report in each of 247 leaky twins,
+each checked in a window where MemorySanitizer must see one.
+
+## Speculation barriers
+
+`spec::barrier` keeps the instructions after it from running, even speculatively, before those
+in front of it are done: `lfence` on x86, `sb` on AArch64, or `dsb nsh` and `isb` where the
+processor lacks it. `spec::index` clamps an index into bounds without a branch, the method of
+Linux's `array_index_nospec`, so that the access after a bounds check gets an index in bounds even
+when the processor guesses that the check passed:
+
+```rust
+use side_channel_toolkit::spec;
+
+fn entry(table: &[u64], i: usize) -> Option<u64> {
+    (i < table.len()).then(|| table[spec::index(i, table.len())])
+}
+assert_eq!(entry(&[1, 2, 3], 2), Some(3));
+```
+
+Elsewhere the architecture has no such barrier that this crate knows of, and `spec::HAS_BARRIER`
+says so. Neither function shows its effect in a test: the tests run them on an Apple M4, with
+FEAT_SB, and an AMD EPYC, and the assembly checker finds no branch or secret address in them.
+
+## RISC-V's Zkt
+
+A RISC-V processor with Zkt promises that its integer arithmetic, logic, shifts, comparisons and
+multiplications take a time that does not depend on their data. `zkt::is_supported` asks for it at
+compile time or, on Linux, through the system call `riscv_hwprobe`. The primitives of `ct` on
+riscv64gc and riscv32imc compile to instructions on Zkt's list only, apart from loads and stores at
+public addresses and branches on public lengths, as a check of the code rustc 1.100 makes found.
+CI tests the detection under QEMU with Zkt and without it. Zkt was not tested on a real processor:
+none was at hand.
 
 ## An assembly checker
 
@@ -321,9 +388,9 @@ it.
 
 | Feature | Default | Effect |
 |---|---|---|
-| `std` | yes | Detects DIT and the speculation barrier at run time. Without it, only the target's compile-time features count. |
+| `std` | yes | Detects DIT and the speculation barrier (`dit`, `spec`) at run time. Without it, only the target's compile-time features count. |
 | `rayon` | no | `dit::pool` and `dit::pool_builder`. Implies `std`. |
-| `ctgrind` | no | The Valgrind client requests behind `ctgrind`, on x86-64 and AArch64. |
+| `ctgrind` | no | The Valgrind client requests behind `ctgrind`, on x86-64, AArch64, x86, RISC-V 64, s390x and PowerPC 64 (Rust 1.95 there). |
 | `alloc` | yes, through `std` | `wipe::Scratch`, `wipe::wipe_vec`, and the wiping of vectors by `zeroize`. |
 | `zeroize` | yes | What wipes by itself: the drops of `wipe::Secret` and `wipe::Scratch`, and `wipe::wipe_stack_after`. |
 | `subtle` | no | Conversions between `ct::Mask` and `subtle::Choice`, both ways. |
@@ -335,7 +402,7 @@ it.
 
 Version 0.1, not audited. The API may change between minor versions before 1.0. The minimum
 supported Rust version is 1.85, and raising it is a minor change. The feature `ctutils` needs
-Rust 1.87. Vulnerabilities are reported as
+Rust 1.87, and the feature `ctgrind` on PowerPC Rust 1.95. Vulnerabilities are reported as
 [`SECURITY.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/SECURITY.md)
 describes.
 
@@ -350,3 +417,5 @@ Copyright 2026 Votura. Licensed under the [Apache License, Version
 [`asmcheck`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/asmcheck/
 [`timing`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/timing/
 [`wipe`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/wipe/
+[`spec`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/spec/
+[`zkt`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/zkt/

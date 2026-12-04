@@ -8,15 +8,16 @@
 //!
 //! Where stable Rust has inline assembly for the target, a barrier is an empty assembly block that
 //! takes the value in a register and gives it back there, so that the value never goes to memory.
-//! Elsewhere, and under Miri, it is `core::hint::black_box`, which stores the value and reads it
-//! back. With `black_box`, `Mask::eq` took longer on the Apple M4 for a fixed secret than for
-//! random ones, even with DIT set (`timing`), so the values stay in registers where they can.
+//! Elsewhere, under Miri and in a MemorySanitizer build, it is `core::hint::black_box`, which
+//! stores the value and reads it back, and through which both see. With `black_box`, `Mask::eq`
+//! took longer on the Apple M4 for a fixed secret than for random ones, even with DIT set
+//! (`timing`), so the values stay in registers where they can.
 
 #[cfg_attr(test, allow(dead_code))]
 pub(super) const NAME: &str = "portable";
 
 #[cfg(all(
-    not(miri),
+    not(any(miri, side_channel_toolkit_msan)),
     any(
         target_arch = "x86",
         target_arch = "x86_64",
@@ -25,6 +26,7 @@ pub(super) const NAME: &str = "portable";
         target_arch = "riscv32",
         target_arch = "riscv64",
         target_arch = "loongarch64",
+        target_arch = "s390x",
     )
 ))]
 mod hide {
@@ -64,7 +66,7 @@ mod hide {
 }
 
 #[cfg(not(all(
-    not(miri),
+    not(any(miri, side_channel_toolkit_msan)),
     any(
         target_arch = "x86",
         target_arch = "x86_64",
@@ -73,6 +75,7 @@ mod hide {
         target_arch = "riscv32",
         target_arch = "riscv64",
         target_arch = "loongarch64",
+        target_arch = "s390x",
     )
 )))]
 mod hide {

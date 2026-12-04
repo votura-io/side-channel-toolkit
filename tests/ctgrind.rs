@@ -1,6 +1,6 @@
 //! Outside Valgrind the hooks change nothing, with or without the feature `ctgrind`. With it,
-//! on x86-64 and AArch64, this runs Valgrind's client requests natively, where they must do
-//! nothing.
+//! on x86-64, AArch64, x86, RISC-V 64, s390x and PowerPC 64, this runs Valgrind's client requests
+//! natively, where they must do nothing. CI runs it on the last four under QEMU.
 
 use side_channel_toolkit::ctgrind::{self, Plain};
 
@@ -31,9 +31,36 @@ fn outside_valgrind_the_requests_say_so() {
         ctgrind::ENABLED,
         cfg!(all(
             feature = "ctgrind",
-            any(target_arch = "x86_64", target_arch = "aarch64")
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "powerpc64",
+            )
         ))
     );
+    assert_eq!(ctgrind::MSAN, cfg!(side_channel_toolkit_msan));
+}
+
+/// The requests return their default outside Valgrind, many times over, so that a sequence that
+/// changed a register it should not would show in the values around it.
+#[test]
+fn the_requests_keep_the_registers_around_them() {
+    let mut acc = 0u64;
+    for i in 0..1000u64 {
+        let mut x = [i as u8; 3];
+        ctgrind::secret(&mut x);
+        acc = acc.wrapping_mul(31).wrapping_add(u64::from(x[0]) + i);
+        assert!(!ctgrind::running_on_valgrind());
+        ctgrind::public(&mut x);
+        assert_eq!(x, [i as u8; 3]);
+    }
+    let expected = (0..1000u64).fold(0u64, |acc, i| {
+        acc.wrapping_mul(31).wrapping_add(u64::from(i as u8) + i)
+    });
+    assert_eq!(acc, expected);
 }
 
 /// A type of the caller's whose bytes are all values can be marked.

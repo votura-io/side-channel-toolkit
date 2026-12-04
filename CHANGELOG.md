@@ -3,6 +3,33 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- `spec`: `spec::barrier`, a speculation barrier (`lfence` on x86, `sb` on AArch64, or `dsb nsh`
+  and `isb` without FEAT_SB), and `spec::index`, an index clamped into bounds without a branch
+  (Linux's `array_index_nospec`, with `csdb` on AArch64). `spec::HAS_BARRIER` tells whether the
+  barrier is an instruction on the target.
+- `zkt`: `zkt::is_supported`, whether a RISC-V processor has Zkt, at compile time or on Linux
+  through the system call `riscv_hwprobe`. The primitives of `ct` on riscv64gc and riscv32imc
+  compile to instructions on Zkt's list only, apart from memory accesses at public addresses and
+  branches on public lengths.
+- `ctgrind`: Valgrind's client requests on x86, RISC-V 64, s390x and PowerPC 64, PowerPC from
+  Rust 1.95. MemorySanitizer as a second back end of the hooks, with `--cfg
+  side_channel_toolkit_msan` on nightly, and `ctgrind::MSAN`. In that build `ct` uses its portable
+  back end with `black_box`, since MemorySanitizer reports a secret that enters inline assembly.
+- `scripts/msan-selftest.sh`, the self-test under MemorySanitizer, `scripts/cross-test.sh`, the
+  tests under QEMU, and `scripts/valgrind-emulated.sh`, the Valgrind self-test with the Valgrind of
+  another architecture under QEMU. CI runs the tests on x86, RISC-V 64 (with and without Zkt),
+  PowerPC 64 and s390x, the Valgrind self-test on x86 natively and on PowerPC 64 and RISC-V 64
+  under QEMU, and the self-test under MemorySanitizer.
+
+### Changed
+
+- `dit::DitGuard` uses `spec::barrier` after setting DIT, the same barrier as before.
+- The portable back end of `ct` keeps its values in registers on s390x too.
+
 ## [0.1.4] - 2026-12-03
 
 ### Added

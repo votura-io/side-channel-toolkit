@@ -71,8 +71,9 @@ missing_docs = "warn"
 unreachable_pub = "warn"
 unsafe_op_in_unsafe_fn = "deny"
 # `--cfg side_channel_toolkit_portable` selects the portable back end of `ct` on x86-64 and
-# AArch64, to test it there.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(side_channel_toolkit_portable)"] }
+# AArch64, to test it there. `--cfg side_channel_toolkit_msan` turns the hooks of `ctgrind` into
+# MemorySanitizer's poisoning, for a nightly build with `-Zsanitizer=memory`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(side_channel_toolkit_portable)", "cfg(side_channel_toolkit_msan)"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"
