@@ -29,6 +29,9 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
 - `dit::DitGuard` uses `spec::barrier` after setting DIT, the same barrier as before.
 - The portable back end of `ct` keeps its values in registers on s390x too.
+- The README tells what the raw measurements of the control that flags now and then on GitHub's
+  arm64 runner show: the fixed class one step of its counter slower at the first position of a
+  block, in some runs and not others, for a cause not found yet.
 
 ## [0.1.4] - 2026-12-03
 

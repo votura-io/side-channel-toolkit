@@ -12,8 +12,8 @@
 //! every target behaves as expected. A test whose verdict is not the expected one runs once more
 //! with another seed, and fails only if the repeat agrees: a statistic lands beyond the threshold
 //! now and then without a leak (one control in 261 on an Apple M4 and an AMD EPYC, and the control
-//! of `lt_slices` in two runs of three on GitHub's arm64 runner, for a cause not found yet), while
-//! a leak, and a leaky twin that works, shows every time. On AArch64
+//! of `lt_slices` in 5 runs of 30 on GitHub's arm64 runner, for a cause not found yet), while a
+//! leak, and a leaky twin that works, shows every time. On AArch64
 //! the targets run with DIT set where the processor has it, unless `--no-dit`, since the
 //! primitives of `ct` rely on it there.
 //!
