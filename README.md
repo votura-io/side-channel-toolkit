@@ -27,7 +27,7 @@ counters in `timing`, and the system call that asks Linux for Zkt.
 
 ```toml
 [dependencies]
-side-channel-toolkit = "0.1.5"
+side-channel-toolkit = "0.1.6"
 ```
 
 ## Constant-time primitives
