@@ -1,6 +1,7 @@
 //! The bare-metal test of side-channel-toolkit under qemu-system: every primitive of `ct`, and
-//! `spec::index`, against plain Rust, on Cortex-M0, M3, M4 and M33 and on RV32. It reports through
-//! semihosting and exits with status 0 when every check holds (`scripts/qemu-system-test.sh`).
+//! `spec::index`, against plain Rust, and the stack wipes and measurements of `wipe`, on Cortex-M0,
+//! M3, M4 and M33 and on RV32. It reports through semihosting and exits with status 0 when every
+//! check holds (`scripts/qemu-system-test.sh`).
 //!
 //! On RV32 it also counts the instructions that each primitive retires, with `minstret`, which
 //! QEMU's `-icount` makes exact, and fails unless the count is the same on every input, while
@@ -17,7 +18,7 @@ use core::fmt::{self, Write};
 
 use side_channel_toolkit::{
     ct::{self, Mask},
-    spec,
+    spec, wipe,
 };
 
 /// The semihosting operation that writes a string ending in 0.
@@ -518,6 +519,46 @@ fn spec_index() {
     spec::barrier();
 }
 
+/// A secret that [`leave_on_stack`] copies to the deepest bytes of its frame.
+static SECRET: [u8; 16] = *b"\x9e\x37\x79\xb9\x7f\x4a\x7c\x15\xf3\x9c\xc0\x60\x5c\xed\xc8\x34";
+
+/// Copies `secret` to the start of a local array of `L` bytes, the deepest part of its frame, and
+/// returns without wiping it.
+#[inline(never)]
+fn leave_on_stack<const L: usize>(secret: &[u8; 16]) -> u8 {
+    let mut frame = [0u8; L];
+    frame[..16].copy_from_slice(secret);
+    core::hint::black_box(&mut frame);
+    frame.iter().fold(0, |acc, &b| acc ^ b)
+}
+
+/// The stack: the measured depth of a frame of 1 KiB, and a secret that it left, found there,
+/// still there after a wipe too shallow, and gone after one deep enough.
+fn stack() {
+    let depth = wipe::stack_depth::<4096>(|| {
+        core::hint::black_box(leave_on_stack::<1024>(&SECRET));
+    });
+    assert!((1024..1024 + 256).contains(&depth), "stack depth {depth}");
+    core::hint::black_box(leave_on_stack::<1024>(&SECRET));
+    let found = wipe::find_on_stack::<4096>(&SECRET);
+    assert!(
+        found.is_some_and(|d| d > 512 && d <= depth),
+        "secret at {found:?}, depth {depth}"
+    );
+    core::hint::black_box(leave_on_stack::<1024>(&SECRET));
+    wipe::wipe_stack::<32>();
+    let shallow = wipe::find_on_stack::<4096>(&SECRET);
+    assert_eq!(shallow, found, "after a wipe of 32 bytes");
+    core::hint::black_box(leave_on_stack::<1024>(&SECRET));
+    wipe::wipe_stack::<2048>();
+    let deep = wipe::find_on_stack::<4096>(&SECRET);
+    assert_eq!(deep, None, "after a wipe of 2048 bytes");
+    print(format_args!(
+        "stack: a frame of 1024 bytes measured {depth} deep, its secret found {} deep\n",
+        found.unwrap_or(0)
+    ));
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main() -> ! {
     print(format_args!(
@@ -549,6 +590,7 @@ extern "C" fn main() -> ! {
     tables();
     masks();
     spec_index();
+    stack();
     #[cfg(target_arch = "riscv32")]
     instruction_counts(&mut rng);
     print(format_args!("ok: every check holds\n"));

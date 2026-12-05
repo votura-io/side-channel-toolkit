@@ -17,13 +17,16 @@ Defences and checks against timing side channels, for cryptographic code in Rust
   branches, memory addresses and divisions that depend on secrets, with the binary `ct-asmcheck`.
 - [`timing`] (feature `timing`): timing tests in the manner of dudect, with cropping, a
   second-order test and cycle counters, that report the smallest leak they could have missed.
-- [`wipe`]: wiping secrets from memory, by hand, on drop and on the stack.
+- [`wipe`]: wiping secrets from memory, by hand, on drop, from a vector that grows, and on the
+  stack to a measured depth, and memory locked out of swap and core dumps.
 - [`zkt`]: whether a RISC-V processor has Zkt, its promise of data-independent latency.
 
 The crate is `no_std` and depends only on `zeroize` by default. Its `unsafe` code is the inline
 assembly of `ct` and `spec`, the instructions that set DIT, Valgrind's requests and
-MemorySanitizer's interface, the volatile writes that wipe memory, the reading of the processor's
-counters in `timing`, and the system call that asks Linux for Zkt.
+MemorySanitizer's interface, the volatile writes that wipe memory, the instructions that read
+the stack for `wipe::stack_depth`, the system calls that map and lock the memory of
+`wipe::Locked`, the reading of the processor's counters in `timing`, and the system call that
+asks Linux for Zkt.
 
 ```toml
 [dependencies]
@@ -383,13 +386,25 @@ their timing does not.
 `wipe::wipe` overwrites bytes with zeros by volatile writes, which the compiler may neither
 remove nor move after a later access. `wipe::Secret` wraps a value that `zeroize` can wipe and
 wipes it when it is dropped, and `wipe::Scratch` (feature `alloc`) is a byte buffer wiped over
-its whole allocation when it is dropped. `wipe::wipe_stack` overwrites the stack below its
-caller's frame, where the functions that the caller called left copies of secrets that no type
-owns, such as the key schedule of a cipher.
+its whole allocation when it is dropped. A `Vec` that grows hands its old allocation to the
+allocator as it was, inside a `Secret` too, so `wipe::SecretVec` (feature `alloc`) is a vector of
+plain values that wipes the allocation it moves out of when it grows, the values it drops when it
+shrinks, and its allocation when it is dropped. `wipe::Locked` (feature `lock`) is a byte buffer
+in pages of its own that the operating system keeps out of swap and, on Linux, out of core
+dumps, wiped before it is unlocked. It reports a refused lock, `RLIMIT_MEMLOCK` for one, rather
+than hand out memory that is not locked.
+
+`wipe::wipe_stack` overwrites the stack below its caller's frame, where the functions that the
+caller called left copies of secrets that no type owns, such as the key schedule of a cipher.
+`wipe::stack_depth` measures how deep a computation writes by painting the stack, so that a test
+can hold the wipe to a measured depth and fail when a change deepens the stack, and
+`wipe::find_on_stack` looks for a secret that a computation left there. They read the stack by
+inline assembly, on x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x.
 
 ```rust
 use side_channel_toolkit::wipe::{self, Secret};
 
+#[inline(never)]
 fn derive(seed: &[u8; 32]) -> u8 {
     let mut state = Secret::new(*seed);
     state[0] ^= 0x5a;
@@ -401,17 +416,26 @@ let mut seed = [7u8; 32];
 assert_eq!(derive(&seed), 0x5a);
 wipe::wipe(&mut seed);
 assert_eq!(seed, [0; 32]);
+
+// How deep `derive` writes, measured, and a wipe that covers it with room to spare.
+# #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+assert!(wipe::stack_depth::<65536>(|| { core::hint::black_box(derive(&[1; 32])); }) < 2048);
+core::hint::black_box(derive(&[1; 32]));
 wipe::wipe_stack_after::<4096>();
 ```
 
-The functions wipe whenever they are called. What wipes by itself, the drops of `Secret` and
-`Scratch` and `wipe::wipe_stack_after`, does so only with the feature `zeroize`, on by default,
-so that a build can trade it for speed (`wipe::ENABLED`). Wiping is best effort: the compiler
-may copy a secret into registers and stack slots that no wiped object owns, a vector that grows
-leaves its old buffer to the allocator unwiped, and nothing here reaches pages swapped to disk or
-a core dump. This crate's tests check, with an allocator that inspects each freed block, that
-`Secret` and `Scratch` hand their memory back as zeros with the feature and untouched without
-it.
+The functions wipe whenever they are called. What wipes by itself, the drops of `Secret`,
+`Scratch`, `SecretVec` and `Locked`, what a `SecretVec` leaves when it grows or shrinks, and
+`wipe::wipe_stack_after`, does so only with the feature `zeroize`, on by default, so that a build
+can trade it for speed (`wipe::ENABLED`). Wiping is best effort: the compiler may copy a secret
+into registers and stack slots that no wiped object owns, and nothing but `Locked` keeps the
+operating system from copying memory to disk or into a core dump. This crate's tests check, with
+an allocator that inspects each freed block, that `Secret`, `Scratch` and `SecretVec` hand their
+memory back as zeros with the feature and untouched without it, and that a `Vec` that grows
+does not. They check that a secret that a function left on the stack is found there, is still
+there after a wipe too shallow and is gone after one deep enough, and on Linux, from
+`/proc/self/smaps`, that the pages of `Locked` are locked and left out of core dumps and those
+of a vector are not, and under `ulimit -l 0` that `Locked` reports the refusal.
 
 ## Features
 
@@ -420,12 +444,13 @@ it.
 | `std` | yes | Detects DIT and the speculation barrier (`dit`, `spec`) at run time. Without it, only the target's compile-time features count. |
 | `rayon` | no | `dit::pool` and `dit::pool_builder`. Implies `std`. |
 | `ctgrind` | no | The Valgrind client requests behind `ctgrind`, on x86-64, AArch64, x86, RISC-V 64, s390x, PowerPC 64 (Rust 1.95 there) and 32-bit Arm Linux. |
-| `alloc` | yes, through `std` | `wipe::Scratch`, `wipe::wipe_vec`, and the wiping of vectors by `zeroize`. |
-| `zeroize` | yes | What wipes by itself: the drops of `wipe::Secret` and `wipe::Scratch`, and `wipe::wipe_stack_after`. |
+| `alloc` | yes, through `std` | `wipe::Scratch`, `wipe::SecretVec`, `wipe::wipe_vec`, and the wiping of vectors by `zeroize`. |
+| `zeroize` | yes | What wipes by itself: the drops of `wipe::Secret`, `wipe::Scratch`, `wipe::SecretVec` and `wipe::Locked`, what a `SecretVec` leaves when it grows or shrinks, and `wipe::wipe_stack_after`. |
+| `lock` | no | `wipe::Locked`, on Unix and Windows. Implies `std`, adds libc on Unix. |
 | `subtle` | no | Conversions between `ct::Mask` and `subtle::Choice`, both ways. |
 | `ctutils` | no | Conversions between `ct::Mask` and `ctutils::Choice`, both ways. Needs Rust 1.87. |
 | `asmcheck` | no | `asmcheck` and the binary `ct-asmcheck`. Implies `std`. |
-| `timing` | no | `timing` and the example `timing_selftest`. Implies `std`, adds libc on Linux. |
+| `timing` | no | `timing` and the example `timing_selftest`. Implies `std`, adds libc on Unix. |
 
 ## Status
 

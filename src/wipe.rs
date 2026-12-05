@@ -4,28 +4,42 @@
 //! is aligned and of single bytes at its ends, followed by a compiler fence, so that the compiler
 //! neither removes the writes nor moves them after a later access. With the feature `alloc`,
 //! [`wipe_vec`] does the same to the whole allocation of a vector of plain values, spare capacity
-//! included, and [`Scratch`] is a byte buffer wiped this way when it is dropped. [`Secret`] wraps
-//! any value that `zeroize` can wipe and wipes it when it is dropped. [`wipe_stack`] overwrites
-//! the stack below its caller's frame, where the frames of the functions that the caller called
-//! kept their locals: copies of secrets that no type owns, such as the key schedule of a cipher
-//! or a hash state moved between frames (libsodium's `sodium_stackzero` does the same).
+//! included, [`Scratch`] is a byte buffer wiped this way when it is dropped, and [`SecretVec`] is a
+//! vector of plain values that also wipes the allocation it moves out of when it grows and the
+//! values it drops when it shrinks. [`Secret`] wraps any value that `zeroize` can wipe and wipes it
+//! when it is dropped. With the feature `lock`, [`Locked`] is a byte buffer in pages of its own
+//! that the operating system keeps out of swap, and on Linux out of core dumps.
 //!
-//! The functions wipe whenever they are called. What wipes by itself, the drops of [`Scratch`]
-//! and [`Secret`] and the calls of [`wipe_stack_after`], does so only with the feature `zeroize`,
-//! on by default ([`ENABLED`]), so that a build can trade it for speed.
+//! [`wipe_stack`] overwrites the stack below its caller's frame, where the frames of the functions
+//! that the caller called kept their locals: copies of secrets that no type owns, such as the key
+//! schedule of a cipher or a hash state moved between frames (libsodium's `sodium_stackzero` does
+//! the same). [`stack_depth`] measures how deep a computation writes, by painting the stack, so
+//! that a test can hold the wipe to a measured depth, and [`find_on_stack`] looks for a secret
+//! that a computation left there.
+//!
+//! The functions wipe whenever they are called. What wipes by itself, the drops of [`Scratch`],
+//! [`SecretVec`], [`Secret`] and [`Locked`], what a [`SecretVec`] leaves when it grows or shrinks,
+//! and the calls of [`wipe_stack_after`], does so only with the feature `zeroize`, on by default
+//! ([`ENABLED`]), so that a build can trade it for speed.
 //!
 //! Wiping is best effort. The compiler may copy a secret into registers and stack slots that no
-//! wiped object owns, a vector that grows leaves its old buffer to the allocator unwiped, and
-//! nothing here reaches the copies that the operating system makes, such as pages swapped to disk
-//! or a core dump.
+//! wiped object owns, a `Vec` that grows leaves its old allocation to the allocator unwiped (a
+//! [`SecretVec`] does not), and nothing but [`Locked`] keeps the operating system from copying
+//! memory, into pages swapped to disk or a core dump.
 
 use core::{
+    mem::MaybeUninit,
     ops::{Deref, DerefMut},
     sync::atomic::{Ordering, compiler_fence},
 };
 
 #[cfg(feature = "alloc")]
 use alloc::{vec, vec::Vec};
+
+#[cfg(all(feature = "lock", any(unix, windows)))]
+mod locked;
+#[cfg(all(feature = "lock", any(unix, windows)))]
+pub use locked::Locked;
 use zeroize::Zeroize;
 
 /// Whether secrets are wiped by themselves: on drop and after an operation (the feature
@@ -36,21 +50,33 @@ pub const ENABLED: bool = cfg!(feature = "zeroize");
 ///
 /// # Safety
 /// `ptr` is valid for writes of `len` bytes.
+#[inline]
 unsafe fn wipe_raw(ptr: *mut u8, len: usize) {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { fill_raw(ptr, len, 0) }
+}
+
+/// Writes `byte` into `len` bytes from `ptr` by volatile writes, of eight bytes where the bytes
+/// are aligned and of single bytes at their ends, followed by a compiler fence.
+///
+/// # Safety
+/// `ptr` is valid for writes of `len` bytes.
+unsafe fn fill_raw(ptr: *mut u8, len: usize, byte: u8) {
     let head = ptr.align_offset(8).min(len);
     let words = (len - head) / 8;
+    let word = u64::from_ne_bytes([byte; 8]);
     // SAFETY: every write stays in the `len` bytes from `ptr` (the caller's promise), and the
     // words are aligned, from `head` on.
     unsafe {
         for i in 0..head {
-            ptr.add(i).write_volatile(0);
+            ptr.add(i).write_volatile(byte);
         }
         let middle = ptr.add(head).cast::<u64>();
         for i in 0..words {
-            middle.add(i).write_volatile(0);
+            middle.add(i).write_volatile(word);
         }
         for i in head + 8 * words..len {
-            ptr.add(i).write_volatile(0);
+            ptr.add(i).write_volatile(byte);
         }
     }
     compiler_fence(Ordering::SeqCst);
@@ -130,8 +156,189 @@ impl core::fmt::Debug for Scratch {
     }
 }
 
+/// A vector of plain values that wipes the memory it leaves behind, with the feature `zeroize`
+/// ([`ENABLED`]): when it grows, the allocation it moves out of, when it shrinks, the elements it
+/// drops, and when it is dropped, its whole allocation, spare capacity included, by the writes of
+/// [`wipe_vec`]. A `Vec` that grows hands its old allocation to the allocator as it was, and so
+/// does a `Secret<Vec<T>>` or a wrapper that derefs to `Vec`, so `SecretVec` derefs to a slice
+/// instead, and every method that can grow it allocates anew, copies, and wipes the old
+/// allocation before it frees it. `T: Copy`, as for [`wipe_vec`]: an element needs no drop, and
+/// zero bytes need not be a valid `T`, since a wiped element is never read again.
+///
+/// ```
+/// use side_channel_toolkit::wipe::SecretVec;
+///
+/// let mut shares = SecretVec::with_capacity(2);
+/// for share in [3u64, 5, 7] {
+///     // The third push moves to a larger allocation and wipes the first one.
+///     shares.push(share);
+/// }
+/// assert_eq!(*shares, [3, 5, 7]);
+/// shares.truncate(1);
+/// assert_eq!(*shares, [3]);
+/// ```
+#[cfg(feature = "alloc")]
+pub struct SecretVec<T: Copy>(Vec<T>);
+
+#[cfg(feature = "alloc")]
+impl<T: Copy> SecretVec<T> {
+    /// An empty vector, which allocates nothing until it grows.
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// An empty vector with room for `capacity` values, so that it grows only beyond them.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    /// Takes over `values`, to wipe them from now on. The allocations that `values` left behind
+    /// before, if it grew, are out of reach.
+    pub fn from_vec(values: Vec<T>) -> Self {
+        Self(values)
+    }
+
+    /// How many values it has room for without moving.
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    /// Makes room for `additional` more values: if the allocation is too small, moves to one of
+    /// at least twice the capacity and wipes the old one.
+    ///
+    /// # Panics
+    /// If the capacity overflows `usize`, or on the conditions of `Vec::with_capacity`.
+    pub fn reserve(&mut self, additional: usize) {
+        let needed = self
+            .0
+            .len()
+            .checked_add(additional)
+            .expect("capacity overflow");
+        if needed <= self.0.capacity() {
+            return;
+        }
+        // At least twice the capacity, and no less than a `Vec` starts with, so that pushes
+        // move and wipe a logarithmic number of times.
+        let least = match core::mem::size_of::<T>() {
+            1 => 8,
+            2..=1024 => 4,
+            _ => 1,
+        };
+        let capacity = needed.max(self.0.capacity().saturating_mul(2)).max(least);
+        let mut grown = Vec::with_capacity(capacity);
+        grown.extend_from_slice(&self.0);
+        let mut old = core::mem::replace(&mut self.0, grown);
+        if ENABLED {
+            wipe_vec(&mut old);
+        }
+    }
+
+    /// Appends `value`.
+    pub fn push(&mut self, value: T) {
+        self.reserve(1);
+        self.0.push(value);
+    }
+
+    /// Appends `values`.
+    pub fn extend_from_slice(&mut self, values: &[T]) {
+        self.reserve(values.len());
+        self.0.extend_from_slice(values);
+    }
+
+    /// Removes the last value, wipes its place, and returns it.
+    pub fn pop(&mut self) -> Option<T> {
+        let value = self.0.pop()?;
+        self.wipe_spare(self.0.len() + 1);
+        Some(value)
+    }
+
+    /// Makes it `len` values long, by copies of `value` at the end or by [`Self::truncate`].
+    pub fn resize(&mut self, len: usize, value: T) {
+        let old = self.0.len();
+        if len > old {
+            self.reserve(len - old);
+        }
+        self.0.resize(len, value);
+        self.wipe_spare(old);
+    }
+
+    /// Keeps the first `len` values and wipes the places of the rest.
+    pub fn truncate(&mut self, len: usize) {
+        let old = self.0.len();
+        self.0.truncate(len);
+        self.wipe_spare(old);
+    }
+
+    /// Removes every value and wipes their places.
+    pub fn clear(&mut self) {
+        self.truncate(0);
+    }
+
+    /// Wipes the places from the length up to `end`, which held values before.
+    fn wipe_spare(&mut self, end: usize) {
+        let len = self.0.len();
+        if ENABLED && end > len {
+            // SAFETY: the places from `len` to `end` are inside the allocation, which held values
+            // there, and no value is read from them again before it is written (they are past the
+            // length).
+            unsafe {
+                wipe_raw(
+                    self.0.as_mut_ptr().add(len).cast::<u8>(),
+                    (end - len) * core::mem::size_of::<T>(),
+                )
+            }
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<T: Copy> Default for SecretVec<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<T: Copy> Deref for SecretVec<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<T: Copy> DerefMut for SecretVec<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.0
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<T: Copy> Drop for SecretVec<T> {
+    fn drop(&mut self) {
+        if ENABLED {
+            wipe_vec(&mut self.0);
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<T: Copy> core::fmt::Debug for SecretVec<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "SecretVec({} values)", self.0.len())
+    }
+}
+
 /// A value wiped by its own `Zeroize` when it is dropped, with the feature `zeroize`
 /// ([`ENABLED`]): `zeroize::Zeroizing`, but for the feature.
+///
+/// It holds the value in place, so a move, such as a return from a function, may leave a copy in
+/// the frame it leaves, which [`wipe_stack`] reaches and the drop does not. And it derefs to the
+/// value itself: a `Secret<Vec<T>>` that grows through `DerefMut` leaves its old allocation
+/// unwiped, as a `Vec` does, so a vector that grows is a [`SecretVec`].
 pub struct Secret<T: Zeroize>(T);
 
 impl<T: Zeroize> Secret<T> {
@@ -173,7 +380,7 @@ impl<T: Zeroize> core::fmt::Debug for Secret<T> {
 
 /// [`wipe_stack`], after an operation on secrets, where secrets are wiped by themselves
 /// ([`ENABLED`]).
-#[inline]
+#[inline(always)]
 pub fn wipe_stack_after<const N: usize>() {
     if ENABLED {
         wipe_stack::<N>();
@@ -182,10 +389,228 @@ pub fn wipe_stack_after<const N: usize>() {
 
 /// Overwrites `N` bytes of the stack below the caller's frame with zeros (module docs). It runs
 /// after the computation whose frames it overwrites, from a caller that sits above them, and `N`
-/// is at most what the stack has room for.
-#[inline(never)]
+/// is at most what the stack has room for. [`stack_depth`] measures the `N` that a computation
+/// needs.
+#[inline(always)]
 pub fn wipe_stack<const N: usize>() {
-    let mut area = [0u8; N];
-    wipe(&mut area);
-    core::hint::black_box(&area);
+    stack_area::<N>(0);
+}
+
+/// Writes `byte` into an area of `N` bytes of the stack right below the caller's frame, and
+/// returns the address of the area: one function for [`wipe_stack`] and [`stack_depth`], so that
+/// the bytes that a wipe overwrites are the ones that the measurement painted.
+#[inline(never)]
+fn stack_area<const N: usize>(byte: u8) -> usize {
+    let mut area = MaybeUninit::<[u8; N]>::uninit();
+    let ptr = area.as_mut_ptr().cast::<u8>();
+    // SAFETY: the area is `N` bytes, valid for writes.
+    unsafe { fill_raw(ptr, N, byte) };
+    ptr as usize
+}
+
+/// How many bytes of the stack below the caller's frame `f` writes, measured up to `N` bytes: the
+/// `N` that [`wipe_stack`] needs after `f`, called from where `stack_depth` was called.
+///
+/// It paints the `N` bytes that [`wipe_stack`] would overwrite, runs `f`, and finds the deepest
+/// byte that is no longer paint, twice, with two paints, and returns the larger depth. A result of
+/// `N` means that `f` reached the bottom of the area and may go deeper, so measure again with a
+/// larger `N`. The depth includes the frame that calls `f`, a few dozen bytes that a call from the
+/// caller's own frame does not need, and it is the depth of the run measured: a branch that `f`
+/// takes on other inputs, an interrupt or a signal handler may write deeper. So a test measures
+/// `f` on the inputs that go deepest and checks that the depth stays below the `N` of the wipe
+/// with room to spare, so that a change that deepens the stack fails the test:
+///
+/// ```
+/// # #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] {
+/// use side_channel_toolkit::wipe;
+///
+/// #[inline(never)]
+/// fn sign(key: &[u8; 32]) -> u8 {
+///     let mut state = [0u8; 512];
+///     state[..32].copy_from_slice(key);
+///     core::hint::black_box(&mut state);
+///     state.iter().fold(0, |acc, &b| acc ^ b)
+/// }
+///
+/// let depth = wipe::stack_depth::<65536>(|| {
+///     core::hint::black_box(sign(core::hint::black_box(&[7; 32])));
+/// });
+/// assert!(depth < 4096 - 512, "{depth} bytes");
+/// // So `wipe::wipe_stack_after::<4096>()` after `sign` covers its frames.
+/// # }
+/// ```
+///
+/// The paint is read by inline assembly, which the compiler cannot see into, so the result is a
+/// measurement that nothing in Rust's semantics guarantees. It is available on the architectures
+/// where this crate's tests run it: x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "s390x"
+))]
+pub fn stack_depth<const N: usize>(mut f: impl FnMut()) -> usize {
+    let mut depth = 0;
+    for paint in [0xa5, 0x5a] {
+        let area = stack_area::<N>(paint);
+        call(&mut f);
+        // No call from here on, whose frame would overwrite the area. `f` is done, so whatever
+        // differs from the paint is what it wrote.
+        let mut i = 0;
+        while i < N && read_byte(area + i) == paint {
+            i += 1;
+        }
+        if N - i > depth {
+            depth = N - i;
+        }
+    }
+    depth
+}
+
+/// Calls `f` in a frame of its own, below its caller's.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "s390x"
+))]
+#[inline(never)]
+fn call(f: &mut impl FnMut()) {
+    f();
+}
+
+/// How deep below the caller's stack pointer the `N` bytes there hold `needle`, or `None`: a
+/// test that a computation leaves no copy of a secret on the stack, or that [`wipe_stack`]
+/// removed it. It reads the stack as the computation left it, from where the caller calls it, and
+/// makes no call while it reads, and the depth is that of the occurrence nearest the caller:
+///
+/// ```
+/// # #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] {
+/// use side_channel_toolkit::wipe;
+///
+/// static KEY: [u8; 16] = *b"0123456789abcdef";
+///
+/// #[inline(never)]
+/// fn expand(key: &[u8; 16]) -> u8 {
+///     let mut schedule = [*key; 8];
+///     core::hint::black_box(&mut schedule);
+///     schedule[7][15]
+/// }
+///
+/// core::hint::black_box(expand(&KEY));
+/// wipe::wipe_stack::<4096>();
+/// assert_eq!(wipe::find_on_stack::<4096>(&KEY), None);
+/// # }
+/// ```
+///
+/// Like [`stack_depth`], it reads the stack by inline assembly, so it only reports what it finds
+/// there: a `None` is evidence, not a proof. `N` is at most what the stack has room for, and an
+/// empty `needle` is never found.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "s390x"
+))]
+#[inline(always)]
+pub fn find_on_stack<const N: usize>(needle: &[u8]) -> Option<usize> {
+    let (start, len) = (needle.as_ptr() as usize, needle.len());
+    let top = stack_pointer();
+    if len == 0 || len > N {
+        return None;
+    }
+    // No call from here on, whose frame would overwrite what is being searched.
+    let mut depth = len;
+    while depth <= N {
+        let at = top - depth;
+        let mut j = 0;
+        while j < len && read_byte(at + j) == read_byte(start + j) {
+            j += 1;
+        }
+        if j == len {
+            return Some(depth);
+        }
+        depth += 1;
+    }
+    None
+}
+
+/// The byte at `address`, read by an instruction that the compiler cannot see into. Its story, in
+/// the terms of Ralf Jung's "How to use storytelling to fit inline assembly into Rust"
+/// (<https://www.ralfj.de/blog/2026/03/13/inline-asm.html>, which discusses painting the stack),
+/// is that it returns an arbitrary byte: Rust code never reads the stack below its frames, which
+/// holds no live value, and what the instruction returns is a measurement that nothing
+/// guarantees, which is all that painting the stack gives.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "s390x"
+))]
+#[inline(always)]
+fn read_byte(address: usize) -> u8 {
+    let value: u32;
+    // SAFETY: the address is in the stack, mapped and readable, or in `needle`, and the
+    // instruction only loads a byte from it into a register.
+    unsafe {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        core::arch::asm!("movzx {v:e}, byte ptr [{p}]", p = in(reg) address, v = lateout(reg) value,
+            options(nostack, readonly, preserves_flags));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("ldrb {v:w}, [{p}]", p = in(reg) address, v = lateout(reg) value,
+            options(nostack, readonly, preserves_flags));
+        #[cfg(target_arch = "arm")]
+        core::arch::asm!("ldrb {v}, [{p}]", p = in(reg) address, v = lateout(reg) value,
+            options(nostack, readonly, preserves_flags));
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+        core::arch::asm!("lbu {v}, 0({p})", p = in(reg) address, v = lateout(reg) value,
+            options(nostack, readonly, preserves_flags));
+        // `reg_addr`: register 0 as a base would mean address 0.
+        #[cfg(target_arch = "s390x")]
+        core::arch::asm!("llgc {v}, 0({p})", p = in(reg_addr) address, v = lateout(reg) value,
+            options(nostack, readonly, preserves_flags));
+    }
+    value as u8
+}
+
+/// The stack pointer, read by an instruction whose story is that it returns an arbitrary address
+/// ([`read_byte`]).
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "s390x"
+))]
+#[inline(always)]
+fn stack_pointer() -> usize {
+    let sp: usize;
+    // SAFETY: the instruction only copies the stack pointer into a register.
+    unsafe {
+        #[cfg(target_arch = "x86")]
+        core::arch::asm!("mov {}, esp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+        core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        #[cfg(target_arch = "s390x")]
+        core::arch::asm!("lgr {}, %r15", out(reg) sp, options(nomem, nostack, preserves_flags));
+    }
+    sp
 }

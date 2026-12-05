@@ -3,6 +3,30 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- `wipe::SecretVec` (feature `alloc`): a vector of plain values that wipes the allocation it
+  moves out of when it grows, the values it drops when it shrinks, and its allocation when it is
+  dropped. It derefs to a slice, so no method of `Vec` can move it unwiped.
+- `wipe::stack_depth`: how deep a computation writes below its caller's frame, measured by
+  painting the stack, so that a test can hold `wipe::wipe_stack` to a measured depth.
+  `wipe::find_on_stack`: where a secret that a computation left lies on the stack. Both read
+  the stack by inline assembly, on x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x.
+- `wipe::Locked` (feature `lock`): a byte buffer in pages of its own, locked out of swap
+  (`mlock`, `VirtualLock`) and on Linux and Android out of core dumps (`MADV_DONTDUMP`), wiped
+  before it is unlocked. It reports a refused lock instead of handing out memory that is not
+  locked.
+
+### Changed
+
+- `wipe::wipe_stack` fills its area through the function whose area `wipe::stack_depth` paints,
+  and it and `wipe::wipe_stack_after` are inlined into their caller, so that the area sits right
+  below the caller's frame.
+- libc is a dependency on every Unix, with the feature `lock` or `timing`, instead of on Linux
+  only.
+
 ## [0.1.6] - 2026-12-06
 
 ### Added

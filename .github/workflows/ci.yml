@@ -65,15 +65,21 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --no-default-features
       # Without `zeroize`: the drops of `wipe` leave memory as it was.
-      - run: cargo test --locked --no-default-features --features std
+      - run: cargo test --locked --no-default-features --features std,lock
       # ctutils needs Rust 1.87, so 1.85 runs every feature but it.
       - run: cargo test --locked --all-features
         if: matrix.toolchain != '1.85'
-      - run: cargo test --locked --features rayon,ctgrind,subtle,asmcheck,timing
+      - run: cargo test --locked --features rayon,ctgrind,subtle,asmcheck,timing,lock
         if: matrix.toolchain == '1.85'
+      # A refused lock: `wipe::Locked` must report it.
+      - run: |
+          ulimit -l 0
+          cargo test --locked --features lock --test wipe -- --ignored locked_reports_a_refusal
+        if: runner.os == 'Linux'
       # Optimized code, where the inline assembly of `ct` meets the register allocator, and the
-      # `subtle::Choice` of 2 that only a release build of subtle accepts.
-      - run: cargo test --locked --release --features subtle
+      # `subtle::Choice` of 2 that only a release build of subtle accepts. And the stack, which
+      # optimized frames use otherwise.
+      - run: cargo test --locked --release --features subtle,lock
       # The portable back end of `ct`, on targets that have an assembly one.
       - run: cargo test --locked --features subtle
         env:
