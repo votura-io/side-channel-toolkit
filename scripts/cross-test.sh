@@ -4,7 +4,7 @@
 #
 #     scripts/cross-test.sh i686-unknown-linux-gnu | riscv64gc-unknown-linux-gnu |
 #         powerpc64le-unknown-linux-gnu | s390x-unknown-linux-gnu |
-#         thumbv7neon-unknown-linux-gnueabihf
+#         thumbv7neon-unknown-linux-gnueabihf | armv7-unknown-linux-gnueabihf
 #
 # On riscv64 it runs the tests on a CPU with Zkt and then the test of `zkt` on one without, each
 # time telling the test which answer to expect.
@@ -14,6 +14,8 @@ target="${1:?usage: $0 TARGET}"
 export CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER="${I686_LINKER:-i686-linux-gnu-gcc}"
 export CARGO_TARGET_THUMBV7NEON_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
 export CARGO_TARGET_THUMBV7NEON_UNKNOWN_LINUX_GNUEABIHF_RUNNER="qemu-arm -L /usr/arm-linux-gnueabihf"
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER="qemu-arm -L /usr/arm-linux-gnueabihf"
 export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc
 export CARGO_TARGET_POWERPC64LE_UNKNOWN_LINUX_GNU_LINKER=powerpc64le-linux-gnu-gcc
 export CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_LINKER=s390x-linux-gnu-gcc

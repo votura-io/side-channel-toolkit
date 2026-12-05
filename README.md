@@ -82,9 +82,9 @@ back ends. On RV32 it also counts the instructions that each primitive retires, 
 must show different counts. CI also reads the assembly of every primitive on Thumb-1, Thumb-2,
 A32, RV32 and RV64, with both back ends, on Rust 1.85 and stable, and fails on a conditional
 branch outside the loops over public lengths (`scripts/probe-branches.sh`). The tests run on
-32-bit Arm Linux, in Thumb-2, and on RISC-V 64 under QEMU's user mode, where a test compares each
-back end with the portable one. None of this ran on a real microcontroller: QEMU executes the
-instructions, not their timing.
+32-bit Arm Linux, in A32 and in Thumb-2, and on RISC-V 64 under QEMU's user mode, where a test
+compares each back end with the portable one. None of this ran on a real microcontroller: QEMU
+executes the instructions, not their timing.
 
 ## Data-independent timing
 

@@ -19,8 +19,8 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   Thumb-1, Thumb-2, A32, RV32 and RV64, and on RISC-V for instructions off Zkt's list. Neither is
   part of the package.
 - CI runs the bare-metal test with both back ends, the probes with both back ends on Rust 1.85 and
-  stable, the tests on 32-bit Arm Linux under QEMU, and the Valgrind self-test with the Valgrind of
-  32-bit Arm under QEMU.
+  stable, the tests on 32-bit Arm Linux in A32 and Thumb-2 under QEMU, and the Valgrind self-test
+  with the Valgrind of 32-bit Arm under QEMU.
 
 ## [0.1.5] - 2026-12-05
 

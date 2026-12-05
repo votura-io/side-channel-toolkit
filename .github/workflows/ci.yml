@@ -175,6 +175,8 @@ jobs:
             packages: qemu-user gcc-s390x-linux-gnu libc6-dev-s390x-cross
           - target: thumbv7neon-unknown-linux-gnueabihf
             packages: qemu-user gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          - target: armv7-unknown-linux-gnueabihf
+            packages: qemu-user gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
     runs-on: ubuntu-latest
     container: debian:trixie
     steps:
