@@ -139,17 +139,11 @@ pub extern "C" fn ct_probe_from_bool(b: &bool, o: &mut u8) {
 }
 
 /// `spec::index` on a secret index: the clamp has no branch and no address that depends on it.
+/// `spec::barrier` has no probe: it handles no secret, and on Linux it asks the standard library
+/// for FEAT_SB, whose detection the checker follows and, taking every load as secret, flags.
 #[unsafe(no_mangle)]
 pub extern "C" fn ct_probe_spec_index(index: &usize, len: &usize, o: &mut usize) {
     *o = side_channel_toolkit::spec::index(*index, *len);
-}
-
-/// `spec::barrier` between two loads of secrets: the barrier itself must decode.
-#[unsafe(no_mangle)]
-pub extern "C" fn ct_probe_spec_barrier(a: &u64, b: &u64, o: &mut u64) {
-    let x = *a;
-    side_channel_toolkit::spec::barrier();
-    *o = x ^ *b;
 }
 
 #[unsafe(no_mangle)]
