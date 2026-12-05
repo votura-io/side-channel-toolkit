@@ -43,8 +43,13 @@ mkdir -p "$root/debs"
 for dir in lib lib64; do [ -e "$root/$dir" ] || ln -s "usr/$dir" "$root/$dir"; done
 
 wrap="$(mktemp -d)"
+# QEMU maps the guest's whole stack, as large as the stack limit, and Valgrind on 32-bit Arm wants
+# the client's stack to end 16 MB below the top of its own (`-d -d` shows both). With a limit of
+# 16 MB, as GitHub's containers have, that end falls on QEMU's guard page and Valgrind cannot place
+# the client's stack, so the wrapper runs with 8 MB.
 cat >"$wrap/valgrind" <<WRAP
 #!/usr/bin/env bash
+ulimit -s 8192
 args=()
 for a in "\$@"; do [[ \$a == --tool=* ]] || args+=("\$a"); done
 VALGRIND_LIB=$root/usr/libexec/valgrind VALGRIND_LAUNCHER=$root/usr/bin/valgrind \\
