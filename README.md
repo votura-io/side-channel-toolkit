@@ -3,11 +3,12 @@
 Defences and checks against timing side channels, for cryptographic code in Rust.
 
 - [`ct`]: constant-time selection, comparison and table lookup on a mask type that the compiler
-  cannot see into, in inline assembly on x86-64 and AArch64.
+  cannot see into, in inline assembly on x86-64, AArch64, 32-bit Arm and RISC-V, Cortex-M and
+  RV32 microcontrollers included.
 - [`dit`]: Arm's data-independent timing (DIT) for the length of a computation. A guard sets
   it and restores it, a future wrapper sets it around every poll, and a rayon thread pool runs
   parallel work with it.
-- [`ctgrind`]: the hooks of a constant-time check under Valgrind's Memcheck, on six
+- [`ctgrind`]: the hooks of a constant-time check under Valgrind's Memcheck, on seven
   architectures, or under MemorySanitizer, which then report every branch and every memory
   address that depends on data marked as secret.
 - [`spec`]: a speculation barrier, and an index clamped into bounds without a branch for the
@@ -60,8 +61,10 @@ entry or the row at a secret index. A mask becomes a `bool` only through `Mask::
 also marks it public for `ctgrind`. With the features `subtle` and `ctutils`, it converts both ways
 to their `Choice` types, reading any value but 0 as true.
 
-On x86-64 and AArch64, each primitive ends in inline assembly with its operands in registers
-(`sbb` and `cmovnz`, `csetm` and `csel`), so the compiler can neither branch on the condition nor
+On x86-64, AArch64, 32-bit Arm (A32, Thumb-2, and the Thumb-1 of the Cortex-M0) and RISC-V (32
+and 64 bits), each primitive ends in inline assembly with its operands in registers (`sbb` and
+`cmovnz` on x86-64, `csetm` and `csel` on AArch64, a borrow through `sbcs` and a masked `eors` on
+Arm, `sltu` and a masked `xor` on RISC-V), so the compiler can neither branch on the condition nor
 select between addresses. Elsewhere the primitives are mask arithmetic behind a best-effort
 barrier: an empty assembly block that keeps each value in its register where stable Rust has
 inline assembly for the target, `core::hint::black_box` elsewhere and under Miri. `ct::BACKEND`
@@ -71,6 +74,17 @@ arm64 Linux, with both back ends. Memcheck must report nothing for the primitive
 report a leaky twin of each, a variable-time version of the same operation, which shows that it
 would see a leak there. Lengths of slices and tables are public. On AArch64 the timing of the
 instructions themselves is promised only with DIT, the next section.
+
+On microcontrollers, CI runs every primitive on every integer type against plain Rust on a
+Cortex-M0, M3, M4 and M33 and on RV32 under qemu-system (`scripts/qemu-system-test.sh`), with both
+back ends. On RV32 it also counts the instructions that each primitive retires, which QEMU's
+`-icount` makes exact: the count must be the same on every input, and a leaky twin with a branch
+must show different counts. CI also reads the assembly of every primitive on Thumb-1, Thumb-2,
+A32, RV32 and RV64, with both back ends, on Rust 1.85 and stable, and fails on a conditional
+branch outside the loops over public lengths (`scripts/probe-branches.sh`). The tests run on
+32-bit Arm Linux, in Thumb-2, and on RISC-V 64 under QEMU's user mode, where a test compares each
+back end with the portable one. None of this ran on a real microcontroller: QEMU executes the
+instructions, not their timing.
 
 ## Data-independent timing
 
@@ -148,7 +162,8 @@ let chosen = ctgrind::declassify(chosen);
 assert_eq!(chosen, 9);
 ```
 
-With the feature `ctgrind`, on x86-64, AArch64, x86, RISC-V 64, s390x and PowerPC 64, the hooks
+With the feature `ctgrind`, on x86-64, AArch64, x86, RISC-V 64, s390x, PowerPC 64 and 32-bit Arm
+Linux, the hooks
 are Valgrind's client requests, which do nothing outside Valgrind. PowerPC needs Rust 1.95, the
 first with stable inline assembly there. Without the feature they compile to nothing, so library
 code can call them unconditionally and its users enable the feature for the check alone:
@@ -176,15 +191,16 @@ nothing in the code that does not depend on a secret or decides on a declassifie
 self-test runs each primitive of `ct` and its leaky twin.
 
 On the other architectures, CI runs the self-test on 32-bit x86 natively, and with the Valgrind of
-PowerPC 64 (3.24) and RISC-V 64 (3.27.1) under QEMU's user mode for want of hardware
-(`scripts/valgrind-emulated.sh`): every case behaves as on x86-64. On s390x, Valgrind under QEMU
+PowerPC 64 (3.24), RISC-V 64 (3.27.1) and 32-bit Arm (3.24, the code in Thumb-2) under QEMU's
+user mode for want of hardware (`scripts/valgrind-emulated.sh`): every case behaves as on
+x86-64. On s390x, Valgrind under QEMU
 honors the requests too, reporting every leaky twin and nothing in the cases `clean` and
 `declassify`, but it also reports 77 of the 1661 clean cases of the primitives, at a comparison
 of a value that a client request has just marked defined, with Valgrind 3.24 and 3.27.1 alike. The
 compiled code makes the request before the comparison, the same sequence in a smaller program is
 not reported, and the cause, QEMU's emulation of Valgrind's own code or Memcheck on s390x, is not
-settled without hardware. The requests on RISC-V 64, PowerPC 64 and s390x run in CI natively,
-under QEMU, where they must do nothing.
+settled without hardware. The requests on RISC-V 64, PowerPC 64, s390x and 32-bit Arm run in CI
+natively, under QEMU, where they must do nothing.
 
 ### MemorySanitizer
 
@@ -232,7 +248,8 @@ A RISC-V processor with Zkt promises that its integer arithmetic, logic, shifts,
 multiplications take a time that does not depend on their data. `zkt::is_supported` asks for it at
 compile time or, on Linux, through the system call `riscv_hwprobe`. The primitives of `ct` on
 riscv64gc and riscv32imc compile to instructions on Zkt's list only, apart from loads and stores at
-public addresses and branches on public lengths, as a check of the code rustc 1.100 makes found.
+public addresses and branches on public lengths, with either back end, which CI checks on Rust
+1.85 and stable (`scripts/probe-branches.sh`).
 CI tests the detection under QEMU with Zkt and without it. Zkt was not tested on a real processor:
 none was at hand.
 
@@ -353,6 +370,14 @@ and the portable back end of `ct` keeps its values in registers: through `black_
 cargo run --release --features timing --example timing_repeated_values -- [--no-dit]
 ```
 
+`timing` needs `std`, and a timing test on a microcontroller, on the cycle counter of a Cortex-M's
+DWT, waits for a board: none was at hand, and QEMU cannot stand in. Its Cortex-M machines model
+neither the DWT nor DEMCR, the register that turns the DWT on (QEMU 10.0 logs both as unassigned),
+and QEMU executes instructions without modelling their cycles, so a timing test under it measures
+only the host. The instruction counts on RV32 under QEMU, in the section on the primitives, are
+the closest check it allows: they show that the instructions do not depend on a secret, not that
+their timing does not.
+
 ## Wiping secrets
 
 `wipe::wipe` overwrites bytes with zeros by volatile writes, which the compiler may neither
@@ -394,7 +419,7 @@ it.
 |---|---|---|
 | `std` | yes | Detects DIT and the speculation barrier (`dit`, `spec`) at run time. Without it, only the target's compile-time features count. |
 | `rayon` | no | `dit::pool` and `dit::pool_builder`. Implies `std`. |
-| `ctgrind` | no | The Valgrind client requests behind `ctgrind`, on x86-64, AArch64, x86, RISC-V 64, s390x and PowerPC 64 (Rust 1.95 there). |
+| `ctgrind` | no | The Valgrind client requests behind `ctgrind`, on x86-64, AArch64, x86, RISC-V 64, s390x, PowerPC 64 (Rust 1.95 there) and 32-bit Arm Linux. |
 | `alloc` | yes, through `std` | `wipe::Scratch`, `wipe::wipe_vec`, and the wiping of vectors by `zeroize`. |
 | `zeroize` | yes | What wipes by itself: the drops of `wipe::Secret` and `wipe::Scratch`, and `wipe::wipe_stack_after`. |
 | `subtle` | no | Conversions between `ct::Mask` and `subtle::Choice`, both ways. |

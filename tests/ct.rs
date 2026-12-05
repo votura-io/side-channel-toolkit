@@ -262,12 +262,20 @@ fn lookup_into_refuses_a_partial_row() {
 
 #[test]
 fn the_back_end_is_the_expected_one() {
-    let expected = if cfg!(any(miri, side_channel_toolkit_portable)) {
+    let expected = if cfg!(any(
+        miri,
+        side_channel_toolkit_portable,
+        side_channel_toolkit_msan
+    )) {
         "portable"
     } else if cfg!(target_arch = "x86_64") {
         "x86_64"
     } else if cfg!(target_arch = "aarch64") {
         "aarch64"
+    } else if cfg!(target_arch = "arm") {
+        "arm"
+    } else if cfg!(any(target_arch = "riscv32", target_arch = "riscv64")) {
+        "riscv"
     } else {
         "portable"
     };

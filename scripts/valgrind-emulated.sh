@@ -8,6 +8,7 @@
 #     scripts/valgrind-emulated.sh DEBIAN_ARCH RUST_TARGET [DEBIAN_SUITE]
 #     scripts/valgrind-emulated.sh ppc64el powerpc64le-unknown-linux-gnu
 #     scripts/valgrind-emulated.sh riscv64 riscv64gc-unknown-linux-gnu unstable
+#     scripts/valgrind-emulated.sh armhf thumbv7neon-unknown-linux-gnueabihf
 #
 # Valgrind supports RISC-V 64 since 3.25, so riscv64 takes Valgrind from Debian unstable. It needs
 # the packages qemu-user and the GNU cross compiler of the architecture.
@@ -20,6 +21,7 @@ case "$debarch" in
     ppc64el) qemu=qemu-ppc64le tool=memcheck-ppc64le-linux ;;
     s390x) qemu=qemu-s390x tool=memcheck-s390x-linux ;;
     riscv64) qemu=qemu-riscv64 tool=memcheck-riscv64-linux ;;
+    armhf) qemu=qemu-arm tool=memcheck-arm-linux ;;
     *) echo "unknown architecture $debarch"; exit 2 ;;
 esac
 
@@ -54,6 +56,7 @@ chmod +x "$wrap/valgrind"
 export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc
 export CARGO_TARGET_POWERPC64LE_UNKNOWN_LINUX_GNU_LINKER=powerpc64le-linux-gnu-gcc
 export CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_LINKER=s390x-linux-gnu-gcc
+export CARGO_TARGET_THUMBV7NEON_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
 cargo build --locked --release --target "$target" --features ctgrind,subtle,ctutils \
     --example ctgrind_selftest || exit 2
 PATH="$wrap:$PATH" scripts/ctgrind-selftest.sh "target/$target/release/examples/ctgrind_selftest"

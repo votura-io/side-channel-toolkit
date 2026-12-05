@@ -7,9 +7,9 @@
 //! reveals anyway: the result of a check, a value that it is about to publish, a Fiat-Shamir
 //! challenge.
 //!
-//! With the feature `ctgrind`, on x86-64, AArch64, x86, RISC-V 64, s390x and PowerPC 64, the
-//! hooks are Valgrind's client requests, a few instructions that do nothing outside Valgrind.
-//! PowerPC needs Rust 1.95, the first with stable inline assembly there. With `--cfg
+//! With the feature `ctgrind`, on x86-64, AArch64, x86, RISC-V 64, s390x, PowerPC 64 and 32-bit
+//! Arm Linux, the hooks are Valgrind's client requests, a few instructions that do nothing outside
+//! Valgrind. PowerPC needs Rust 1.95, the first with stable inline assembly there. With `--cfg
 //! side_channel_toolkit_msan` in `RUSTFLAGS`, on a nightly compiler with MemorySanitizer, they
 //! poison and unpoison memory for it instead ([MemorySanitizer](#memorysanitizer)). In every other
 //! build they compile to nothing, so code can call them unconditionally. [`ENABLED`] tells which
@@ -122,7 +122,8 @@ impl Plain for str {}
 impl<T: Plain> Plain for core::num::Wrapping<T> {}
 
 /// Whether the hooks do anything in this build: Valgrind's client requests with the feature
-/// `ctgrind` on x86-64, AArch64, x86, RISC-V 64, s390x or PowerPC 64, or MemorySanitizer's
+/// `ctgrind` on x86-64, AArch64, x86, RISC-V 64, s390x, PowerPC 64 or 32-bit Arm Linux, or
+/// MemorySanitizer's
 /// poisoning with `--cfg side_channel_toolkit_msan`.
 pub const ENABLED: bool = cfg!(any(
     side_channel_toolkit_msan,
@@ -135,6 +136,7 @@ pub const ENABLED: bool = cfg!(any(
             target_arch = "riscv64",
             target_arch = "s390x",
             target_arch = "powerpc64",
+            all(target_arch = "arm", target_os = "linux"),
         )
     )
 ));
@@ -199,6 +201,7 @@ pub fn error_count() -> usize {
         target_arch = "riscv64",
         target_arch = "s390x",
         target_arch = "powerpc64",
+        all(target_arch = "arm", target_os = "linux"),
     )
 ))]
 mod imp {
@@ -374,6 +377,34 @@ mod imp {
         result
     }
 
+    /// `VALGRIND_DO_CLIENT_REQUEST_EXPR` of `valgrind.h` on arm-linux, in A32 or Thumb-2, which
+    /// every Arm Linux target uses: `default` outside Valgrind, the result of the request under
+    /// it.
+    #[cfg(target_arch = "arm")]
+    #[inline(always)]
+    fn client_request(default: usize, request: usize, arg1: usize, arg2: usize) -> usize {
+        let args: [usize; 6] = [request, arg1, arg2, 0, 0, 0];
+        let result: usize;
+        // SAFETY: outside Valgrind the sequence changes no register: its four rotations of `r12`
+        // add up to 64 bits, and `orr r10, r10, r10` writes `r10` with itself. Under Valgrind it
+        // makes the request, which reads `args` through `r4` and changes only Valgrind's state and
+        // `r3`, the result. The requests of this module only mark memory or ask whether Valgrind
+        // runs.
+        unsafe {
+            core::arch::asm!(
+                "mov r12, r12, ror #3",
+                "mov r12, r12, ror #13",
+                "mov r12, r12, ror #29",
+                "mov r12, r12, ror #19",
+                "orr r10, r10, r10",
+                inout("r3") default => result,
+                in("r4") args.as_ptr(),
+                options(nostack),
+            );
+        }
+        result
+    }
+
     /// `VALGRIND_DO_CLIENT_REQUEST_EXPR` of `valgrind.h` on ppc64le-linux and ppc64be-linux:
     /// `default` outside Valgrind, the result of the request under it. Stable inline assembly on
     /// PowerPC needs Rust 1.95.
@@ -460,6 +491,7 @@ mod imp {
             target_arch = "riscv64",
             target_arch = "s390x",
             target_arch = "powerpc64",
+            all(target_arch = "arm", target_os = "linux"),
         )
     )
 )))]

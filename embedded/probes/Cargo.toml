@@ -1,0 +1,19 @@
+# One exported function per primitive of `ct` and type, and `spec::index`, whose assembly
+# scripts/probe-branches.sh checks for conditional branches. Not part of the published crate.
+[package]
+name = "side-channel-toolkit-probes"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+side-channel-toolkit = { path = "../..", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(side_channel_toolkit_portable)"] }
+
+[profile.release]
+panic = "abort"

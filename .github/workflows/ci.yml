@@ -28,6 +28,8 @@ jobs:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --all --check
+      - run: cargo fmt --check --manifest-path embedded/Cargo.toml
+      - run: cargo fmt --check --manifest-path embedded/probes/Cargo.toml
 
   clippy:
     strategy:
@@ -171,6 +173,8 @@ jobs:
             packages: qemu-user gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross
           - target: s390x-unknown-linux-gnu
             packages: qemu-user gcc-s390x-linux-gnu libc6-dev-s390x-cross
+          - target: thumbv7neon-unknown-linux-gnueabihf
+            packages: qemu-user gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
     runs-on: ubuntu-latest
     container: debian:trixie
     steps:
@@ -186,10 +190,10 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - run: scripts/cross-test.sh ${{ matrix.target }}
 
-  # The Valgrind self-test on x86, natively, and with the Valgrind of PowerPC 64 and RISC-V 64
-  # under QEMU (scripts/valgrind-emulated.sh), for want of hardware. s390x is left out: there
-  # Memcheck under QEMU reports clean cases right after a client request has marked them defined,
-  # which no smaller program reproduces, and only hardware would tell why.
+  # The Valgrind self-test on x86, natively, and with the Valgrind of PowerPC 64, RISC-V 64 and
+  # 32-bit Arm under QEMU (scripts/valgrind-emulated.sh), for want of hardware. s390x is left
+  # out: there Memcheck under QEMU reports clean cases right after a client request has marked
+  # them defined, which no smaller program reproduces, and only hardware would tell why.
   valgrind-cross:
     strategy:
       fail-fast: false
@@ -205,6 +209,9 @@ jobs:
             target: riscv64gc-unknown-linux-gnu
             packages: qemu-user gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
             suite: unstable
+          - arch: armhf
+            target: thumbv7neon-unknown-linux-gnueabihf
+            packages: qemu-user gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
     runs-on: ubuntu-latest
     container: debian:trixie
     steps:
@@ -229,6 +236,57 @@ jobs:
       - name: the self-test, with Valgrind under QEMU
         if: matrix.arch != 'x86'
         run: scripts/valgrind-emulated.sh ${{ matrix.arch }} ${{ matrix.target }} ${{ matrix.suite }}
+
+  # The bare-metal test on Cortex-M0, M3, M4 and M33 and on RV32 under qemu-system, with both
+  # back ends (scripts/qemu-system-test.sh): every primitive against plain Rust, and on RV32 the
+  # instructions that each one retires.
+  qemu-system:
+    strategy:
+      fail-fast: false
+      matrix:
+        rustflags: ["", "--cfg side_channel_toolkit_portable"]
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends curl ca-certificates git gcc libc6-dev \
+            qemu-system-arm qemu-system-misc
+      - uses: actions/checkout@v7
+      - run: |
+          targets=thumbv6m-none-eabi,thumbv7m-none-eabi,thumbv7em-none-eabihf
+          targets=$targets,thumbv8m.main-none-eabihf,riscv32imc-unknown-none-elf
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+            --default-toolchain stable -t "$targets"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: scripts/qemu-system-test.sh
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+
+  # The assembly of the primitives on Thumb-1, Thumb-2, A32, RV32 and RV64, with both back ends,
+  # on Rust 1.85 and stable (scripts/probe-branches.sh): no conditional branch, and on RISC-V only
+  # instructions on Zkt's list.
+  probes:
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.85", stable]
+    runs-on: ubuntu-latest
+    env:
+      TARGETS: >-
+        thumbv6m-none-eabi thumbv7m-none-eabi thumbv7em-none-eabihf thumbv8m.main-none-eabihf
+        thumbv7neon-unknown-linux-gnueabihf armv7-unknown-linux-gnueabihf
+        riscv32imc-unknown-none-elf riscv64gc-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - run: rustup target add $TARGETS
+      - run: scripts/probe-branches.sh $TARGETS
+      - run: scripts/probe-branches.sh $TARGETS
+        env:
+          RUSTFLAGS: --cfg side_channel_toolkit_portable
 
   # The self-test under MemorySanitizer, on nightly (scripts/msan-selftest.sh).
   msan:

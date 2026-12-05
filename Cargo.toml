@@ -45,8 +45,8 @@ std = ["alloc"]
 alloc = ["zeroize/alloc"]
 # `dit::pool` and `dit::pool_builder`: rayon thread pools whose threads run with DIT set.
 rayon = ["std", "dep:rayon"]
-# The Valgrind client requests behind `ctgrind`, on x86-64 and AArch64. Without it the hooks
-# compile to nothing.
+# The Valgrind client requests behind `ctgrind`, on x86-64, AArch64, x86, RISC-V 64, s390x,
+# PowerPC 64 and 32-bit Arm Linux. Without it the hooks compile to nothing.
 ctgrind = []
 # What wipes by itself: the drops of `wipe::Scratch` and `wipe::Secret` and the calls of
 # `wipe::wipe_stack_after` (`wipe::ENABLED`). The other functions of `wipe` wipe whenever they are

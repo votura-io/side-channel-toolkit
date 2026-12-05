@@ -1,6 +1,7 @@
 //! Outside Valgrind the hooks change nothing, with or without the feature `ctgrind`. With it,
-//! on x86-64, AArch64, x86, RISC-V 64, s390x and PowerPC 64, this runs Valgrind's client requests
-//! natively, where they must do nothing. CI runs it on the last four under QEMU.
+//! on x86-64, AArch64, x86, RISC-V 64, s390x, PowerPC 64 and 32-bit Arm Linux, this runs
+//! Valgrind's client requests natively, where they must do nothing. CI runs it on the last five
+//! under QEMU.
 
 use side_channel_toolkit::ctgrind::{self, Plain};
 
@@ -38,6 +39,7 @@ fn outside_valgrind_the_requests_say_so() {
                 target_arch = "riscv64",
                 target_arch = "s390x",
                 target_arch = "powerpc64",
+                all(target_arch = "arm", target_os = "linux"),
             )
         ))
     );

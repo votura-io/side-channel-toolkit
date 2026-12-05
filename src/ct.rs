@@ -35,12 +35,16 @@
 //!
 //! # Back ends
 //!
-//! On x86-64 and AArch64, each primitive ends in inline assembly that takes its operands in
-//! registers. On x86-64, `neg` or `cmp` and then `sbb` make a mask, and `test` and `cmovnz` select.
-//! On AArch64, `cmp` (with `sbcs` for 128 bits) and then `csetm` make a mask, and `tst` and `csel`
-//! select. The compiler sees neither the mask nor the choice, so it can neither branch on them nor
-//! turn a selection into a load from an address that depends on them, which rustc 1.100 did to
-//! `b ^ (mask & (a ^ b))` on x86-64, as the crate's self-test records.
+//! On x86-64, AArch64, 32-bit Arm and RISC-V, each primitive ends in inline assembly that takes
+//! its operands in registers. On x86-64, `neg` or `cmp` and then `sbb` make a mask, and `test` and
+//! `cmovnz` select. On AArch64, `cmp` (with `sbcs` for 128 bits) and then `csetm` make a mask, and
+//! `tst` and `csel` select. On 32-bit Arm, in instructions that Thumb-1 has too, so on every
+//! Cortex-M, `negs` or `cmp` (with `sbcs` for 64 bits) and then `sbcs` of a register with itself
+//! make a mask, and `eors`, `ands` and `eors` select. On RISC-V, RV32 and RV64, `snez` or `sltu`
+//! and then `neg` make a mask, and `xor`, `and` and `xor` select, all instructions on the list of
+//! Zkt ([`zkt`](crate::zkt)). The compiler sees neither the mask nor the choice, so it can neither
+//! branch on them nor turn a selection into a load from an address that depends on them, which
+//! rustc 1.100 did to `b ^ (mask & (a ^ b))` on x86-64, as the crate's self-test records.
 //!
 //! Elsewhere the primitives are mask arithmetic whose intermediate values pass through a barrier
 //! that keeps the optimizer from seeing through them on a best-effort basis: an empty assembly
@@ -49,18 +53,26 @@
 //! [`core::hint::black_box`] elsewhere and under Miri. The register keeps the values out of
 //! memory: with `black_box`, which stores a value and reads it back, `Mask::eq` took longer on the
 //! Apple M4 for a fixed secret than for random ones, even with DIT set. `--cfg
-//! side_channel_toolkit_portable` in `RUSTFLAGS` selects this back end on x86-64 and AArch64 too,
-//! to test it there, and so does `--cfg side_channel_toolkit_msan`, with `black_box` as the
-//! barrier, since MemorySanitizer reports a secret that enters inline assembly at the assembly
-//! ([`ctgrind`](crate::ctgrind#memorysanitizer)). [`BACKEND`] names the back end of the build.
+//! side_channel_toolkit_portable` in `RUSTFLAGS` selects this back end on the targets with an
+//! assembly back end too, to test it there, and so does `--cfg side_channel_toolkit_msan`, with
+//! `black_box` as the barrier, since MemorySanitizer reports a secret that enters inline assembly
+//! at the assembly ([`ctgrind`](crate::ctgrind#memorysanitizer)). [`BACKEND`] names the back end
+//! of the build.
 //!
 //! # What is checked
 //!
 //! The crate's CI runs every primitive, on every integer type, on secret inputs under Valgrind's
 //! Memcheck, on x86-64 and arm64 Linux, with each back end. Memcheck must report nothing for the
 //! primitives, and it must report a leaky twin of each one: a variable-time version of the same
-//! operation on the same secrets, which shows that the check would see a leak there. This is
-//! evidence about those builds, not a proof about others.
+//! operation on the same secrets, which shows that the check would see a leak there. The Valgrind
+//! of 32-bit Arm, RISC-V 64 and PowerPC 64 does the same under QEMU.
+//!
+//! On a Cortex-M0, M3, M4 and M33 and on RV32 under qemu-system, CI runs every primitive against
+//! plain Rust with each back end, and on RV32 it counts the instructions that each one retires,
+//! which must not depend on the inputs, while a leaky twin's must. It reads the assembly of every
+//! primitive on Thumb-1, Thumb-2, A32, RV32 and RV64 for conditional branches. This is evidence
+//! about those builds, not a proof about others, and none of it measured time on a
+//! microcontroller.
 //!
 //! # Limits
 //!
@@ -97,23 +109,57 @@ mod aarch64;
 ))]
 use aarch64 as backend;
 
+#[cfg(all(
+    target_arch = "arm",
+    not(any(miri, side_channel_toolkit_portable, side_channel_toolkit_msan))
+))]
+mod arm;
+#[cfg(all(
+    target_arch = "arm",
+    not(any(miri, side_channel_toolkit_portable, side_channel_toolkit_msan))
+))]
+use arm as backend;
+
+#[cfg(all(
+    any(target_arch = "riscv32", target_arch = "riscv64"),
+    not(any(miri, side_channel_toolkit_portable, side_channel_toolkit_msan))
+))]
+mod riscv;
+#[cfg(all(
+    any(target_arch = "riscv32", target_arch = "riscv64"),
+    not(any(miri, side_channel_toolkit_portable, side_channel_toolkit_msan))
+))]
+use riscv as backend;
+
 // Compiled in tests on every target, so that the tests can hold the assembly against it.
 #[cfg(any(
     test,
     not(all(
-        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+        ),
         not(any(miri, side_channel_toolkit_portable, side_channel_toolkit_msan))
     ))
 ))]
 mod portable;
 #[cfg(not(all(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+    ),
     not(any(miri, side_channel_toolkit_portable, side_channel_toolkit_msan))
 )))]
 use portable as backend;
 
-/// The back end of this build: `"x86_64"` or `"aarch64"` for the inline assembly, `"portable"`
-/// for the mask arithmetic behind a barrier (module docs).
+/// The back end of this build: `"x86_64"`, `"aarch64"`, `"arm"` or `"riscv"` for the inline
+/// assembly, `"portable"` for the mask arithmetic behind a barrier (module docs).
 pub const BACKEND: &str = backend::NAME;
 
 /// A secret condition, true or false, held where the compiler cannot see which (module docs).

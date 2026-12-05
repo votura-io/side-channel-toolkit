@@ -1,0 +1,23 @@
+# The bare-metal tests of side-channel-toolkit under qemu-system: the primitives of `ct` and
+# `spec` on Cortex-M0, M3, M4 and M33 and on RV32, run against plain Rust
+# (`scripts/qemu-system-test.sh`). Not part of the published crate.
+[package]
+name = "side-channel-toolkit-embedded-test"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+side-channel-toolkit = { path = "..", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(side_channel_toolkit_portable)"] }
+
+[profile.release]
+opt-level = "s"
+debug = true
+panic = "abort"
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"

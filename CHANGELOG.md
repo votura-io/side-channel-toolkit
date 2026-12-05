@@ -3,6 +3,25 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- `ct`: inline-assembly back ends on 32-bit Arm, for A32, Thumb-2 and the Thumb-1 of the
+  Cortex-M0 (`ct::BACKEND` is `"arm"`), and on RISC-V 32 and 64 (`"riscv"`). They were the
+  portable back end before.
+- `ctgrind`: Valgrind's client requests on 32-bit Arm Linux.
+- `embedded/`, a bare-metal test that runs every primitive of `ct` and `spec::index` against plain
+  Rust on a Cortex-M0, M3, M4 and M33 and on RV32 under qemu-system
+  (`scripts/qemu-system-test.sh`), and on RV32 checks that each primitive retires the same number
+  of instructions on every input, under QEMU's `-icount`. `embedded/probes` and
+  `scripts/probe-branches.sh` read the assembly of every primitive for conditional branches on
+  Thumb-1, Thumb-2, A32, RV32 and RV64, and on RISC-V for instructions off Zkt's list. Neither is
+  part of the package.
+- CI runs the bare-metal test with both back ends, the probes with both back ends on Rust 1.85 and
+  stable, the tests on 32-bit Arm Linux under QEMU, and the Valgrind self-test with the Valgrind of
+  32-bit Arm under QEMU.
+
 ## [0.1.5] - 2026-12-05
 
 ### Added
