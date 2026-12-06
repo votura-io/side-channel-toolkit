@@ -87,7 +87,9 @@ guarantees from Apple.
   The transition leak is real in the compiled code: in the loop of the carries, `ldr r0, [sp, #8]`
   loads one share of the generated carries into the register that holds the other share, so the
   bits that flip are those of `a & b`. No barrier in Rust controls which register the allocator
-  reuses. Gadgets in inline assembly with chosen registers would, and they are the next step.
+  reuses. Fresh shares of the generated carries in every round made it worse (|t| 405), since the
+  refresh gives the allocator more pairs of shares to place in one register. Gadgets in inline
+  assembly with chosen registers are the fix, and the next step.
 
 Not covered: real hardware. A processor leaks more than these two models, through its pipeline,
 its buses and glitches, and only a measurement on a board says how much.
