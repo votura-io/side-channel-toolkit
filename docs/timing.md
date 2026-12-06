@@ -1,0 +1,117 @@
+# Timing measurements
+
+`timing::Test` runs dudect's test: it times an operation on a fixed input against random ones,
+in a random order, and compares the two classes with Welch's t-test. A result beyond |t| 4.5
+counts as a leak. This page records what the tests found on real machines, including the false
+alarms, so that you can judge how far to trust a result.
+
+## The self-test
+
+The example `timing_selftest` times eight primitives of `ct`, four functions with a planted leak,
+and a control for each of the twelve, which gives both classes the fixed input and so must never
+flag.
+
+```text
+cargo run --release --features timing --example timing_selftest
+```
+
+CI runs it on every push on x86-64 Linux, arm64 Linux and macOS, with both back ends of `ct`.
+
+## Results on an Apple M4 and an AMD EPYC
+
+Measured on 2 and 3 December 2026 with rustc 1.100, a release build, a million measurements per
+test and the default clock:
+
+- **Apple M4**, DIT set, in desktop use (load average about 4). The counter counts nanoseconds in
+  steps of about 42.
+- **AMD EPYC 7003 (Zen 3)**, a virtual machine on a shared host under heavy load (load average
+  122 to 220 on 128 vCPUs), pinned to one core. The counter is the time stamp counter.
+
+The table gives the largest |t| of each test and, for the primitives, the smallest difference per
+call that the run would have found.
+
+| Target | M4: \|t\| | M4: detectable | EPYC: \|t\| | EPYC: detectable |
+|---|---|---|---|---|
+| `Mask::eq_slices`, 64 bytes | 2.05 | 0.24 ns | 3.06 | 0.024 ticks |
+| `Mask::lt_slices`, 64 bytes | 1.60 | 1.8 ns | 1.22 | 0.68 ticks |
+| `Mask::eq` and `select`, `u8` | 2.80 | 0.075 ns | 2.90 | 0.016 ticks |
+| `Mask::lt` and `select`, `u64` | 2.33 | 0.064 ns | 1.34 | 0.016 ticks |
+| `Mask::nonzero` and `select`, `u128` | 1.48 | 0.043 ns | 2.04 | 0.015 ticks |
+| `Mask::swap_slices`, 64 bytes | 2.22 | 1.5 ns | 1.71 | 0.98 ticks |
+| `lookup`, 256 entries | 3.09 | 14 ns | 1.90 | 1.6 ticks |
+| `lookup_into`, 64 rows | 1.93 | 4.2 ns | 1.58 | 0.79 ticks |
+| leaky: comparison that stops early | 23,003 | | 92,117 | |
+| leaky: load at a secret index | 2,891 | | 2,529 | |
+| leaky: branch on a secret | 19,933 | | 14,921 | |
+| leaky: eight divisions by a secret | 794 | | 76,853 | |
+| the 12 controls | at most 2.67 | | at most 2.95 | |
+
+Every test behaved as expected on both machines. It did so too with the portable back end, with
+the cycle counter on the EPYC (as root, 100,000 measurements) and without DIT on the M4 (100,000).
+These runs used the input preparation of 0.1.6, which 0.1.7 changed (below). With 0.1.7, the
+self-test passed again on the M4 on 5 December, twice with the assembly back end and once with
+the portable one, at the default 100,000 measurements.
+
+## False alarms
+
+A statistic lands beyond 4.5 now and then without a leak. Of 261 controls in the runs of 2 and 3
+December, one did, at 4.85. So the self-test repeats a test whose verdict is unexpected, with
+another seed, and fails only if the repeat agrees. A real leak shows every time. In your own
+tests, likewise repeat a test that lands beyond 4.5 before reading it as a leak.
+
+Seen on GitHub's runners so far:
+
+- **arm64 Linux.** The control of `lt_slices` flagged in 5 of 30 runs from 3 to 4 December (|t| 8
+  to 14), with either back end, and once the control of `eq_slices`. In the runs that flag, the
+  fixed class is slower by one step of the runner's counter (8 ns of a 1.2 µs batch) at the first
+  position of a block. The cause is not known.
+- **macOS.** On 5 December, right after the change of 0.1.7 below, the clean test of `Mask::lt`
+  on `u64` with the portable back end flagged twice in a row (|t| 4.79, then 9.07) and failed
+  the job. A rerun passed at 4.04, with its control at 3.62. In the five runs before the change,
+  that test stayed at or below 2.88. On the M4 the change did not raise it: over 15 runs each, at
+  most 2.93 with the change and 4.31 without. Whether the change or the runner caused it is not
+  known yet.
+
+## Inputs must be made the same way
+
+Both classes must run the same code on inputs in the same buffer, and their inputs must be made
+by the same code. On the M4, inputs equal in every byte but made by two different code paths
+differed in time by about 4 %.
+
+The work must be the same too. Up to 0.1.6, `Test::run` drew a fixed and a random input and
+swapped the one of its class to the front. For the random class that swapped an input with
+itself. On the M4 with DIT set, that difference reached the measurements of a target of about
+1 ns: voleith's control of its product in GF(2^128) flagged in most runs, with the fixed class
+faster. Since 0.1.7 the input is read from its place. In 12 runs each on the M4, the old way
+reached |t| 4.75 and the new one at most 2.43.
+
+## Values that repeat
+
+On the M4, a value that a program loads and then computes with takes a time that depends on
+whether it repeats from one call to the next. A fixed class makes its secret repeat, which turns
+this into a difference between the classes. The example `timing_repeated_values` shows it.
+
+```text
+cargo run --release --features timing --example timing_repeated_values -- [--no-dit]
+```
+
+| Setting | Result |
+|---|---|
+| without DIT, condition loaded as it is | \|t\| 15 to 44 at 300,000 measurements |
+| without DIT, through `black_box` | \|t\| 37 to 38 |
+| with DIT | nothing at 300,000, and at a million only through memory (\|t\| 6.3) |
+| condition in two random shares, recombined in a register | nothing |
+| AMD EPYC | nothing |
+
+A load value predictor is a likely cause, not checked here. So the self-test gives every secret
+that fits in a register as two random shares, and the portable back end of `ct` keeps its values
+in registers. Through `black_box`, its `Mask::eq` had taken longer for a fixed secret on the M4
+(|t| 138 to 184).
+
+## Microcontrollers
+
+`timing` needs `std`, and a timing test on a microcontroller waits for a board with a cycle
+counter, such as a Cortex-M's DWT. QEMU cannot stand in: its Cortex-M machines model neither the
+DWT nor DEMCR, the register that turns it on, and QEMU does not model cycles at all. The
+instruction counts on RV32 under QEMU ([testing.md](testing.md)) show that the instructions do not
+depend on a secret, not that their timing does not.

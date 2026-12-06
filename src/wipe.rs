@@ -26,6 +26,29 @@
 //! wiped object owns, a `Vec` that grows leaves its old allocation to the allocator unwiped (a
 //! [`SecretVec`] does not), and nothing but [`Locked`] keeps the operating system from copying
 //! memory, into pages swapped to disk or a core dump.
+//!
+//! ```
+//! use side_channel_toolkit::wipe::{self, Secret};
+//!
+//! #[inline(never)]
+//! fn derive(seed: &[u8; 32]) -> u8 {
+//!     let mut state = Secret::new(*seed);
+//!     state[0] ^= 0x5a;
+//!     state.iter().fold(0, |acc, &b| acc ^ b)
+//!     // `state` is wiped here, when it is dropped.
+//! }
+//!
+//! let mut seed = [7u8; 32];
+//! assert_eq!(derive(&seed), 0x5a);
+//! wipe::wipe(&mut seed);
+//! assert_eq!(seed, [0; 32]);
+//!
+//! // How deep `derive` writes, measured, and a wipe that covers it with room to spare.
+//! # #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+//! assert!(wipe::stack_depth::<65536>(|| { core::hint::black_box(derive(&[1; 32])); }) < 2048);
+//! core::hint::black_box(derive(&[1; 32]));
+//! wipe::wipe_stack_after::<4096>();
+//! ```
 
 use core::{
     mem::MaybeUninit,

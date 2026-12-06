@@ -1,7 +1,8 @@
 # Changelog
 
 All notable changes to this crate are listed here. The crate follows [semantic
-versioning](https://semver.org). Before 1.0, a minor version may break the API.
+versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
+of the maintainer's time zone (US Pacific).
 
 ## [Unreleased]
 
@@ -26,6 +27,9 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   below the caller's frame.
 - libc is a dependency on every Unix, with the feature `lock` or `timing`, instead of on Linux
   only.
+- The README is shorter: what the crate offers, how to start and how to check code. The details
+  moved to the module docs and to `docs/testing.md` (what CI checks and what it does not) and
+  `docs/timing.md` (the timing measurements).
 
 ### Fixed
 
@@ -36,7 +40,7 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   faster), and a clean test could report a leak that was not there. The input is now read from
   its place, by the same code for both classes. Found and measured by voleith.
 
-## [0.1.6] - 2026-12-06
+## [0.1.6] - 2026-12-05
 
 ### Added
 
@@ -55,7 +59,7 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   stable, the tests on 32-bit Arm Linux in A32 and Thumb-2 under QEMU, and the Valgrind self-test
   with the Valgrind of 32-bit Arm under QEMU.
 
-## [0.1.5] - 2026-12-05
+## [0.1.5] - 2026-12-04
 
 ### Added
 
@@ -169,7 +173,7 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   x86-64 and arm64 Linux with both back ends, runs the tests in release builds and on the portable
   back end, and checks with cargo-semver-checks that the API of the last release still holds.
 
-## [0.1.1] - 2026-12-01
+## [0.1.1] - 2026-11-30
 
 ### Added
 

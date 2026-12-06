@@ -29,6 +29,26 @@
 //! DIT does not replace code without branches and memory accesses that depend on secrets: it
 //! makes the time of the instructions above independent of their operands, not the path that
 //! the code takes or the addresses that it reads.
+//!
+//! ```
+//! use side_channel_toolkit::dit::{self, DitGuard};
+//!
+//! fn tag(key: &[u8; 32], message: &[u8]) -> u8 {
+//!     let _dit = DitGuard::new();
+//!     // Every instruction until the guard is dropped runs with DIT set, where the processor has it.
+//!     key.iter().chain(message).fold(0, |acc, &b| acc ^ b)
+//! }
+//!
+//! assert_eq!(tag(&[1; 32], b"abc"), b'a' ^ b'b' ^ b'c');
+//! println!("DIT here: {}", dit::is_supported());
+//! ```
+//!
+//! | Target | DIT |
+//! |---|---|
+//! | AArch64 Linux and Android | detected at run time (feature `std`) |
+//! | AArch64 Apple platforms | detected at run time (feature `std`), and known at compile time on `aarch64-apple-darwin` |
+//! | other AArch64 targets | only with `-C target-feature=+dit`, a guard does nothing otherwise |
+//! | x86-64 and other architectures | none, a guard does nothing |
 
 use core::fmt;
 use core::future::Future;
