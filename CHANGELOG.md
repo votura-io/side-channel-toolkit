@@ -48,6 +48,20 @@ of the maintainer's time zone (US Pacific).
   uniformity, which the classic naive shuffle fails. Memcheck and the assembly checker find
   nothing in the drawing, and the checker flags a shuffle that swaps at the random index.
 
+### Changed
+
+- `asmcheck` follows a call through the global offset table of a shared library, where x86-64
+  Linux calls a function of another crate, by the target that the file's dynamic relocations
+  give the slot. It reported such a call as one it could not follow.
+- `asmcheck` on x86-64 knows when the low byte or word of a register that holds a secret was
+  overwritten with a public value, as rustc leaves a loop flag in `cl`, and no longer reports a
+  test of that byte alone as a branch on a secret.
+- The timing self-test reports a division twin without a leak, after its repeat, as a processor
+  that divides in constant time, rather than failing: twice a GitHub x86-64 runner divided in
+  constant time and the twin found nothing (|t| 1.5 to 2.2, where other runners give 12,000 to
+  18,000). The three other leaky twins still must leak everywhere. CI prints the processor of
+  each timing run.
+
 ## [0.1.7] - 2026-12-06
 
 ### Added

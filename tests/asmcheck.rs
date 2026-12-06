@@ -41,6 +41,32 @@ fn x86_conditional_move_of_an_address() {
     assert_eq!(x86(&code), [(0x0f, Kind::Address)]);
 }
 
+/// A public value in the low byte of a register that holds a secret above it, as rustc leaves a
+/// loop flag in `cl`: a test of that byte alone is public, and of the byte before the write is not.
+#[test]
+fn x86_public_low_byte_of_a_secret_register() {
+    // mov rcx, [rdi]; mov cl, 1; test cl, 1; jne +0; ret
+    let clean = [
+        0x48, 0x8b, 0x0f, 0xb1, 0x01, 0xf6, 0xc1, 0x01, 0x75, 0x00, 0xc3,
+    ];
+    assert_eq!(x86(&clean), vec![]);
+    // mov rcx, [rdi]; test cl, 1; jne +0; ret
+    let leaky = [0x48, 0x8b, 0x0f, 0xf6, 0xc1, 0x01, 0x75, 0x00, 0xc3];
+    assert_eq!(
+        x86(&leaky).iter().map(|f| f.1).collect::<Vec<_>>(),
+        vec![Kind::Branch]
+    );
+    // mov rcx, [rdi]; mov ch, 1; test ch, 1; jne +0; ret: the second byte stays secret, as the
+    // checker does not track it.
+    let second = [
+        0x48, 0x8b, 0x0f, 0xb5, 0x01, 0xf6, 0xc5, 0x01, 0x75, 0x00, 0xc3,
+    ];
+    assert_eq!(
+        x86(&second).iter().map(|f| f.1).collect::<Vec<_>>(),
+        vec![Kind::Branch]
+    );
+}
+
 #[test]
 fn x86_branch_on_a_secret() {
     let code = [

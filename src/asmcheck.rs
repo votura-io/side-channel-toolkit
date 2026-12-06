@@ -41,12 +41,15 @@
 //! - a division with a secret operand ([`Kind::Division`]): `div` and `idiv` on x86-64, `udiv` and
 //!   `sdiv` on AArch64,
 //! - an indirect jump, whose targets the checker cannot follow ([`Kind::IndirectJump`]),
-//! - a call, into code that the checker does not follow ([`Kind::Call`]),
+//! - a call into code that the checker does not follow ([`Kind::Call`]): outside the file, or
+//!   through a pointer whose value the file does not give,
 //! - bytes that do not decode as an instruction ([`Kind::Undecodable`]).
 //!
 //! # Limits
 //!
-//! - The analysis stays within one function, so a checked function should inline what it calls.
+//! - [`check_code`] stays within the bytes it gets. [`check_object`] follows calls into the
+//!   functions of the file, direct ones and those through the global offset table of a shared
+//!   library, where x86-64 Linux calls a function of another crate, to a depth of 16.
 //! - It tracks the stack through the stack and frame pointers, and memory elsewhere as secret as a
 //!   whole: a function that loads a pointer and follows it reads at a secret address in its eyes.
 //! - It knows nothing of declassification: a branch on a value revealed on purpose is a finding.
@@ -61,7 +64,7 @@ use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
+use object::{Object, ObjectSection, ObjectSymbol, ObjectSymbolTable, SymbolKind};
 
 mod aarch64;
 mod x86_64;
@@ -171,7 +174,7 @@ fn demangle(symbol: &str) -> String {
 /// The findings in `code`, the machine code of one function that starts at `address` (module docs).
 /// Its calls are findings, since nothing here says what they call.
 pub fn check_code(arch: Arch, code: &[u8], address: u64) -> Vec<Finding> {
-    check_with(arch, code, address, &|_| None)
+    check_with(arch, code, address, &|_| None, &|_| None)
 }
 
 fn check_with<'a>(
@@ -179,13 +182,14 @@ fn check_with<'a>(
     code: &[u8],
     address: u64,
     resolve: &dyn Fn(u64) -> Option<Callee<'a>>,
+    pointer: &dyn Fn(u64) -> Option<u64>,
 ) -> Vec<Finding> {
     let mut findings = match arch {
         Arch::X86_64 => {
             x86_64::analyze(
                 code,
                 address,
-                &mut x86_64::Calls::new(resolve),
+                &mut x86_64::Calls::new(resolve, pointer),
                 &x86_64::Entry::default(),
             )
             .findings
@@ -294,6 +298,36 @@ pub fn check_object(
         })
     };
 
+    // The pointers that the dynamic loader writes into a linked file, such as the global offset
+    // table of a shared library, through which x86-64 Linux calls a function of another crate:
+    // the address of each slot and the function it will hold, where the file says.
+    let mut pointers: BTreeMap<u64, u64> = BTreeMap::new();
+    if linked {
+        for (slot, relocation) in file.dynamic_relocations().into_iter().flatten() {
+            let object::RelocationFlags::Elf { r_type } = relocation.flags() else {
+                continue;
+            };
+            let target = match r_type {
+                object::elf::R_X86_64_RELATIVE => Some(relocation.addend() as u64),
+                object::elf::R_X86_64_GLOB_DAT
+                | object::elf::R_X86_64_JUMP_SLOT
+                | object::elf::R_X86_64_64 => match relocation.target() {
+                    object::RelocationTarget::Symbol(index) => file
+                        .dynamic_symbol_table()
+                        .and_then(|table| table.symbol_by_index(index).ok())
+                        .filter(|symbol| !symbol.is_undefined())
+                        .map(|symbol| symbol.address().wrapping_add(relocation.addend() as u64)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(target) = target {
+                pointers.insert(slot, target);
+            }
+        }
+    }
+    let pointer = |slot: u64| pointers.get(&slot).copied();
+
     let mut functions = Vec::new();
     for (&(_, address), &(names, bytes)) in &code {
         let chosen: Vec<(&String, String)> = names
@@ -304,7 +338,7 @@ pub fn check_object(
         if chosen.is_empty() {
             continue;
         }
-        let findings = check_with(arch, bytes, address, &resolve);
+        let findings = check_with(arch, bytes, address, &resolve, &pointer);
         for (name, demangled) in chosen {
             functions.push(Function {
                 name: name.clone(),

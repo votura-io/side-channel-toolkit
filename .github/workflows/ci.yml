@@ -158,6 +158,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      # Which processor ran the self-test: GitHub's runners differ, some in how they divide.
+      - run: grep -m1 'model name' /proc/cpuinfo || sysctl -n machdep.cpu.brand_string || true
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable

@@ -71,6 +71,10 @@ const fn table<const N: usize>() -> [u64; N] {
 enum Kind {
     Clean,
     Leaky,
+    /// Leaky where the processor's divider takes a time that depends on its operands, which not
+    /// every processor's does: some of GitHub's x86-64 runners divide in constant time. A leak is
+    /// expected, and its absence, after the repeat, is reported rather than failed.
+    LeakyIfTheDividerIs,
 }
 
 struct Target {
@@ -334,7 +338,7 @@ const TARGETS: &[Target] = &[
     },
     Target {
         name: "leaky: a division by a secret, u64, divisor 1 against random",
-        kind: Kind::Leaky,
+        kind: Kind::LeakyIfTheDividerIs,
         run: |test, control| {
             let fixed = |rng: &mut Rng| shares(1u64, rng);
             let random = |rng: &mut Rng| {
@@ -396,13 +400,14 @@ fn main() -> ExitCode {
     );
     let (mut checked, mut failed) = (0, 0);
     let mut repeated = 0;
+    let mut constant_divider = false;
     for target in TARGETS.iter().filter(|t| t.name.contains(&filter)) {
         for control in [false, true] {
-            let expected = !control && target.kind == Kind::Leaky;
+            let expected = !control && target.kind != Kind::Clean;
             let label = match (control, target.kind) {
                 (true, _) => "control",
                 (false, Kind::Clean) => "clean",
-                (false, Kind::Leaky) => "leaky",
+                (false, _) => "leaky",
             };
             // a verdict that is not the expected one is tested again, with another seed
             let mut name = target.name.to_string();
@@ -413,6 +418,19 @@ fn main() -> ExitCode {
                 }
                 let report = (target.run)(test, control);
                 let ok = report.leak() == expected;
+                if !ok
+                    && name != target.name
+                    && target.kind == Kind::LeakyIfTheDividerIs
+                    && !control
+                {
+                    println!("{:<5} {label:<8} {report}", "none");
+                    println!(
+                        "      this processor divides in constant time, at least for these \
+                         operands: no leak to find"
+                    );
+                    constant_divider = true;
+                    break true;
+                }
                 if ok || name != target.name {
                     println!("{:<5} {label:<8} {report}", if ok { "ok" } else { "FAIL" });
                     break ok;
@@ -431,10 +449,13 @@ fn main() -> ExitCode {
         eprintln!("timing_selftest: no target matches {filter:?}");
         return ExitCode::from(2);
     }
-    let note = match repeated {
+    let mut note = match repeated {
         0 => String::new(),
         n => format!(" ({n} repeated)"),
     };
+    if constant_divider {
+        note.push_str(", the division without a leak on this processor");
+    }
     if failed == 0 {
         println!("timing_selftest: {checked} tests, all as expected{note}");
         ExitCode::SUCCESS

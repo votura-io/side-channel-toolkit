@@ -65,6 +65,12 @@ Seen on GitHub's runners so far:
   to 14), with either back end, and once the control of `eq_slices`. In the runs that flag, the
   fixed class is slower by one step of the runner's counter (8 ns of a 1.2 µs batch) at the first
   position of a block. The cause is not known.
+- **x86-64 Linux.** On 5 and 6 December the division twin found no leak (|t| 1.5 to 2.2) where
+  other runs of the same runner type give 12,000 to 18,000: GitHub gives this runner type more
+  than one processor, and some divide a 64-bit number in constant time, at least for these
+  operands. A rerun on another machine found the leak. Since 0.1.8 the self-test reports a
+  missing division leak as such a processor instead of failing, and CI prints the processor of
+  each run.
 - **macOS.** On 5 December, right after the change of 0.1.7 below, the clean test of `Mask::lt`
   on `u64` with the portable back end flagged twice in a row (|t| 4.79, then 9.07) and failed
   the job. A rerun passed at 4.04, with its control at 3.62. In the five runs before the change,

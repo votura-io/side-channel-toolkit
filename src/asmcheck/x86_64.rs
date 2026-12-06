@@ -69,6 +69,9 @@ const FLAGS: u32 = RflagsBits::CF
 struct State {
     /// The full registers that hold a secret.
     regs: BTreeSet<Register>,
+    /// For a full register that holds a secret, how many of its low bytes hold a public value
+    /// written since, as `mov cl, 1` leaves in `rcx`: a read of those bytes alone is public.
+    clean_low: BTreeMap<Register, usize>,
     /// The flags that hold a secret, as `RflagsBits`.
     flags: u32,
     /// The stack pointer and the frame pointer relative to the stack pointer at entry, while known.
@@ -99,6 +102,22 @@ impl State {
     /// Joins `other` into `self`, and says whether `self` changed.
     fn join(&mut self, other: &State) -> bool {
         let before = self.clone();
+        // The low bytes of a register are public after the join if they are in both states, a
+        // register without a secret counting as public throughout.
+        let clean = |st: &State, r: Register| {
+            if st.regs.contains(&r) {
+                st.clean_low.get(&r).copied().unwrap_or(0)
+            } else {
+                usize::MAX
+            }
+        };
+        let joined: BTreeMap<Register, usize> = self
+            .regs
+            .union(&other.regs)
+            .map(|&r| (r, clean(self, r).min(clean(other, r))))
+            .filter(|&(_, n)| n > 0 && n < usize::MAX)
+            .collect();
+        self.clean_low = joined;
         self.regs.extend(other.regs.iter().copied());
         self.flags |= other.flags;
         if self.rsp != other.rsp {
@@ -120,7 +139,10 @@ impl State {
     }
 
     fn secret(&self, r: Register) -> bool {
-        r != Register::None && self.regs.contains(&r.full_register())
+        let full = r.full_register();
+        r != Register::None
+            && self.regs.contains(&full)
+            && !(low_part(r) && self.clean_low.get(&full).is_some_and(|&n| r.size() <= n))
     }
 
     /// The offset of a memory operand from the stack pointer at entry, when it is on the stack.
@@ -135,6 +157,14 @@ impl State {
             _ => None,
         }
     }
+}
+
+/// Whether `r` is the low 8 or 16 bits of a general register, such as `cl` or `cx`, and not the
+/// second byte, such as `ch`.
+fn low_part(r: Register) -> bool {
+    r.is_gpr()
+        && r.size() < 4
+        && !matches!(r, Register::AH | Register::BH | Register::CH | Register::DH)
 }
 
 fn reads(access: OpAccess) -> bool {
@@ -269,9 +299,16 @@ fn step(
         FlowControl::UnconditionalBranch if outside(instr.near_branch_target()) => {
             call = Some(instr.near_branch_target());
         }
-        FlowControl::IndirectBranch => found.push(Kind::IndirectJump),
+        FlowControl::IndirectBranch => match pointer_target(instr, calls) {
+            // A tail call through the global offset table.
+            Some(target) if outside(target) => call = Some(target),
+            _ => found.push(Kind::IndirectJump),
+        },
         FlowControl::Call => call = Some(instr.near_branch_target()),
-        FlowControl::IndirectCall => found.push(Kind::Call),
+        FlowControl::IndirectCall => match pointer_target(instr, calls) {
+            Some(target) => call = Some(target),
+            None => found.push(Kind::Call),
+        },
         _ => {}
     }
     let mut returns_secret = true;
@@ -312,14 +349,24 @@ fn step(
         };
         if secret {
             st.regs.insert(full);
+            st.clean_low.remove(&full);
         } else if replaces {
             st.regs.remove(&full);
+            st.clean_low.remove(&full);
+        } else if low_part(reg)
+            && matches!(r.access(), OpAccess::Write | OpAccess::ReadWrite)
+            && st.regs.contains(&full)
+        {
+            // A public value in the low bytes of a register that holds a secret above them.
+            let n = st.clean_low.entry(full).or_insert(0);
+            *n = (*n).max(reg.size());
         }
     }
     if call.is_some() || instr.flow_control() == FlowControl::IndirectCall {
         // The results are secret if the callee may return a secret, or if it was not followed.
         // The registers that it may change hold what it left there.
         for r in RESULTS {
+            st.clean_low.remove(&r.full_register());
             if returns_secret {
                 st.regs.insert(r.full_register());
             } else {
@@ -327,6 +374,7 @@ fn step(
             }
         }
         for r in CLOBBERED {
+            st.clean_low.remove(&r.full_register());
             st.regs.insert(r.full_register());
         }
         if st.escaped {
@@ -436,9 +484,23 @@ fn step(
     (found, inherited)
 }
 
+/// The target of a call or jump through a pointer at a fixed address, `call [rip + slot]`, when the
+/// file says what the pointer holds: the global offset table of a shared library, where x86-64
+/// Linux calls a function of another crate.
+fn pointer_target(instr: &Instruction, calls: &Calls<'_, '_>) -> Option<u64> {
+    (instr.op_count() == 1
+        && instr.op_kind(0) == OpKind::Memory
+        && instr.memory_base() == Register::RIP
+        && instr.memory_index() == Register::None)
+        .then(|| (calls.pointer)(instr.memory_displacement64()))
+        .flatten()
+}
+
 /// The calls that an analysis follows, and the summaries of the functions already analyzed.
 pub(super) struct Calls<'r, 'a> {
     resolve: &'r dyn Fn(u64) -> Option<Callee<'a>>,
+    /// The value of a pointer at an address in the file, where the file gives it.
+    pointer: &'r dyn Fn(u64) -> Option<u64>,
     done: BTreeMap<(u64, Entry), Summary>,
     active: Vec<u64>,
 }
@@ -452,9 +514,13 @@ pub(super) struct Entry {
 }
 
 impl<'r, 'a> Calls<'r, 'a> {
-    pub(super) fn new(resolve: &'r dyn Fn(u64) -> Option<Callee<'a>>) -> Self {
+    pub(super) fn new(
+        resolve: &'r dyn Fn(u64) -> Option<Callee<'a>>,
+        pointer: &'r dyn Fn(u64) -> Option<u64>,
+    ) -> Self {
         Calls {
             resolve,
+            pointer,
             done: BTreeMap::new(),
             active: Vec::new(),
         }
