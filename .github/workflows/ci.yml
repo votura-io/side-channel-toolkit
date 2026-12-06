@@ -290,7 +290,7 @@ jobs:
         working-directory: embedded/leakage
         env:
           RUSTFLAGS: -C link-arg=-Tlink.x -C link-arg=--no-gc-sections
-      - run: cargo test --locked --release --features leakage --lib leakage::
+      - run: cargo test --locked --release --features leakage --lib leakage
       - run: cargo test --locked --release --features leakage --test leakage -- --ignored
         env:
           SIDE_CHANNEL_TOOLKIT_LEAKAGE_PROBES: embedded/leakage/target/thumbv6m-none-eabi/release/leakage-probes
