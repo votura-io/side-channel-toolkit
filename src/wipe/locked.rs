@@ -24,8 +24,10 @@ use super::{ENABLED, wipe_raw};
 /// What it does not do: the pages have no guard pages or canaries around them, since safe Rust
 /// cannot overrun them, and no `mprotect` between uses, which would cost two system calls per use
 /// and protect against no other thread. A process that forks keeps a copy in the child, which
-/// Linux does not lock. Hibernation writes locked pages to disk. And the bytes are only as safe as
-/// the code that copies them out, into registers, stack slots or other buffers.
+/// Linux does not lock. Hibernation writes locked pages to disk. On Windows a crash dump may hold
+/// the pages, since `Locked` does not yet ask Windows Error Reporting to leave them out. And the
+/// bytes are only as safe as the code that copies them out, into registers, stack slots or other
+/// buffers.
 ///
 /// ```
 /// use side_channel_toolkit::wipe::Locked;
@@ -264,7 +266,10 @@ mod os {
         }
     }
 
-    /// Windows has no advice that leaves pages out of a dump.
+    /// Leaves nothing out on Windows. Windows Error Reporting can leave a block out of its error
+    /// reports (`WerRegisterExcludedMemoryBlock`, from Windows 10 version 1703, up to a limit of
+    /// registered blocks), but its documentation does not say whether other dumps honor that, and
+    /// `Locked` does not use it yet.
     ///
     /// # Safety
     /// None: it does nothing.
