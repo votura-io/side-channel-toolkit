@@ -4,7 +4,7 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's time zone (US Pacific).
 
-## [Unreleased]
+## [0.1.8] - 2026-12-07
 
 ### Added
 
