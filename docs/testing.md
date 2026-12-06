@@ -41,6 +41,37 @@ prefetcher and its load value predictor with DIT set, in the measurements of the
 Security 2024) and FLOP (USENIX Security 2025) authors. These are observations of researchers, not
 guarantees from Apple.
 
+## Masking (`mask`)
+
+- **Probing check.** The gadgets are written once over the operations on one share. The tests
+  run the same code on a word of one to three bits that records every value it takes. For each
+  gadget, every secret and every value of the randomness, every set of up to `N - 1` recorded
+  values must have the same distribution whatever the secrets, which is security in the probing
+  model at order `N - 1`. Where the randomness is too large to enumerate, the check samples
+  65,536 runs per secret and flags a frequency that differs by more than seven standard errors.
+
+  | Gadget | Orders | How |
+  |---|---|---|
+  | AND | 1, 2, 3 | every value of the randomness |
+  | refresh | 2 | every value |
+  | addition of Boolean maskings | 1 (3-bit words), 2 (2-bit words) | every value |
+  | arithmetic to Boolean, Boolean to arithmetic | 1 (3-bit words), 2 (2-bit words) | every value at order 1, sampled at order 2 |
+  | AND of `a ^ b` and `a`, refreshed or not | 1, 2, 3 | every value |
+
+  AND works bit by bit, each bit with random bits of its own, so 1-bit words settle it.
+- **Planted flaws.** The check must find four gadgets with a flaw: an AND that combines the cross
+  products before adding the random word, one that reuses one random word for every pair, a
+  gadget that unmasks and masks again, and a conversion without the refreshes, which leaks
+  already at order 1 with three shares.
+- **Results.** Every operation runs against plain integer arithmetic on random values, on every
+  word type and two to five shares.
+
+Not covered: the compiled code and real hardware. Every operation passes its result through an
+optimization barrier, so the compiler computes the values that the check counts, but nothing yet
+checks that the register allocator never overwrites one share with another of the same secret,
+which a processor can leak in its power. A leakage assessment of the compiled code waits for the
+boards.
+
 ## Valgrind and MemorySanitizer hooks (`ctgrind`)
 
 - **Self-test on x86-64 and arm64 Linux.** Memcheck must report a branch and an address that

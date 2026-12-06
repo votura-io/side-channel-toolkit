@@ -80,6 +80,10 @@ jobs:
       # `subtle::Choice` of 2 that only a release build of subtle accepts. And the stack, which
       # optimized frames use otherwise.
       - run: cargo test --locked --release --features subtle,lock
+      # The probing check of the masking gadgets at orders 2 and 3, and the planted flaws it must
+      # find there, too slow for a debug build (about two and a half minutes in release).
+      - run: cargo test --locked --release --lib mask -- --ignored
+        if: matrix.os == 'ubuntu-latest' && matrix.toolchain == 'stable'
       # The portable back end of `ct`, on targets that have an assembly one.
       - run: cargo test --locked --features subtle
         env:

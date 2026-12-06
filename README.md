@@ -18,6 +18,7 @@ crate gives you building blocks that avoid these leaks, and tools that check for
 |---|---|
 | [`ct`] | Constant-time selection, comparison, swap and table lookup |
 | [`dit`] | Arm's data-independent timing (DIT) for the length of a computation |
+| [`mask`] | Boolean and arithmetic masking of any order, against power and electromagnetic analysis |
 | [`ctgrind`] | Marks secrets for a constant-time check under Valgrind or MemorySanitizer |
 | [`spec`] | A speculation barrier and an index clamped without a branch (Spectre v1) |
 | [`wipe`] | Wipes secrets from memory and the stack, and locks memory out of swap |
@@ -158,6 +159,7 @@ Copyright 2026 Votura. Licensed under the [Apache License, Version
 
 [`ct`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/ct/
 [`dit`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/dit/
+[`mask`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/mask/
 [`ctgrind`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/ctgrind/
 [`asmcheck`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/asmcheck/
 [`timing`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/timing/
