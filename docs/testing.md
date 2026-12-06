@@ -88,8 +88,13 @@ guarantees from Apple.
   loads one share of the generated carries into the register that holds the other share, so the
   bits that flip are those of `a & b`. No barrier in Rust controls which register the allocator
   reuses. Fresh shares of the generated carries in every round made it worse (|t| 405), since the
-  refresh gives the allocator more pairs of shares to place in one register. Gadgets in inline
-  assembly with chosen registers are the fix, and the next step.
+  refresh gives the allocator more pairs of shares to place in one register. Gadgets in assembly,
+  with every register chosen and cleared before it takes an unrelated value, can keep their own
+  instructions free of such transitions. They cannot do it for the code around them: wherever
+  Rust code moves the two shares of a value through registers, between gadgets or in the
+  caller, the compiler can put them in one register in turn again. So a masked computation is
+  only as transition-safe as all of its compiled code, which the simulation of `leakage` can
+  check on the Cortex-M0, for the caller's code as for the crate's.
 
 Not covered: real hardware. A processor leaks more than these two models, through its pipeline,
 its buses and glitches, and only a measurement on a board says how much.

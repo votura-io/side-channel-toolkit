@@ -73,9 +73,12 @@
 //! allocator from overwriting a register that held one share with another share, whose transition
 //! a processor may leak in its power. The simulation of the compiled code (`leakage`, on the
 //! Cortex-M0) finds exactly that in [`Boolean::add`] and in the conversions, while AND is clean:
-//! at first order they leak the transitions, not the values. Use them where the attacker sees
-//! values only, or wait for the gadgets in assembly. Nothing here says anything yet about glitches
-//! or other effects of real hardware.
+//! at first order they leak the transitions, not the values. No barrier in Rust controls which
+//! register the compiler reuses, and even gadgets in assembly would hand their shares back to Rust
+//! code that can put them in one register in turn. So check the compiled code of the whole masked
+//! computation, with `leakage` on the Cortex-M0, and treat these gadgets as secure against an
+//! attacker who sees values, not transitions, until it shows otherwise. Nothing here says anything
+//! yet about glitches or other effects of real hardware.
 //!
 //! The shares are wiped when a masking is dropped, with the feature `zeroize`
 //! ([`wipe::ENABLED`](crate::wipe::ENABLED)).
