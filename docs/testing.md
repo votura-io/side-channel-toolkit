@@ -72,11 +72,25 @@ guarantees from Apple.
   addition, refresh and both conversions on `u32` and `u64` with two and three shares, and must
   flag a branch on a share.
 
-Not covered: the compiled code and real hardware. Every operation passes its result through an
-optimization barrier, so the compiler computes the values that the check counts, but nothing yet
-checks that the register allocator never overwrites one share with another of the same secret,
-which a processor can leak in its power. A leakage assessment of the compiled code waits for the
-boards.
+- **The compiled code, simulated.** AND, the addition and the conversion to arithmetic, compiled
+  for the Cortex-M0 (`embedded/leakage`), run on the interpreter of `leakage`, which must compute
+  the right values in 200 random cases each. A fixed secret against random ones, 5,000 runs a
+  class, with fresh shares and random words each run:
+
+  | Gadget | Hamming weight, largest \|t\| | Hamming distance, largest \|t\| |
+  |---|---|---|
+  | AND | 2.11 | 1.92 |
+  | addition | 2.66 | **231** |
+  | Boolean to arithmetic | 3.10 | **152** |
+  | unmasked AND (the twin) | 405 | 350 |
+
+  The transition leak is real in the compiled code: in the loop of the carries, `ldr r0, [sp, #8]`
+  loads one share of the generated carries into the register that holds the other share, so the
+  bits that flip are those of `a & b`. No barrier in Rust controls which register the allocator
+  reuses. Gadgets in inline assembly with chosen registers would, and they are the next step.
+
+Not covered: real hardware. A processor leaks more than these two models, through its pipeline,
+its buses and glitches, and only a measurement on a board says how much.
 
 ## Shuffling (`shuffle`)
 

@@ -63,6 +63,8 @@ ctutils = ["dep:ctutils"]
 # `asmcheck` and the binary `ct-asmcheck`: a static check of compiled x86-64 and AArch64 code for
 # branches, addresses and divisions that depend on secrets.
 asmcheck = ["std", "dep:object", "dep:iced-x86", "dep:yaxpeax-arm", "dep:yaxpeax-arch", "dep:rustc-demangle"]
+# `leakage`: a simulation of the power that compiled ARMv6-M code leaks, on an interpreter.
+leakage = ["std", "dep:object"]
 # `timing`: timing tests in the manner of dudect, with cropping, a second-order test and cycle
 # counters. libc on Unix, used on Linux for `perf_event_open`.
 timing = ["std", "dep:libc"]

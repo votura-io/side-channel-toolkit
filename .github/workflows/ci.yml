@@ -275,6 +275,26 @@ jobs:
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
 
+  # The leakage simulation: the masking gadgets compiled for the Cortex-M0 (embedded/leakage) run on
+  # the interpreter of `leakage`, which must compute their values, find no Hamming-weight leak in
+  # them and the known transition leak of the addition, and find the unmasked twin.
+  leakage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: thumbv6m-none-eabi
+      - run: cargo build --locked --release --target thumbv6m-none-eabi
+        working-directory: embedded/leakage
+        env:
+          RUSTFLAGS: -C link-arg=-Tlink.x -C link-arg=--no-gc-sections
+      - run: cargo test --locked --release --features leakage --lib leakage::
+      - run: cargo test --locked --release --features leakage --test leakage -- --ignored
+        env:
+          SIDE_CHANNEL_TOOLKIT_LEAKAGE_PROBES: embedded/leakage/target/thumbv6m-none-eabi/release/leakage-probes
+
   # The assembly of the primitives on Thumb-1, Thumb-2, A32, RV32 and RV64, with both back ends,
   # on Rust 1.85 and stable (scripts/probe-branches.sh): no conditional branch, and on RISC-V only
   # instructions on Zkt's list.

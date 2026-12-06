@@ -12,6 +12,8 @@ pub mod asmcheck;
 pub mod ct;
 pub mod ctgrind;
 pub mod dit;
+#[cfg(feature = "leakage")]
+pub mod leakage;
 pub mod mask;
 pub mod shuffle;
 pub mod spec;

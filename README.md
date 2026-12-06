@@ -25,6 +25,7 @@ crate gives you building blocks that avoid these leaks, and tools that check for
 | [`wipe`] | Wipes secrets from memory and the stack, and locks memory out of swap |
 | [`zkt`] | Whether a RISC-V processor has Zkt, its promise of data-independent latency |
 | [`asmcheck`] | Finds branches, addresses and divisions that depend on secrets in compiled code |
+| [`leakage`] | Simulates the power that compiled Cortex-M0 code leaks, and tests it for leaks |
 | [`timing`] | Timing tests in the style of dudect |
 
 The crate is `no_std` and depends only on `zeroize` by default.
@@ -110,6 +111,7 @@ Each module's documentation says what its check finds and what it cannot see.
 | `ctgrind` | no | Valgrind's client requests behind `ctgrind` |
 | `asmcheck` | no | The module `asmcheck` and the binary `ct-asmcheck` |
 | `timing` | no | The module `timing` |
+| `leakage` | no | The module `leakage`, a simulation of compiled Cortex-M0 code |
 | `rayon` | no | `dit::pool`, a rayon thread pool whose threads run with DIT |
 | `subtle` | no | Conversions between `ct::Mask` and `subtle::Choice` |
 | `ctutils` | no | Conversions between `ct::Mask` and `ctutils::Choice` (Rust 1.87) |
@@ -164,6 +166,7 @@ Copyright 2026 Votura. Licensed under the [Apache License, Version
 [`ctgrind`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/ctgrind/
 [`asmcheck`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/asmcheck/
 [`timing`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/timing/
+[`leakage`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/leakage/
 [`wipe`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/wipe/
 [`shuffle`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/shuffle/
 [`spec`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/spec/

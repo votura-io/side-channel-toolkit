@@ -1,0 +1,23 @@
+# Functions of `mask` and their unmasked twins, linked for the Cortex-M0 (thumbv6m-none-eabi), for
+# the leakage simulation of `side_channel_toolkit::leakage` in tests/leakage.rs. Not part of the
+# published crate.
+[package]
+name = "side-channel-toolkit-leakage-probes"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "leakage-probes"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+side-channel-toolkit = { path = "../..", default-features = false }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+codegen-units = 1
+debug = false

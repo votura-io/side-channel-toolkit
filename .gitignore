@@ -1,3 +1,4 @@
 /target
 /embedded/target
 /embedded/probes/target
+/embedded/leakage/target

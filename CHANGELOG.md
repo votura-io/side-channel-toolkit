@@ -23,6 +23,15 @@ of the maintainer's time zone (US Pacific).
   in a release build.
 - The Valgrind self-test and the assembly checker cover the masking gadgets too, on shares and
   random words taken as secret, each with a branch on a share that it must report.
+- `leakage` (feature `leakage`): a simulation of the power that compiled ARMv6-M code leaks. It
+  runs a function of a linked program for the Cortex-M0 on an interpreter of the instruction set,
+  records what every instruction writes, turns a run into a trace by the Hamming weight of the
+  values or the Hamming distance of the transitions, and compares a fixed secret against random
+  ones with Welch's t-test at every instruction. On the masking gadgets compiled for the
+  Cortex-M0, it finds no Hamming-weight leak at first order in 5,000 runs a class, but a
+  transition leak in the addition of Boolean maskings and the conversion to arithmetic: the
+  register allocator loads one share of the carries into the register that held the other
+  share. AND has none. The unmasked twin leaks in both models.
 - `shuffle::Permutation`: a uniformly random order of `0..N` for running independent operations
   shuffled, drawn by the shuffle of Fisher and Yates without a branch or an address that depends
   on the random words. A test checks that the `N!` sequences of choices map one to one onto the
