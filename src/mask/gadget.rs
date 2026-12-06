@@ -27,6 +27,31 @@ pub trait Ring: Copy {
     fn mask_bits() -> u32;
     /// A fresh random word, from words of 64 random bits.
     fn mask_random(rng: &mut impl FnMut() -> u64) -> Self;
+
+    /// [`and`] of two maskings of two shares in assembly, where this crate has it for the type and
+    /// the target, reading the shares where they are. `None` elsewhere.
+    #[inline(always)]
+    fn mask_and2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+        None
+    }
+
+    /// [`add_bool`] of two maskings of two shares in assembly, likewise.
+    #[inline(always)]
+    fn mask_add2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+        None
+    }
+
+    /// [`bool_to_arith`] of two shares in assembly, likewise.
+    #[inline(always)]
+    fn mask_bool_to_arith2(_: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+        None
+    }
+
+    /// [`arith_to_bool`] of two shares in assembly, likewise.
+    #[inline(always)]
+    fn mask_arith_to_bool2(_: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+        None
+    }
 }
 
 /// Applies `f` to every share, an operation that is linear for the masking at hand.
@@ -101,6 +126,11 @@ pub(crate) fn and<W: Ring, const N: usize>(
     b: &[W; N],
     rng: &mut impl FnMut() -> u64,
 ) -> [W; N] {
+    if N == 2 {
+        if let Some(z) = W::mask_and2(a, b, rng) {
+            return core::array::from_fn(|i| z[i]);
+        }
+    }
     let mut z: [W; N] = core::array::from_fn(|i| a[i].mask_and(b[i]));
     for i in 0..N {
         for j in i + 1..N {
@@ -171,6 +201,11 @@ pub(crate) fn add_bool<W: Ring, const N: usize>(
     y: &[W; N],
     rng: &mut impl FnMut() -> u64,
 ) -> [W; N] {
+    if N == 2 {
+        if let Some(z) = W::mask_add2(x, y, rng) {
+            return core::array::from_fn(|i| z[i]);
+        }
+    }
     let generate = and(x, y, rng);
     let propagate = xor(x, y);
     // The carries into each bit after one step, from no carries at all: the generated ones.
@@ -189,6 +224,11 @@ pub(crate) fn arith_to_bool<W: Ring, const N: usize>(
     a: &[W; N],
     rng: &mut impl FnMut() -> u64,
 ) -> [W; N] {
+    if N == 2 {
+        if let Some(z) = W::mask_arith_to_bool2(a, rng) {
+            return core::array::from_fn(|i| z[i]);
+        }
+    }
     let mut b = expand(a[0], rng);
     for &share in &a[1..] {
         let y = expand(share, rng);
@@ -197,7 +237,20 @@ pub(crate) fn arith_to_bool<W: Ring, const N: usize>(
     b
 }
 
-/// Arithmetic shares of the value of a Boolean masking: `N - 1` random arithmetic shares,
+/// Arithmetic shares of the value of a Boolean masking of two shares, by the method of Goubin
+/// (CHES 2001), with one random word `g`: `A = ((x0 ^ g) - g) ^ x0 ^ ((x0 ^ g ^ x1) - (g ^ x1))`,
+/// so that `x0 ^ x1 = A + x1`, and `x1` itself is the other share.
+#[inline(always)]
+fn goubin<W: Ring>(x: &[W], rng: &mut impl FnMut() -> u64) -> [W; 2] {
+    let g = W::mask_random(rng);
+    let t = x[0].mask_xor(g).mask_sub(g).mask_xor(x[0]);
+    let g = g.mask_xor(x[1]);
+    let a = x[0].mask_xor(g).mask_sub(g).mask_xor(t);
+    [a, x[1]]
+}
+
+/// Arithmetic shares of the value of a Boolean masking. With two shares, the method of Goubin,
+/// in assembly where this crate has it. Otherwise `N - 1` random arithmetic shares,
 /// subtracted from the value with [`add_bool`] on Boolean shares, and the difference, refreshed
 /// and then combined, as the last share. The difference is masked by the random shares, so it may
 /// appear in the clear.
@@ -206,6 +259,10 @@ pub(crate) fn bool_to_arith<W: Ring, const N: usize>(
     x: &[W; N],
     rng: &mut impl FnMut() -> u64,
 ) -> [W; N] {
+    if N == 2 {
+        let z = W::mask_bool_to_arith2(x, rng).unwrap_or_else(|| goubin(x, rng));
+        return core::array::from_fn(|i| z[i]);
+    }
     let mut out = [W::MASK_ZERO; N];
     let mut b = *x;
     for share in out.iter_mut().skip(1) {

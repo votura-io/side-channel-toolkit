@@ -71,6 +71,15 @@ fn the_compiled_gadgets_compute_the_right_values() {
         let run = p.call("leak_mask_to_arithmetic_u32_2", &args).unwrap();
         let out = u32s(&run.buffers[2]);
         assert_eq!(out[0].wrapping_add(out[1]), a);
+        let shared = rng();
+        let args = [
+            words(&[a.wrapping_sub(shared), shared]),
+            words(&r),
+            words(&[0, 0]),
+        ];
+        let run = p.call("leak_mask_to_boolean_u32_2", &args).unwrap();
+        let out = u32s(&run.buffers[2]);
+        assert_eq!(out[0] ^ out[1], a);
         let run = p
             .call(
                 "leak_plain_and_u32",
@@ -88,6 +97,9 @@ fn arguments(function: &str, a: u32, b: u32, rng: &mut dyn FnMut() -> u32) -> Ve
     match function {
         "leak_plain_and_u32" => vec![words(&[a]), words(&[b]), words(&[0])],
         "leak_mask_to_arithmetic_u32_2" => vec![words(&[a ^ ra, ra]), words(&r), words(&[0, 0])],
+        "leak_mask_to_boolean_u32_2" => {
+            vec![words(&[a.wrapping_sub(ra), ra]), words(&r), words(&[0, 0])]
+        }
         _ => vec![
             words(&[a ^ ra, ra]),
             words(&[b ^ rb, rb]),
@@ -97,8 +109,13 @@ fn arguments(function: &str, a: u32, b: u32, rng: &mut dyn FnMut() -> u32) -> Ve
     }
 }
 
-/// Assesses `function`, the secrets fixed at zero against random ones, in the model.
+/// Assesses `function`, the secrets fixed at zero against random ones, in the model, with `runs`
+/// runs a class, or as many as SIDE_CHANNEL_TOOLKIT_LEAKAGE_RUNS says, for a longer assessment.
 fn assess(p: &Program, function: &str, model: Model, runs: usize) -> (f64, u32, usize) {
+    let runs = std::env::var("SIDE_CHANNEL_TOOLKIT_LEAKAGE_RUNS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(runs);
     let rng = std::cell::RefCell::new(generator(7));
     let assessment = tvla(
         p,
@@ -129,6 +146,7 @@ fn the_masked_gadgets_leak_no_hamming_weight_and_the_twin_does() {
         "leak_mask_and_u32_2",
         "leak_mask_add_u32_2",
         "leak_mask_to_arithmetic_u32_2",
+        "leak_mask_to_boolean_u32_2",
     ] {
         let (t, address, _) = assess(&p, function, Model::Value, 5000);
         assert!(
@@ -140,31 +158,25 @@ fn the_masked_gadgets_leak_no_hamming_weight_and_the_twin_does() {
     assert!(t > 100.0, "the unmasked twin must leak: |t| {t:.2}");
 }
 
+/// The masked gadgets on the bits that each write flips. On the Cortex-M0 they run in assembly
+/// with registers chosen by hand (`mask::arm`). In Rust, rustc's register allocator loaded one
+/// share of the carries of the addition into the register that held the other, a leak of `a & b`
+/// at |t| 231, and the conversion to arithmetic copied its input shares through one register, at
+/// |t| 400 (docs/testing.md).
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
-fn masked_and_flips_no_bits_that_depend_on_the_secret() {
+fn the_masked_gadgets_flip_no_bits_that_depend_on_the_secret() {
     let p = program();
-    let (t, address, _) = assess(&p, "leak_mask_and_u32_2", Model::Transition, 5000);
-    assert!(
-        t < 4.5,
-        "masked AND leaks a transition at {address:#x}: |t| {t:.2}"
-    );
-}
-
-/// A known leak, documented in docs/testing.md: in the compiled addition, rustc's register
-/// allocator loads one share of the generated carries into the register that held the other
-/// share (`ldr r0, [sp, #8]` over the share loaded the iteration before), so the bits that flip
-/// are those of `a & b`. The conversion adds the same way. When this test fails, the leak is gone:
-/// update the docs and turn this into a check that it stays gone.
-#[test]
-#[ignore = "needs the program of embedded/leakage, see the top of this file"]
-fn the_compiled_addition_leaks_a_transition_as_documented() {
-    let p = program();
-    for function in ["leak_mask_add_u32_2", "leak_mask_to_arithmetic_u32_2"] {
+    for function in [
+        "leak_mask_and_u32_2",
+        "leak_mask_add_u32_2",
+        "leak_mask_to_arithmetic_u32_2",
+        "leak_mask_to_boolean_u32_2",
+    ] {
         let (t, address, _) = assess(&p, function, Model::Transition, 5000);
         assert!(
-            t > 4.5,
-            "{function} no longer leaks a transition (|t| {t:.2} at {address:#x}): update the docs"
+            t < 4.5,
+            "{function} leaks a transition at {address:#x}: |t| {t:.2}"
         );
     }
 }

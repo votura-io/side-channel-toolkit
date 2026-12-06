@@ -1,6 +1,6 @@
 //! The bare-metal test of side-channel-toolkit under qemu-system: every primitive of `ct`, and
-//! `spec::index`, against plain Rust, and the stack wipes and measurements of `wipe`, on Cortex-M0,
-//! M3, M4 and M33 and on RV32. It reports through semihosting and exits with status 0 when every
+//! `spec::index`, against plain Rust, the stack wipes and measurements of `wipe`, and the masking
+//! gadgets of `mask`, in assembly on Cortex-M, on Cortex-M0, M3, M4 and M33 and on RV32. It reports through semihosting and exits with status 0 when every
 //! check holds (`scripts/qemu-system-test.sh`).
 //!
 //! On RV32 it also counts the instructions that each primitive retires, with `minstret`, which
@@ -18,6 +18,8 @@ use core::fmt::{self, Write};
 
 use side_channel_toolkit::{
     ct::{self, Mask},
+    fault,
+    mask::{Arithmetic, Boolean},
     spec, wipe,
 };
 
@@ -559,6 +561,46 @@ fn stack() {
     ));
 }
 
+/// The masking gadgets on `u32` with two shares, in assembly on Cortex-M (`mask::arm`), and with
+/// three shares in Rust, against plain arithmetic, and the comparison of `fault`.
+fn masking(rng: &mut Rng) {
+    let mut words = || rng.next();
+    for _ in 0..200 {
+        let (a, b) = (words() as u32, words() as u32);
+        let (ma, mb) = (
+            Boolean::<u32, 2>::mask(a, &mut words),
+            Boolean::<u32, 2>::mask(b, &mut words),
+        );
+        assert_eq!(ma.and(&mb, &mut words).unmask(), a & b, "and");
+        assert_eq!(ma.add(&mb, &mut words).unmask(), a.wrapping_add(b), "add");
+        let arithmetic = ma.to_arithmetic(&mut words);
+        assert_eq!(arithmetic.unmask(), a, "to_arithmetic");
+        assert_eq!(arithmetic.to_boolean(&mut words).unmask(), a, "to_boolean");
+        let aa = Arithmetic::<u32, 2>::mask(a, &mut words);
+        assert_eq!(
+            aa.to_boolean(&mut words).unmask(),
+            a,
+            "to_boolean of a fresh masking"
+        );
+        let (m3a, m3b) = (
+            Boolean::<u32, 3>::mask(a, &mut words),
+            Boolean::<u32, 3>::mask(b, &mut words),
+        );
+        assert_eq!(
+            m3a.add(&m3b, &mut words).unmask(),
+            a.wrapping_add(b),
+            "add, 3 shares"
+        );
+    }
+    let tag = [0x3cu8; 16];
+    let mut other = tag;
+    other[15] ^= 1;
+    assert!(fault::eq_slices(&tag, &tag).passed() && !fault::eq_slices(&tag, &other).passed());
+    print(format_args!(
+        "masking: AND, addition and both conversions on 200 pairs\n"
+    ));
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main() -> ! {
     print(format_args!(
@@ -591,6 +633,7 @@ extern "C" fn main() -> ! {
     masks();
     spec_index();
     stack();
+    masking(&mut rng);
     #[cfg(target_arch = "riscv32")]
     instruction_counts(&mut rng);
     print(format_args!("ok: every check holds\n"));

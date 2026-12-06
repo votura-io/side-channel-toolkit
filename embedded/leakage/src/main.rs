@@ -5,7 +5,11 @@
 #![no_std]
 #![no_main]
 
-use side_channel_toolkit::{ct::Mask, fault, mask::Boolean};
+use side_channel_toolkit::{
+    ct::Mask,
+    fault,
+    mask::{Arithmetic, Boolean},
+};
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
@@ -57,6 +61,12 @@ pub extern "C" fn leak_mask_add_u32_2(a: &[u32; 2], b: &[u32; 2], r: &[u32; WORD
 #[unsafe(no_mangle)]
 pub extern "C" fn leak_mask_to_arithmetic_u32_2(a: &[u32; 2], r: &[u32; WORDS], out: &mut [u32; 2]) {
     *out = *Boolean::from_shares(*a).to_arithmetic(&mut words(r)).shares();
+}
+
+/// The conversion of a secret in two arithmetic shares to Boolean ones.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_to_boolean_u32_2(a: &[u32; 2], r: &[u32; WORDS], out: &mut [u32; 2]) {
+    *out = *Arithmetic::from_shares(*a).to_boolean(&mut words(r)).shares();
 }
 
 /// The comparison of `len` bytes at `a` and `b` that a single fault cannot turn into a pass: the

@@ -72,29 +72,32 @@ guarantees from Apple.
   addition, refresh and both conversions on `u32` and `u64` with two and three shares, and must
   flag a branch on a share.
 
-- **The compiled code, simulated.** AND, the addition and the conversion to arithmetic, compiled
-  for the Cortex-M0 (`embedded/leakage`), run on the interpreter of `leakage`, which must compute
-  the right values in 200 random cases each. A fixed secret against random ones, 5,000 runs a
-  class, with fresh shares and random words each run:
+- **The compiled code, simulated.** AND, the addition and both conversions on `u32` with two
+  shares, compiled for the Cortex-M0 (`embedded/leakage`), run on the interpreter of `leakage`,
+  which must compute the right values in 200 random cases each. A fixed secret against random
+  ones, with fresh shares and random words each run:
 
   | Gadget | Hamming weight, largest \|t\| | Hamming distance, largest \|t\| |
   |---|---|---|
-  | AND | 2.11 | 1.92 |
-  | addition | 2.66 | **231** |
-  | Boolean to arithmetic | 3.10 | **152** |
-  | unmasked AND (the twin) | 405 | 350 |
+  | AND | 2.05 | 2.05 |
+  | addition | 2.82 | 3.24 |
+  | Boolean to arithmetic | 2.05 | 2.79 |
+  | arithmetic to Boolean | 3.16 | 3.16 |
+  | unmasked AND (the twin) | 1,271 | |
 
-  The transition leak is real in the compiled code: in the loop of the carries, `ldr r0, [sp, #8]`
-  loads one share of the generated carries into the register that holds the other share, so the
-  bits that flip are those of `a & b`. No barrier in Rust controls which register the allocator
-  reuses. Fresh shares of the generated carries in every round made it worse (|t| 405), since the
-  refresh gives the allocator more pairs of shares to place in one register. Gadgets in assembly,
-  with every register chosen and cleared before it takes an unrelated value, can keep their own
-  instructions free of such transitions. They cannot do it for the code around them: wherever
-  Rust code moves the two shares of a value through registers, between gadgets or in the
-  caller, the compiler can put them in one register in turn again. So a masked computation is
-  only as transition-safe as all of its compiled code, which the simulation of `leakage` can
-  check on the Cortex-M0, for the caller's code as for the crate's.
+  At 50,000 runs a class. CI runs 5,000, where the twin reaches 405. On 32-bit Arm these gadgets
+  run in assembly with every register chosen by hand (`src/mask/arm.rs`). They were in Rust
+  first, and the simulation found that rustc's register allocator loaded one share of the carries
+  of the addition into the register that held the other (`ldr r0, [sp, #8]`), so that the bits
+  that flipped were those of `a & b` (|t| 231), and that the conversion to arithmetic copied its
+  input shares through one register (|t| 400). Fresh shares of the carries in every round made it
+  worse (405), since the refresh gives the allocator more pairs of shares to place in one
+  register. The assembly takes the shares from memory and gives them back there, so no share
+  sits in a register at the boundary, but the code that calls the gadgets moves shares too, and
+  only a simulation of the whole computation says whether it keeps them apart.
+- **On every Cortex-M.** The bare-metal test under qemu-system runs AND, the addition and both
+  conversions on 200 pairs against plain arithmetic on the Cortex-M0, M3, M4 and M33, the same
+  assembly in Thumb-1 and Thumb-2, and the tests run on A32 and Thumb-2 Linux under QEMU.
 
 Not covered: real hardware. A processor leaks more than these two models, through its pipeline,
 its buses and glitches, and only a measurement on a board says how much.

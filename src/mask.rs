@@ -70,19 +70,25 @@
 //! The probing model counts the values that the code computes. Every operation of the gadgets
 //! passes its result through an optimization barrier, so that the compiler computes them as
 //! written and cannot merge two shares of a secret into one value. It does not keep the register
-//! allocator from overwriting a register that held one share with another share, whose transition
-//! a processor may leak in its power. The simulation of the compiled code (`leakage`, on the
-//! Cortex-M0) finds exactly that in [`Boolean::add`] and in the conversions, while AND is clean:
-//! at first order they leak the transitions, not the values. No barrier in Rust controls which
-//! register the compiler reuses, and even gadgets in assembly would hand their shares back to Rust
-//! code that can put them in one register in turn. So check the compiled code of the whole masked
-//! computation, with `leakage` on the Cortex-M0, and treat these gadgets as secure against an
-//! attacker who sees values, not transitions, until it shows otherwise. Nothing here says anything
-//! yet about glitches or other effects of real hardware.
+//! allocator from loading one share into a register that held the other, whose flipped bits are
+//! those of the secret, which a processor leaks in its power. The simulation of the compiled code
+//! (`leakage`, on the Cortex-M0) found exactly that in the addition and the conversions in Rust.
+//!
+//! So on 32-bit Arm, the Cortex-M above all, AND, the addition and both conversions of `u32` with
+//! two shares run in assembly with every register chosen by hand: the shares come in and go out
+//! through memory, and every register is cleared before it takes an unrelated value. The
+//! conversion to arithmetic there is the method of Goubin (CHES 2001), which the Rust gadget for
+//! two shares follows too, so that the probing check covers it. In the simulation they leak
+//! neither values nor transitions at first order, at 50,000 runs a class. That covers what the
+//! gadgets do, not what the code around them does with the shares: Rust code that moves both
+//! shares of a value through one register can leak again, so check the compiled code of the whole
+//! masked computation with `leakage`. Nothing here says anything yet about glitches or other
+//! effects of real hardware.
 //!
 //! The shares are wiped when a masking is dropped, with the feature `zeroize`
 //! ([`wipe::ENABLED`](crate::wipe::ENABLED)).
 
+mod arm;
 mod gadget;
 
 #[cfg(test)]
@@ -102,8 +108,33 @@ use crate::barrier;
 
 /// Implements [`Ring`] for each type, every result through the barrier `$hide` on the type `$h`
 /// that holds it.
+/// The gadgets in assembly that a type has: those of [`arm`] for `u32`.
+macro_rules! fast {
+    (u32) => {
+        #[inline(always)]
+        fn mask_and2(a: &[Self], b: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+            arm::and(a, b, rng)
+        }
+
+        #[inline(always)]
+        fn mask_add2(x: &[Self], y: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+            arm::add(x, y, rng)
+        }
+
+        #[inline(always)]
+        fn mask_bool_to_arith2(x: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+            arm::bool_to_arith(x, rng)
+        }
+
+        #[inline(always)]
+        fn mask_arith_to_bool2(a: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+            arm::arith_to_bool(a, rng)
+        }
+    };
+}
+
 macro_rules! word {
-    ($($t:ty => $h:ty, $hide:ident, $draw:expr;)*) => {$(
+    ($($t:ty => $h:ty, $hide:ident, $draw:expr $(, $fast:ident)?;)*) => {$(
         // The casts go through the type of the barrier, which some types already are.
         #[allow(clippy::unnecessary_cast)]
         impl Ring for $t {
@@ -169,6 +200,8 @@ macro_rules! word {
                 let draw: fn(&mut dyn FnMut() -> u64) -> $t = $draw;
                 draw(rng)
             }
+
+            $(fast!($fast);)?
         }
 
         impl sealed::Sealed for $t {}
@@ -179,7 +212,7 @@ macro_rules! word {
 word! {
     u8 => u32, u32, |rng| rng() as u8;
     u16 => u32, u32, |rng| rng() as u16;
-    u32 => u32, u32, |rng| rng() as u32;
+    u32 => u32, u32, |rng| rng() as u32, u32;
     u64 => u64, u64, |rng| rng();
     u128 => u128, u128, |rng| (u128::from(rng()) << 64) | u128::from(rng());
 }

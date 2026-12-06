@@ -27,11 +27,14 @@ of the maintainer's time zone (US Pacific).
   runs a function of a linked program for the Cortex-M0 on an interpreter of the instruction set,
   records what every instruction writes, turns a run into a trace by the Hamming weight of the
   values or the Hamming distance of the transitions, and compares a fixed secret against random
-  ones with Welch's t-test at every instruction. On the masking gadgets compiled for the
-  Cortex-M0, it finds no Hamming-weight leak at first order in 5,000 runs a class, but a
-  transition leak in the addition of Boolean maskings and the conversion to arithmetic: the
-  register allocator loads one share of the carries into the register that held the other
-  share. AND has none. The unmasked twin leaks in both models.
+  ones with Welch's t-test at every instruction. On the masking gadgets in Rust compiled for the
+  Cortex-M0, it found a transition leak in the addition of Boolean maskings and the conversions:
+  the register allocator loaded one share of the carries into the register that held the other.
+- `mask` on 32-bit Arm: AND, the addition and both conversions of `u32` with two shares in
+  assembly with every register chosen by hand, the conversion to arithmetic by the method of
+  Goubin, which the Rust gadget for two shares follows too. In the simulation on the Cortex-M0
+  they leak neither values nor transitions at 50,000 runs a class (|t| at most 3.24), while the
+  unmasked twin reaches 1,271.
 - `fault::eq_slices`: a comparison of byte strings that a single fault cannot turn into a pass.
   It returns a `fault::Verdict`, a 32-bit code that is the pass code only if two separate
   comparisons and two counts all agree. The simulation injects every single fault, a skip of each
