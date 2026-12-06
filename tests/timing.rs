@@ -285,6 +285,43 @@ fn every_input_is_made_by_both_generators() {
     assert!(report.analysis.samples.iter().all(|&n| n > 0));
 }
 
+/// An input that counts the inputs alive.
+struct Counted<'a>(&'a std::cell::Cell<isize>);
+
+impl<'a> Counted<'a> {
+    fn new(alive: &'a std::cell::Cell<isize>) -> Self {
+        alive.set(alive.get() + 1);
+        Self(alive)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+#[test]
+fn every_input_is_dropped_once() {
+    let alive = std::cell::Cell::new(0isize);
+    for batch in [1, 3, 3000] {
+        Test::new("drops")
+            .clock(Clock::Instant)
+            .batch(batch)
+            .measurements(1_000)
+            .run(
+                |_| Counted::new(&alive),
+                |_| Counted::new(&alive),
+                |x| {
+                    black_box(x.0.get());
+                },
+            )
+            .expect("Instant works everywhere");
+        // the input kept and the one dropped in its place, none twice and none forgotten
+        assert_eq!(alive.get(), 0, "batch {batch}");
+    }
+}
+
 #[test]
 fn the_best_clock_is_available() {
     assert!(Clock::best().is_available());

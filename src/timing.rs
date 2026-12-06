@@ -52,7 +52,11 @@
 //!   fixed and a random one are drawn, and the same code keeps one of them. On an Apple M4,
 //!   inputs equal in every byte but made by two different paths of the code that prepared them
 //!   differed in time by about 4 % (|t| above 80), so a test that lets each class make its inputs
-//!   its own way can report a leak where there is none.
+//!   its own way can report a leak where there is none. The same code must also do the same work
+//!   for both classes: up to 0.1.6 it swapped the kept input to the front of the pair, which for
+//!   one class swapped an input with itself, and on the M4 with DIT set a control of a target of
+//!   about 1 ns flagged in most runs (|t| 4 to 8, the fixed class faster), where a batch holds
+//!   more than 2048 calls and a block one measurement. The input is now read from its place.
 //! * **Inputs prepared ahead.** The inputs of a block of measurements (at most 64, and at most
 //!   4096 inputs unless one batch is larger) are prepared before the first of them is timed, and
 //!   each block opens with an untimed batch, so that a timed call follows a call of the same
@@ -547,11 +551,21 @@ impl Test {
         mut op: impl FnMut(&mut I),
     ) -> Result<Report, Error> {
         let mut prepare = |class: Class, rng: &mut Rng| {
-            let mut pair = [random(rng), fixed(rng)];
-            // the fixed input moves to the front for its class, with the same code either way
-            pair.swap(0, usize::from(class == Class::Fixed));
-            let [chosen, _] = pair;
-            chosen
+            let mut pair = core::mem::ManuallyDrop::new([random(rng), fixed(rng)]);
+            // The input of the class is read from its place and the other dropped, by the same
+            // code either way. Not a swap of the kept input to the front: that moved an input onto
+            // itself for one class only, and on an Apple M4 with DIT set the difference reached the
+            // measurements of a short target (module docs).
+            let keep = usize::from(class == Class::Fixed);
+            let base = pair.as_mut_ptr();
+            // SAFETY: `keep` is 0 or 1, so both places are in the array. The kept input is read
+            // once and the other dropped once, and `ManuallyDrop` keeps the array from dropping
+            // either again, also when that drop panics.
+            unsafe {
+                let chosen = core::ptr::read(base.add(keep));
+                core::ptr::drop_in_place(base.add(1 - keep));
+                chosen
+            }
         };
         let clock = self.clock.unwrap_or_else(Clock::best);
         match clock {

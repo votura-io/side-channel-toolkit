@@ -27,6 +27,15 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 - libc is a dependency on every Unix, with the feature `lock` or `timing`, instead of on Linux
   only.
 
+### Fixed
+
+- `timing::Test::run` prepared each input by swapping the input of its class to the front of a
+  pair, which for the random class swapped an input with itself. On an Apple M4 with DIT set
+  that difference reached the measurements of a target of about 1 ns, whose batch holds more than
+  2048 calls: the control of such a target flagged in most runs (|t| 4 to 8, the fixed class
+  faster), and a clean test could report a leak that was not there. The input is now read from
+  its place, by the same code for both classes. Found and measured by voleith.
+
 ## [0.1.6] - 2026-12-06
 
 ### Added

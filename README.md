@@ -312,7 +312,10 @@ println!("{report}");
 Every input is made by the same code whatever its class, and both classes run the same code on
 inputs in the same buffer: on an Apple M4, inputs equal in every byte but made by two different
 paths of the code that prepared them differed in time by about 4 %, and a control that gives both
-classes the fixed input catches a test that treats its classes differently. The example
+classes the fixed input catches a test that treats its classes differently. The same code must do
+the same work, too: up to 0.1.6 the preparation swapped the input of a class to the front of a
+pair, an input swapped with itself for one class only, and on the M4 with DIT set the control of
+a target of about 1 ns flagged in most runs. 0.1.7 reads the input from its place. The example
 `timing_selftest` times the primitives of `ct`, four functions with a planted leak, and such a
 control for each:
 
@@ -352,7 +355,8 @@ x86-64 runner. The raw measurements of a diagnostic run show the fixed class slo
 that runner's counter (8 ns of a 1.2 µs batch) at the first position of a block, and by about 2 ns
 at the next fifteen, the same through the whole run, in the runs that flag, and nothing in the
 others. Its cause is not found: a further run that compared two other ways of preparing the inputs
-did not show it at all, the unchanged way included. So the self-test runs a test whose verdict is
+did not show it at all, the unchanged way included. Whether the swap that 0.1.7 removed from the
+preparation (above) was its cause is not known, since its pattern differs. So the self-test runs a test whose verdict is
 not the expected one once more, with another seed, and fails only if the repeat agrees: a leak, and
 a leaky twin that works, shows every time. In your own tests, likewise repeat a test that lands
 beyond 4.5 before reading it as a leak.
