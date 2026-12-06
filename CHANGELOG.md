@@ -11,9 +11,10 @@ of the maintainer's time zone (US Pacific).
 - `mask`: Boolean and arithmetic masking of any order, `mask::Boolean<T, N>` and
   `mask::Arithmetic<T, N>` for `u8` to `u128` and `usize` in `N` shares. Linear operations act
   on each share, AND is the multiplication of Ishai, Sahai and Wagner, refresh the strongly
-  non-interfering one, and the addition of Boolean maskings and the conversions both ways follow
-  Coron, Großschädl and Vadnala. Every operation passes its result through an optimization
-  barrier, and the shares are wiped on drop with the feature `zeroize`.
+  non-interfering one, and the addition of Boolean maskings and the conversions both ways are
+  built from these in the manner of Coron, Großschädl and Vadnala. Every operation passes its
+  result through an optimization barrier, and the shares are wiped on drop with the feature
+  `zeroize`.
 - A probing check of the gadgets in the tests: the same code runs on a word that records every
   value it takes, on every secret and every value of the randomness, and every set of up to
   `N - 1` values must have the same distribution whatever the secrets. It covers AND at orders 1

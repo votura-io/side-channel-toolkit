@@ -116,8 +116,8 @@ pub(crate) fn and<W: Ring, const N: usize>(
 }
 
 /// New Boolean shares of the same value: a fresh random word added to both shares of each pair,
-/// `N (N - 1) / 2` in all. This refresh is strongly non-interfering (Barthe et al., CCS 2016),
-/// which a refresh with `N - 1` random words is not.
+/// `N (N - 1) / 2` in all, the refresh that Barthe et al. (CCS 2016) show strongly
+/// non-interfering. A cheaper refresh with `N - 1` random words does not compose as well.
 #[inline(always)]
 pub(crate) fn refresh_bool<W: Ring, const N: usize>(
     a: &[W; N],
@@ -162,7 +162,7 @@ pub(crate) fn expand<W: Ring, const N: usize>(x: W, rng: &mut impl FnMut() -> u6
 }
 
 /// The sum of two Boolean maskings modulo 2 to the number of bits, by a ripple of carries computed
-/// with [`and`], one per bit but the first, the method of Coron, Großschädl and Vadnala (CHES
+/// with [`and`], one per bit but the first, in the manner of Coron, Großschädl and Vadnala (CHES
 /// 2014). The carries follow `c(j + 1) = x(j) y(j) ^ c(j) (x(j) ^ y(j))`, all bits of a word at
 /// once.
 #[inline(always)]

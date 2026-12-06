@@ -47,11 +47,15 @@
 //! | arithmetic to Boolean | [`Arithmetic::to_boolean`] | `N` refreshes and `N - 1` additions |
 //! | Boolean to arithmetic | [`Boolean::to_arithmetic`] | `N - 1` words, `N` refreshes and `N - 1` additions |
 //!
-//! AND is the multiplication of Ishai, Sahai and Wagner (CRYPTO 2003), refresh the strongly
-//! non-interfering refresh of Barthe et al. (CCS 2016), and the addition and the conversions follow
-//! Coron, Großschädl and Vadnala (CHES 2014), at any order. A gadget that takes the same masking
-//! twice, or two maskings computed from each other, may need a [`Boolean::refresh`] of one of them
-//! first, as the composition results of Barthe et al. describe.
+//! AND is the multiplication of Ishai, Sahai and Wagner (CRYPTO 2003), and refresh the one with a
+//! random word for each pair of shares, which Barthe et al. (CCS 2016) show strongly
+//! non-interfering. The addition of Boolean maskings and the conversions are built from these in
+//! the manner of Coron, Großschädl and Vadnala (CHES 2014): a ripple of carries computed with AND,
+//! and each arithmetic share expanded into a refreshed Boolean masking. The probing check below
+//! covers them at orders 1 and 2. Beyond, their security rests on the composition of AND and
+//! refresh, not on a check. A gadget that takes the same masking twice, or two maskings computed
+//! from each other, may need a [`Boolean::refresh`] of one of them first, as the composition
+//! results of Barthe et al. describe.
 //!
 //! # How it is checked, and what it does not cover
 //!
