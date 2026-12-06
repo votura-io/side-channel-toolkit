@@ -72,7 +72,7 @@ compiler cannot turn them into branches. Elsewhere they use portable mask arithm
 
 ## Checking your own code
 
-The three checks see different things, so they work best together.
+The checks see different things, so they work best together.
 
 **Under Valgrind.** Mark your secrets with `ctgrind::secret`, build a small check program with
 the feature `ctgrind`, and run it under Memcheck. It reports every branch and memory address that
@@ -98,6 +98,12 @@ Functions whose names start with the `--clean` prefix must have no finding, and 
 
 **On the clock.** `timing::Test` times an operation on a fixed input against random ones and
 reports the smallest difference it could have missed, never a bare pass.
+
+**In simulation.** `leakage` runs a function of a program built for the Cortex-M0 on an
+interpreter, models the power of every instruction, and compares a fixed secret against random
+ones at every instruction, as laboratories do with measured traces. It also injects faults, a
+skipped instruction or a flipped bit, to check a countermeasure. It found the leaks that this
+crate's masking had in compiled Rust, which its gadgets in assembly now avoid.
 
 Each module's documentation says what its check finds and what it cannot see.
 
@@ -127,6 +133,8 @@ Each module's documentation says what its check finds and what it cannot see.
 | `wipe::stack_depth` | x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x |
 | `wipe::Locked` | Unix and Windows |
 | `ct-asmcheck` reads | x86-64 and AArch64, ELF and Mach-O |
+| `mask` gadgets in assembly | 32-bit Arm, `u32` with two shares. Rust elsewhere |
+| `leakage` simulates | Cortex-M0 (ARMv6-M) programs |
 
 ## How it is tested
 
@@ -135,7 +143,9 @@ arm64 Linux and with the assembly checker on Linux and macOS, and times a select
 the timing self-test on all three systems. Each check also runs code with a planted leak that it
 must catch, so a check that stopped working fails the build. The tests also run under QEMU on
 five microcontrollers and on 32-bit Arm, RISC-V 64, PowerPC 64 and s390x Linux, and natively on
-32-bit x86.
+32-bit x86. The masking gadgets also pass a probing check on every value of their randomness,
+and a simulation of their compiled Cortex-M0 code, and the comparison of `fault` a campaign of
+every single fault in its compiled code.
 
 Nothing has run on a real microcontroller or RISC-V processor yet. See
 [`docs/testing.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/docs/testing.md)
@@ -144,8 +154,8 @@ for what each check covers and its known gaps, and
 for timing measurements on an Apple M4 and an AMD EPYC.
 
 `unsafe` is limited to inline assembly, volatile writes, the interfaces of Valgrind and
-MemorySanitizer, a few system calls, and one move out of an array in `timing`, each with a comment
-that says why it is sound.
+MemorySanitizer, a few system calls, a move out of an array in `timing` and reads of bytes below a
+known length in `fault`, each with a comment that says why it is sound.
 
 ## Status
 
