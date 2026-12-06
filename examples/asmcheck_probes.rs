@@ -274,3 +274,71 @@ pub extern "C" fn ct_leaky_cmov_address(secret: &u8, a: &u64, b: &u64, o: &mut u
     }
     *o = value;
 }
+
+/// The masking gadgets of `mask`, on shares and random words that the probes read through their
+/// arguments, which the checker takes as secret: the gadgets must neither branch on them nor use
+/// them as addresses. Exported as `ct_probe_mask_<gadget>_<type>_<shares>`.
+macro_rules! mask_probes {
+    ($($m:ident: $t:ident, $n:literal),* $(,)?) => {$(
+        mod $m {
+            use side_channel_toolkit::mask::{Arithmetic, Boolean};
+            type T = $t;
+            const N: usize = $n;
+
+            /// Random words from `r`, in turn, then zeros.
+            fn words(r: &[u64; 64]) -> impl FnMut() -> u64 + '_ {
+                let mut i = 0;
+                move || {
+                    let word = r[i % 64];
+                    i += 1;
+                    word
+                }
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_mask_and_", stringify!($t), "_", $n))]
+            pub extern "C" fn and(a: &[T; N], b: &[T; N], r: &[u64; 64], o: &mut [T; N]) {
+                let (a, b) = (Boolean::from_shares(*a), Boolean::from_shares(*b));
+                *o = *a.and(&b, &mut words(r)).shares();
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_mask_add_", stringify!($t), "_", $n))]
+            pub extern "C" fn add(a: &[T; N], b: &[T; N], r: &[u64; 64], o: &mut [T; N]) {
+                let (a, b) = (Boolean::from_shares(*a), Boolean::from_shares(*b));
+                *o = *a.add(&b, &mut words(r)).shares();
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_mask_refresh_", stringify!($t), "_", $n))]
+            pub extern "C" fn refresh(a: &[T; N], r: &[u64; 64], o: &mut [T; N]) {
+                *o = *Boolean::from_shares(*a).refresh(&mut words(r)).shares();
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_mask_to_arithmetic_", stringify!($t), "_", $n))]
+            pub extern "C" fn to_arithmetic(a: &[T; N], r: &[u64; 64], o: &mut [T; N]) {
+                *o = *Boolean::from_shares(*a).to_arithmetic(&mut words(r)).shares();
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_mask_to_boolean_", stringify!($t), "_", $n))]
+            pub extern "C" fn to_boolean(a: &[T; N], r: &[u64; 64], o: &mut [T; N]) {
+                *o = *Arithmetic::from_shares(*a).to_boolean(&mut words(r)).shares();
+            }
+        }
+    )*};
+}
+
+mask_probes! {
+    mask_u32_2: u32, 2,
+    mask_u32_3: u32, 3,
+    mask_u64_2: u64, 2,
+    mask_u64_3: u64, 3,
+}
+
+/// A branch on one share, which the checker must report.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_mask_branch_on_share(a: &[u64; 2], o: &mut u64) {
+    let m = side_channel_toolkit::mask::Boolean::<u64, 2>::from_shares(*a);
+    *o = if m.shares()[0] & 1 == 1 {
+        black_box(1)
+    } else {
+        black_box(2)
+    };
+}

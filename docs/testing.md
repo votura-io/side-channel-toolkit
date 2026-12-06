@@ -65,6 +65,12 @@ guarantees from Apple.
   already at order 1 with three shares.
 - **Results.** Every operation runs against plain integer arithmetic on random values, on every
   word type and two to five shares.
+- **Memcheck and the assembly checker.** Like the primitives of `ct`, the gadgets must not branch
+  on secrets or use them as addresses. The Valgrind self-test runs every gadget on shares and
+  random words marked as secret, on every word type with two and three shares, and Memcheck must
+  report nothing, while a branch on a share must be reported. The assembly checker reads AND,
+  addition, refresh and both conversions on `u32` and `u64` with two and three shares, and must
+  flag a branch on a share.
 
 Not covered: the compiled code and real hardware. Every operation passes its result through an
 optimization barrier, so the compiler computes the values that the check counts, but nothing yet

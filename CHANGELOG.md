@@ -20,6 +20,8 @@ of the maintainer's time zone (US Pacific).
   to 3, refresh and addition at order 2, and the conversions at order 1 exactly and at order 2 by
   sampling, and it must find each of four gadgets with a planted flaw. CI runs the orders 2 and 3
   in a release build.
+- The Valgrind self-test and the assembly checker cover the masking gadgets too, on shares and
+  random words taken as secret, each with a branch on a share that it must report.
 
 ## [0.1.7] - 2026-12-06
 
