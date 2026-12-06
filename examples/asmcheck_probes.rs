@@ -364,3 +364,9 @@ pub extern "C" fn ct_leaky_shuffle_direct_swap(r: &[u64; 15], o: &mut [usize; 16
     }
     *o = order;
 }
+
+/// The comparison of `fault`, which must not branch on the bytes or use them as addresses.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_probe_fault_eq_slices_16(a: &[u8; 16], b: &[u8; 16], o: &mut u32) {
+    *o = side_channel_toolkit::fault::eq_slices(a, b).code();
+}

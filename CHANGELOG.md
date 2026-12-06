@@ -32,6 +32,12 @@ of the maintainer's time zone (US Pacific).
   transition leak in the addition of Boolean maskings and the conversion to arithmetic: the
   register allocator loads one share of the carries into the register that held the other
   share. AND has none. The unmasked twin leaks in both models.
+- `fault::eq_slices`: a comparison of byte strings that a single fault cannot turn into a pass.
+  It returns a `fault::Verdict`, a 32-bit code that is the pass code only if two separate
+  comparisons and two counts all agree. The simulation injects every single fault, a skip of each
+  instruction or a flip of each bit of each result, into a comparison of unequal strings compiled
+  for the Cortex-M0: none in the comparison makes it pass, while the plain comparison passes
+  under about 100 per run. `leakage::Program::call_with_fault` injects the faults.
 - `shuffle::Permutation`: a uniformly random order of `0..N` for running independent operations
   shuffled, drawn by the shuffle of Fisher and Yates without a branch or an address that depends
   on the random words. A test checks that the `N!` sequences of choices map one to one onto the

@@ -92,6 +92,24 @@ guarantees from Apple.
 Not covered: real hardware. A processor leaks more than these two models, through its pipeline,
 its buses and glitches, and only a measurement on a board says how much.
 
+## Fault countermeasures (`fault`)
+
+- **Every single fault, simulated.** `fault::eq_slices` compiled for the Cortex-M0 runs on the
+  interpreter of `leakage` on unequal 16-byte strings, differing in the first, the eighth or the
+  last byte. For each instruction of the run, the simulation skips it, and separately flips each
+  bit of the register it writes: 15,840 faults a run. None of the faults in the comparison makes
+  it return the pass code. Three faults in the caller's moves of the arguments do, by making both
+  lengths zero or both pointers equal: the operands are only as safe as the code that computes
+  them.
+- **The twin.** The plain constant-time comparison of `ct`, faulted the same way, returns "equal"
+  under 86 to 107 of its 4,356 faults a run.
+- **The code.** Unit tests check that the parts of the verdict give the pass code, that every set
+  of failed checks changes it by at least 12 bits, and the verdicts of equal and unequal strings.
+
+Not covered: faults that hit two instructions, faults on memory rather than registers, and the
+branch of the caller on the verdict, which a fault can skip. Real fault injection, by clock or
+voltage glitches, may do things these two models do not, and only a board says which.
+
 ## Shuffling (`shuffle`)
 
 - **Uniformity, exactly.** The drawing turns one choice in `0..=i` per step into a permutation.

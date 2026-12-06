@@ -10,7 +10,8 @@
 
 #![cfg(feature = "leakage")]
 
-use side_channel_toolkit::leakage::{Arg, Model, Program, tvla};
+use side_channel_toolkit::fault::Verdict;
+use side_channel_toolkit::leakage::{Arg, Fault, Model, Program, tvla};
 
 fn program() -> Program {
     let path = std::env::var("SIDE_CHANNEL_TOOLKIT_LEAKAGE_PROBES")
@@ -166,4 +167,106 @@ fn the_compiled_addition_leaks_a_transition_as_documented() {
             "{function} no longer leaks a transition (|t| {t:.2} at {address:#x}): update the docs"
         );
     }
+}
+
+/// Every single fault in a comparison of unequal strings: a skip of each instruction, and a flip
+/// of each bit of the register each instruction writes. Returns the faults that make it return
+/// `pass` with the address of their instruction, the count of those that crash or hang, and the
+/// count of all.
+fn campaign(
+    p: &Program,
+    function: &str,
+    pass: u32,
+    position: usize,
+) -> (Vec<(Fault, u32)>, usize, usize) {
+    let a = [0x5au8; 16];
+    let mut b = a;
+    b[position] ^= 0x01;
+    let args = [
+        Arg::Bytes(a.to_vec()),
+        Arg::Bytes(b.to_vec()),
+        Arg::Word(16),
+    ];
+    let clean = p.call(function, &args).unwrap();
+    assert_ne!(
+        clean.result, pass,
+        "{function} passes unequal strings without a fault"
+    );
+    let (mut passes, mut crashes, mut total) = (Vec::new(), 0, 0);
+    for (step, instruction) in clean.steps.iter().enumerate() {
+        let faults = std::iter::once(Fault::Skip { step })
+            .chain((0..32).map(|bit| Fault::Flip { step, bit }));
+        for fault in faults {
+            total += 1;
+            match p.call_with_fault(function, &args, fault) {
+                Ok(run) if run.result == pass => passes.push((fault, instruction.address)),
+                Ok(_) => {}
+                Err(_) => crashes += 1,
+            }
+        }
+    }
+    eprintln!(
+        "{function}, difference at {position}: {total} faults, {} passes, {crashes} crashes or hangs",
+        passes.len()
+    );
+    (passes, crashes, total)
+}
+
+/// The address of `fault::eq_slices` in the program, found by its demangled name.
+fn eq_slices_address(p: &Program) -> u32 {
+    p.functions()
+        .find(|(name, _)| name.contains("5fault9eq_slices"))
+        .map(|(_, address)| address)
+        .expect("fault::eq_slices in the program")
+}
+
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn no_single_fault_in_the_hardened_comparison_makes_it_pass() {
+    let p = program();
+    let equal = p
+        .call(
+            "fault_eq_hardened",
+            &[
+                Arg::Bytes(vec![3; 16]),
+                Arg::Bytes(vec![3; 16]),
+                Arg::Word(16),
+            ],
+        )
+        .unwrap();
+    assert_eq!(equal.result, Verdict::PASS);
+    // Faults in the comparison itself must not pass. Faults in the caller's moves of the arguments
+    // can, by making both lengths zero or both pointers equal: the operands are only as safe as
+    // the code that computes them, as the docs of `fault` say.
+    let start = eq_slices_address(&p);
+    for position in [0, 7, 15] {
+        let (passes, _, _) = campaign(&p, "fault_eq_hardened", Verdict::PASS, position);
+        for (fault, address) in &passes {
+            let place = if *address >= start {
+                "in the comparison"
+            } else {
+                "in the caller"
+            };
+            eprintln!("  pass: {fault:?} at {address:#x}, {place}");
+        }
+        let within: Vec<_> = passes.iter().filter(|(_, a)| *a >= start).collect();
+        assert!(
+            within.is_empty(),
+            "single faults in the comparison make it pass: {within:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn single_faults_make_the_plain_comparison_pass() {
+    let p = program();
+    let passes: usize = [0, 7, 15]
+        .iter()
+        .map(|&i| campaign(&p, "fault_eq_plain", 1, i).0.len())
+        .sum();
+    assert!(
+        passes > 0,
+        "no single fault makes the plain comparison pass: the campaign may not reach it"
+    );
 }

@@ -9,9 +9,11 @@ extern crate alloc;
 
 #[cfg(feature = "asmcheck")]
 pub mod asmcheck;
+mod barrier;
 pub mod ct;
 pub mod ctgrind;
 pub mod dit;
+pub mod fault;
 #[cfg(feature = "leakage")]
 pub mod leakage;
 pub mod mask;

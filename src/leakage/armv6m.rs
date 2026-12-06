@@ -220,6 +220,33 @@ impl Machine {
         }
     }
 
+    /// Skips one instruction, as a fault can make a processor do: the program counter moves past
+    /// it and nothing else changes. Returns the address of the instruction.
+    pub(crate) fn skip(&mut self) -> Result<u32, Stop> {
+        self.events.clear();
+        let pc = self.cpu.r[PC];
+        let op = self.memory.read(pc, 2)?;
+        let size = if op >> 11 >= 0b11101 { 4 } else { 2 };
+        self.cpu.r[PC] = pc.wrapping_add(size);
+        Ok(pc)
+    }
+
+    /// Flips `bit` of the last register that the last instruction wrote, as a fault on a result
+    /// can. Returns whether there was one.
+    pub(crate) fn flip(&mut self, bit: u32) -> bool {
+        let last = self.events.iter().rev().find_map(|e| match *e {
+            Event::Register { reg, .. } => Some(usize::from(reg)),
+            _ => None,
+        });
+        match last {
+            Some(reg) => {
+                self.cpu.r[reg] ^= 1 << (bit % 32);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Runs one instruction. Returns the address of the instruction.
     pub(crate) fn step(&mut self) -> Result<u32, Stop> {
         self.events.clear();

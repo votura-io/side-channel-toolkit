@@ -85,6 +85,23 @@ pub struct Run {
     pub result: u32,
 }
 
+/// A fault injected into a run, at the instruction with index `step` in the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// The instruction is skipped.
+    Skip {
+        /// The index of the instruction in the run.
+        step: usize,
+    },
+    /// One bit of the register that the instruction writes is flipped after it.
+    Flip {
+        /// The index of the instruction in the run.
+        step: usize,
+        /// The bit, 0 to 31.
+        bit: u32,
+    },
+}
+
 /// How a run becomes a trace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Model {
@@ -165,9 +182,33 @@ impl Program {
         self.symbols.get(name).map(|&a| a & !1)
     }
 
+    /// The functions of the program, by their symbol names, with their addresses without the
+    /// Thumb bit.
+    pub fn functions(&self) -> impl Iterator<Item = (&str, u32)> + '_ {
+        self.symbols
+            .iter()
+            .map(|(name, &a)| (name.as_str(), a & !1))
+    }
+
     /// Calls `function` with `args` in `r0` to `r3`, the bytes of each [`Arg::Bytes`] copied to
     /// memory and passed by address, and records every instruction until it returns.
     pub fn call(&self, function: &str, args: &[Arg]) -> Result<Run, Error> {
+        self.run(function, args, None)
+    }
+
+    /// The same call with one fault injected. A faulted run that leaves memory, meets an
+    /// instruction this interpreter does not know or does not return is an error, which a real
+    /// processor would turn into a crash or a hang.
+    pub fn call_with_fault(
+        &self,
+        function: &str,
+        args: &[Arg],
+        fault: Fault,
+    ) -> Result<Run, Error> {
+        self.run(function, args, Some(fault))
+    }
+
+    fn run(&self, function: &str, args: &[Arg], fault: Option<Fault>) -> Result<Run, Error> {
         let entry = self
             .symbol(function)
             .ok_or_else(|| Error(std::format!("no function {function}")))?;
@@ -217,7 +258,15 @@ impl Program {
                     "{function} ran more than {STEPS} instructions"
                 )));
             }
-            let address = machine.step().map_err(|stop| match stop {
+            let k = steps.len();
+            let result = match fault {
+                Some(Fault::Skip { step }) if step == k => machine.skip(),
+                Some(Fault::Flip { step, bit }) if step == k => machine.step().inspect(|_| {
+                    machine.flip(bit);
+                }),
+                _ => machine.step(),
+            };
+            let address = result.map_err(|stop| match stop {
                 Stop::Memory(a) => Error(std::format!("{function}: an access at {a:#010x} outside memory")),
                 Stop::Undefined(pc, op) => {
                     Error(std::format!("{function}: an instruction {op:#06x} at {pc:#010x} that the interpreter does not know"))

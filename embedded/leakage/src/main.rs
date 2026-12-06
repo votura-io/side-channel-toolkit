@@ -5,7 +5,7 @@
 #![no_std]
 #![no_main]
 
-use side_channel_toolkit::mask::Boolean;
+use side_channel_toolkit::{ct::Mask, fault, mask::Boolean};
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
@@ -57,4 +57,21 @@ pub extern "C" fn leak_mask_add_u32_2(a: &[u32; 2], b: &[u32; 2], r: &[u32; WORD
 #[unsafe(no_mangle)]
 pub extern "C" fn leak_mask_to_arithmetic_u32_2(a: &[u32; 2], r: &[u32; WORDS], out: &mut [u32; 2]) {
     *out = *Boolean::from_shares(*a).to_arithmetic(&mut words(r)).shares();
+}
+
+/// The comparison of `len` bytes at `a` and `b` that a single fault cannot turn into a pass: the
+/// code of its verdict.
+#[unsafe(no_mangle)]
+pub extern "C" fn fault_eq_hardened(a: *const u8, b: *const u8, len: usize) -> u32 {
+    // SAFETY: the simulation passes `len` readable bytes at each pointer.
+    let (a, b) = unsafe { (core::slice::from_raw_parts(a, len), core::slice::from_raw_parts(b, len)) };
+    fault::eq_slices(a, b).code()
+}
+
+/// The plain constant-time comparison: 1 if equal, else 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn fault_eq_plain(a: *const u8, b: *const u8, len: usize) -> u32 {
+    // SAFETY: as above.
+    let (a, b) = unsafe { (core::slice::from_raw_parts(a, len), core::slice::from_raw_parts(b, len)) };
+    u32::from(Mask::eq_slices(a, b).declassify())
 }
