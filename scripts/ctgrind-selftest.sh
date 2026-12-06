@@ -4,8 +4,10 @@
 # reported as a conditional jump and the case address as an undefined address. In ct-clean, every
 # primitive of ct runs on secrets and Memcheck must report nothing. In ct-leaky, a leaky twin of
 # each primitive runs, and each must be reported, which the self-test checks itself by counting
-# Memcheck's errors around each case. Outside Valgrind the self-test must refuse to run, so that a
-# build without the client requests cannot pass.
+# Memcheck's errors around each case. In mask-clean every masking gadget runs on secret shares and
+# Memcheck must report nothing, and mask-leaky, a branch on a share, must be reported. Outside
+# Valgrind the self-test must refuse to run, so that a build without the client requests cannot
+# pass.
 #
 # Usage: scripts/ctgrind-selftest.sh target/release/examples/ctgrind_selftest
 
@@ -43,13 +45,16 @@ expect branch "Conditional jump or move depends on uninitialised value"
 expect address "Use of uninitialised value of size"
 expect register "Conditional jump or move depends on uninitialised value"
 
-if "${vg[@]}" "$bin" ct-clean >"$log" 2>&1; then
-    echo "ok: ct-clean runs without a report: $(grep -E '^clean:' "$log")"
-else
-    echo "FAIL: ct-clean was reported"
-    cat "$log"
-    status=1
-fi
+for case in ct-clean mask-clean; do
+    if "${vg[@]}" "$bin" "$case" >"$log" 2>&1; then
+        echo "ok: $case runs without a report: $(grep -E '^clean:' "$log")"
+    else
+        echo "FAIL: $case was reported"
+        cat "$log"
+        status=1
+    fi
+done
+expect mask-leaky "Conditional jump or move depends on uninitialised value"
 
 # Memcheck's exit status says nothing here, since every twin causes errors: the self-test's own
 # status tells whether each one did.

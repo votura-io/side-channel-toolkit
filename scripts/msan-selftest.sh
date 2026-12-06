@@ -21,7 +21,7 @@ trap 'rm -f "$log"' EXIT
 status=0
 
 # A report ends the program in these.
-for case in clean declassify ct-clean; do
+for case in clean declassify ct-clean mask-clean; do
     if MSAN_OPTIONS=halt_on_error=1 "$bin" "$case" >"$log" 2>&1; then
         echo "ok: $case runs without a report $(grep -E '^clean:' "$log")"
     else
@@ -33,7 +33,7 @@ done
 
 # Every case here runs in a window that expects a report, and a report outside a window makes
 # the exit status nonzero.
-for case in branch address register ct-leaky; do
+for case in branch address register ct-leaky mask-leaky; do
     if MSAN_OPTIONS=halt_on_error=0 "$bin" "$case" >"$log" 2>&1; then
         echo "ok: $case is reported $(grep -E '^leaky:' "$log")"
     else
