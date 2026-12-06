@@ -22,6 +22,12 @@ of the maintainer's time zone (US Pacific).
   in a release build.
 - The Valgrind self-test and the assembly checker cover the masking gadgets too, on shares and
   random words taken as secret, each with a branch on a share that it must report.
+- `shuffle::Permutation`: a uniformly random order of `0..N` for running independent operations
+  shuffled, drawn by the shuffle of Fisher and Yates without a branch or an address that depends
+  on the random words. A test checks that the `N!` sequences of choices map one to one onto the
+  permutations for `N` up to 7 and that the drawn permutations of 5 pass a chi-square test of
+  uniformity, which the classic naive shuffle fails. Memcheck and the assembly checker find
+  nothing in the drawing, and the checker flags a shuffle that swaps at the random index.
 
 ## [0.1.7] - 2026-12-06
 

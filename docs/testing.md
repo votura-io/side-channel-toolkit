@@ -78,6 +78,21 @@ checks that the register allocator never overwrites one share with another of th
 which a processor can leak in its power. A leakage assessment of the compiled code waits for the
 boards.
 
+## Shuffling (`shuffle`)
+
+- **Uniformity, exactly.** The drawing turns one choice in `0..=i` per step into a permutation.
+  A test runs every sequence of choices for `N` up to 7 and checks that they give every
+  permutation exactly once, so uniform choices give a uniform permutation. Each choice comes from
+  a 64-bit random word by a multiplication, within `N / 2^64` of uniform.
+- **Uniformity, by sampling.** 240,000 drawn permutations of 5 pass Pearson's chi-square test at
+  a false alarm rate of about one in a million (statistic 100.6 against a limit of 207.5), and
+  the naive shuffle that swaps each entry with any entry fails it (12,043).
+- **Memcheck and the assembly checker** find no branch or address that depends on the random
+  words in the drawing, and the checker flags a shuffle that swaps directly at the random index.
+
+Not covered: the shuffled operations themselves follow the secret order with their memory
+accesses, by design. That leaks to a cache, and it is meant for processors without one.
+
 ## Valgrind and MemorySanitizer hooks (`ctgrind`)
 
 - **Self-test on x86-64 and arm64 Linux.** Memcheck must report a branch and an address that

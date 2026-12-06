@@ -3,12 +3,13 @@
 //! `mask-clean` runs every gadget on shares marked as secret, with random words from a generator
 //! whose output is marked as secret too, on every word type, with two and three shares, and
 //! Memcheck must report nothing: the gadgets neither branch on their shares nor use them as
-//! addresses. `mask-leaky` branches on one share, which Memcheck must report.
+//! addresses. It also draws a shuffled order from secret random words, which must not either. `mask-leaky` branches on one share, which Memcheck must report.
 
 use std::hint::black_box;
 
 use side_channel_toolkit::ctgrind::{self, Plain};
 use side_channel_toolkit::mask::{Arithmetic, Boolean, Word};
+use side_channel_toolkit::shuffle::Permutation;
 
 /// Random words marked as secret, as the masks of a real computation are.
 fn generator(seed: u64) -> impl FnMut() -> u64 {
@@ -117,7 +118,10 @@ pub(crate) fn clean() {
     cases += gadgets::<u64, 2>(&mut rng) + gadgets::<u64, 3>(&mut rng);
     cases += gadgets::<u128, 2>(&mut rng) + gadgets::<u128, 3>(&mut rng);
     cases += gadgets::<usize, 2>(&mut rng) + gadgets::<usize, 3>(&mut rng);
-    println!("clean: {cases} masked gadget results on secret shares");
+    // A shuffled order, drawn from secret random words.
+    let order = Permutation::<16>::random(&mut rng);
+    black_box(order.iter().fold(0, |acc, i| acc ^ i));
+    println!("clean: {cases} masked gadget results on secret shares, and a shuffle of 16");
 }
 
 /// A branch on one share, which Memcheck must report.

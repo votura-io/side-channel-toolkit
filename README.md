@@ -20,6 +20,7 @@ crate gives you building blocks that avoid these leaks, and tools that check for
 | [`dit`] | Arm's data-independent timing (DIT) for the length of a computation |
 | [`mask`] | Boolean and arithmetic masking of any order, against power and electromagnetic analysis |
 | [`ctgrind`] | Marks secrets for a constant-time check under Valgrind or MemorySanitizer |
+| [`shuffle`] | A random order for independent operations, drawn in constant time |
 | [`spec`] | A speculation barrier and an index clamped without a branch (Spectre v1) |
 | [`wipe`] | Wipes secrets from memory and the stack, and locks memory out of swap |
 | [`zkt`] | Whether a RISC-V processor has Zkt, its promise of data-independent latency |
@@ -164,5 +165,6 @@ Copyright 2026 Votura. Licensed under the [Apache License, Version
 [`asmcheck`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/asmcheck/
 [`timing`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/timing/
 [`wipe`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/wipe/
+[`shuffle`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/shuffle/
 [`spec`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/spec/
 [`zkt`]: https://docs.rs/side-channel-toolkit/latest/side_channel_toolkit/zkt/

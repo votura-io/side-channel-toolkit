@@ -13,6 +13,7 @@ pub mod ct;
 pub mod ctgrind;
 pub mod dit;
 pub mod mask;
+pub mod shuffle;
 pub mod spec;
 #[cfg(feature = "timing")]
 pub mod timing;

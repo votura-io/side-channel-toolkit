@@ -342,3 +342,25 @@ pub extern "C" fn ct_leaky_mask_branch_on_share(a: &[u64; 2], o: &mut u64) {
         black_box(2)
     };
 }
+
+/// The drawing of a shuffled order of 16 from random words read through the argument.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_probe_shuffle_random_16(r: &[u64; 15], o: &mut [usize; 16]) {
+    let mut words = r.iter().copied();
+    let mut rng = || words.next().unwrap_or(0);
+    let order = side_channel_toolkit::shuffle::Permutation::<16>::random(&mut rng);
+    for (out, i) in o.iter_mut().zip(order.iter()) {
+        *out = i;
+    }
+}
+
+/// The same shuffle with a direct swap at the random index, an address that depends on it.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_shuffle_direct_swap(r: &[u64; 15], o: &mut [usize; 16]) {
+    let mut order: [usize; 16] = core::array::from_fn(|i| i);
+    for i in (1..16).rev() {
+        let j = ((u128::from(r[15 - i]) * (i as u128 + 1)) >> 64) as usize;
+        order.swap(i, j);
+    }
+    *o = order;
+}
