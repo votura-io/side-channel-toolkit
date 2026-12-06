@@ -3,11 +3,13 @@
 //! `mask-clean` runs every gadget on shares marked as secret, with random words from a generator
 //! whose output is marked as secret too, on every word type, with two and three shares, and
 //! Memcheck must report nothing: the gadgets neither branch on their shares nor use them as
-//! addresses. It also draws a shuffled order from secret random words, which must not either. `mask-leaky` branches on one share, which Memcheck must report.
+//! addresses. It also draws a shuffled order from secret random words and compares secret bytes
+//! with `fault::eq_slices`, which must not either. `mask-leaky` branches on one share, which Memcheck must report.
 
 use std::hint::black_box;
 
 use side_channel_toolkit::ctgrind::{self, Plain};
+use side_channel_toolkit::fault;
 use side_channel_toolkit::mask::{Arithmetic, Boolean, Word};
 use side_channel_toolkit::shuffle::Permutation;
 
@@ -121,7 +123,19 @@ pub(crate) fn clean() {
     // A shuffled order, drawn from secret random words.
     let order = Permutation::<16>::random(&mut rng);
     black_box(order.iter().fold(0, |acc, i| acc ^ i));
-    println!("clean: {cases} masked gadget results on secret shares, and a shuffle of 16");
+    // The comparison of `fault` on secret bytes, equal and not: only the verdicts are declassified.
+    let mut tag = [0x3cu8; 32];
+    let mut other = tag;
+    other[31] ^= 1;
+    ctgrind::secret(&mut tag);
+    ctgrind::secret(&mut other);
+    assert!(
+        ctgrind::declassify(fault::eq_slices(&tag, &tag.clone()).code()) == fault::Verdict::PASS
+    );
+    assert!(ctgrind::declassify(fault::eq_slices(&tag, &other).code()) != fault::Verdict::PASS);
+    println!(
+        "clean: {cases} masked gadget results on secret shares, a shuffle of 16, and two fault-hardened comparisons"
+    );
 }
 
 /// A branch on one share, which Memcheck must report.

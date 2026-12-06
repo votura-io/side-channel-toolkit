@@ -105,6 +105,8 @@ its buses and glitches, and only a measurement on a board says how much.
   under 86 to 107 of its 4,356 faults a run.
 - **The code.** Unit tests check that the parts of the verdict give the pass code, that every set
   of failed checks changes it by at least 12 bits, and the verdicts of equal and unequal strings.
+- **Constant time.** Memcheck reports nothing when the comparison runs on secret bytes, and the
+  assembly checker finds no branch or address that depends on them.
 
 Not covered: faults that hit two instructions, faults on memory rather than registers, and the
 branch of the caller on the verdict, which a fault can skip. Real fault injection, by clock or
