@@ -89,7 +89,7 @@
 //! ([`wipe::ENABLED`](crate::wipe::ENABLED)).
 
 mod arm;
-mod gadget;
+pub(crate) mod gadget;
 
 #[cfg(test)]
 mod check;
@@ -193,6 +193,11 @@ macro_rules! word {
             #[inline(always)]
             fn mask_bits() -> u32 {
                 <$t>::BITS
+            }
+
+            #[inline(always)]
+            fn mask_public(value: u64) -> Self {
+                value as $t
             }
 
             #[inline(always)]

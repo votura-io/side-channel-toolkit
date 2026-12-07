@@ -1,5 +1,6 @@
-//! The leakage simulation on the masking gadgets compiled for the Cortex-M0, from the program that
-//! embedded/leakage builds. Its path is in SIDE_CHANNEL_TOOLKIT_LEAKAGE_PROBES:
+//! The leakage simulation on the masking gadgets, the masked shuffle and the hardened comparison
+//! compiled for the Cortex-M0, from the program that embedded/leakage builds. Its path is in
+//! SIDE_CHANNEL_TOOLKIT_LEAKAGE_PROBES:
 //!
 //! ```text
 //! (cd embedded/leakage && RUSTFLAGS="-C link-arg=-Tlink.x -C link-arg=--no-gc-sections" \
@@ -177,6 +178,159 @@ fn the_masked_gadgets_flip_no_bits_that_depend_on_the_secret() {
         assert!(
             t < 4.5,
             "{function} leaks a transition at {address:#x}: |t| {t:.2}"
+        );
+    }
+}
+
+/// The 32-bit words that a drawing of a shuffle of `n` in leakage-probes reads, `total` 64-bit
+/// words in two halves each: the two shares of each choice first, from the last step down, then
+/// the masks. With `fixed`, the choices are those: the first share of each comes from a uniform
+/// word, as in the drawing, and the word of the second is uniform among those that give the rest
+/// of the choice modulo `i + 1`. The words then have the same distribution in both classes, and
+/// only the choices differ.
+fn shuffle_words(
+    n: u32,
+    total: usize,
+    fixed: Option<&[u32]>,
+    rng: &mut dyn FnMut() -> u32,
+) -> Vec<u32> {
+    let mut word = || u64::from(rng()) | (u64::from(rng()) << 32);
+    let mut words: Vec<u64> = Vec::new();
+    for (step, i) in (1..n).rev().enumerate() {
+        let n = u128::from(i + 1);
+        let (first, second) = (word(), word());
+        let second = match fixed {
+            None => second,
+            Some(choices) => {
+                let j0 = ((u128::from(first) * n) >> 64) as u32;
+                let j1 = (choices[step] + i + 1 - j0) % (i + 1);
+                // The words that give `v` are those from the ceiling of v 2^64 / n on.
+                let from = |v: u32| (u128::from(v) << 64).div_ceil(n);
+                let w = (from(j1) + u128::from(second) % (from(j1 + 1) - from(j1))) as u64;
+                assert_eq!(((u128::from(w) * n) >> 64) as u32, j1);
+                w
+            }
+        };
+        words.extend([first, second]);
+    }
+    while words.len() < total {
+        words.push(word());
+    }
+    words
+        .into_iter()
+        .flat_map(|w| [w as u32, (w >> 32) as u32])
+        .collect()
+}
+
+/// The choices of the fixed class, and the order they give: 3 swaps with 2, 2 with 0, 1 stays.
+const SHUFFLE_FIXED: [u32; 3] = [2, 0, 1];
+const SHUFFLE_FIXED_ORDER: [u32; 4] = [3, 1, 0, 2];
+
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn the_compiled_drawing_of_a_shuffle_gives_its_permutation() {
+    let p = program();
+    let mut rng = generator(3);
+    for _ in 0..200 {
+        let run = p
+            .call(
+                "shuffle_order_4",
+                &[
+                    words(&shuffle_words(4, 208, Some(&SHUFFLE_FIXED), &mut rng)),
+                    words(&[0; 4]),
+                ],
+            )
+            .unwrap();
+        assert_eq!(u32s(&run.buffers[1]), SHUFFLE_FIXED_ORDER);
+        let run = p
+            .call(
+                "shuffle_order_4",
+                &[
+                    words(&shuffle_words(4, 208, None, &mut rng)),
+                    words(&[0; 4]),
+                ],
+            )
+            .unwrap();
+        let mut order = u32s(&run.buffers[1]);
+        order.sort_unstable();
+        assert_eq!(order, [0, 1, 2, 3]);
+    }
+}
+
+/// A drawing of 16 on the Cortex-M0: the permutation of its choices, and the instructions it
+/// runs.
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn the_compiled_drawing_of_a_shuffle_of_16_gives_its_permutation() {
+    let p = program();
+    let mut rng = generator(5);
+    let choices = [3, 14, 0, 12, 11, 1, 9, 2, 7, 5, 0, 4, 1, 2, 1];
+    let mut expected: Vec<u32> = (0..16).collect();
+    for (step, i) in (1..16usize).rev().enumerate() {
+        expected.swap(i, choices[step] as usize);
+    }
+    for _ in 0..20 {
+        let run = p
+            .call(
+                "shuffle_order_16",
+                &[
+                    words(&shuffle_words(16, 2900, Some(&choices), &mut rng)),
+                    words(&[0; 16]),
+                ],
+            )
+            .unwrap();
+        assert_eq!(u32s(&run.buffers[1]), expected);
+        eprintln!("a drawing of 16: {} instructions", run.steps.len());
+    }
+}
+
+/// Assesses a drawing of a shuffle of 4, the choices fixed against random ones.
+fn assess_shuffle(p: &Program, function: &str, model: Model, runs: usize) -> (f64, u32, usize) {
+    let runs = std::env::var("SIDE_CHANNEL_TOOLKIT_LEAKAGE_RUNS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(runs);
+    let rng = std::cell::RefCell::new(generator(11));
+    let assessment = tvla(
+        p,
+        function,
+        || {
+            vec![words(&shuffle_words(
+                4,
+                208,
+                Some(&SHUFFLE_FIXED),
+                &mut *rng.borrow_mut(),
+            ))]
+        },
+        || vec![words(&shuffle_words(4, 208, None, &mut *rng.borrow_mut()))],
+        runs,
+        model,
+    )
+    .unwrap();
+    let (t, address) = assessment.largest();
+    eprintln!(
+        "{function} {model:?}: {} instructions, {runs} runs a class, largest |t| {t:.2} at {address:#x}",
+        assessment.t.len()
+    );
+    (t, address, assessment.t.len())
+}
+
+/// The masked drawing of a shuffle shows neither the values nor the transitions of its choices,
+/// and its twin, which sums the choices in the clear and swaps by `ct::Mask`, shows both.
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn the_masked_drawing_of_a_shuffle_leaks_no_order_and_the_plain_one_does() {
+    let p = program();
+    for model in [Model::Value, Model::Transition] {
+        let (t, address, _) = assess_shuffle(&p, "leak_shuffle_masked_4", model, 5000);
+        assert!(
+            t < 4.5,
+            "the masked drawing leaks in {model:?} at {address:#x}: |t| {t:.2}"
+        );
+        let (t, _, _) = assess_shuffle(&p, "leak_shuffle_plain_4", model, 5000);
+        assert!(
+            t > 50.0,
+            "the plain drawing must leak in {model:?}: |t| {t:.2}"
         );
     }
 }

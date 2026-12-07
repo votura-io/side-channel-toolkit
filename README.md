@@ -21,7 +21,7 @@ crate gives you building blocks that avoid these leaks, and tools that check for
 | [`fault`] | A comparison that a single injected fault cannot turn into a pass |
 | [`mask`] | Boolean and arithmetic masking of any order, against power and electromagnetic analysis |
 | [`ctgrind`] | Marks secrets for a constant-time check under Valgrind or MemorySanitizer |
-| [`shuffle`] | A random order for independent operations, drawn in constant time |
+| [`shuffle`] | A random order for independent operations, drawn masked |
 | [`spec`] | A speculation barrier and an index clamped without a branch (Spectre v1) |
 | [`wipe`] | Wipes secrets from memory and the stack, and locks memory out of swap |
 | [`zkt`] | Whether a RISC-V processor has Zkt, its promise of data-independent latency |
@@ -103,7 +103,7 @@ reports the smallest difference it could have missed, never a bare pass.
 interpreter, models the power of every instruction, and compares a fixed secret against random
 ones at every instruction, as laboratories do with measured traces. It also injects faults, a
 skipped instruction or a flipped bit, to check a countermeasure. It found the leaks that this
-crate's masking had in compiled Rust, which its gadgets in assembly now avoid.
+crate's masking and masked shuffle had in compiled Rust, which their assembly now avoids.
 
 Each module's documentation says what its check finds and what it cannot see.
 
@@ -133,7 +133,7 @@ Each module's documentation says what its check finds and what it cannot see.
 | `wipe::stack_depth` | x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x |
 | `wipe::Locked` | Unix and Windows |
 | `ct-asmcheck` reads | x86-64 and AArch64, ELF and Mach-O |
-| `mask` gadgets in assembly | 32-bit Arm, `u32` with two shares. Rust elsewhere |
+| `mask` gadgets and the `shuffle` drawing in assembly | 32-bit Arm, two shares. Rust elsewhere |
 | `leakage` simulates | Cortex-M0 (ARMv6-M) programs |
 
 ## How it is tested
@@ -144,8 +144,8 @@ the timing self-test on all three systems. Each check also runs code with a plan
 must catch, so a check that stopped working fails the build. The tests also run under QEMU on
 five microcontrollers and on 32-bit Arm, RISC-V 64, PowerPC 64 and s390x Linux, and natively on
 32-bit x86. The masking gadgets also pass a probing check on every value of their randomness,
-and a simulation of their compiled Cortex-M0 code, and the comparison of `fault` a campaign of
-every single fault in its compiled code.
+the drawing of a shuffle one on a sample of it, and both a simulation of their compiled Cortex-M0
+code. The comparison of `fault` passes a campaign of every single fault in its compiled code.
 
 Nothing has run on a real microcontroller or RISC-V processor yet. See
 [`docs/testing.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/docs/testing.md)

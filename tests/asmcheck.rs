@@ -335,6 +335,27 @@ fn a64_the_stack_keeps_what_it_holds() {
     assert_eq!(a64(&frame), [(0x14, Kind::Address)]);
 }
 
+/// The two registers of a pair keep their own secrets on the stack: a public pointer stored next
+/// to a secret and loaded back is still public, as the masked drawing of `shuffle` keeps the end
+/// of a loop next to a share.
+#[test]
+fn a64_a_pair_keeps_each_register_apart() {
+    let code = [
+        0xd10043ff, // sub sp, sp, #16
+        0xf9400008, // ldr x8, [x0]
+        0xa90023e1, // stp x1, x8, [sp]
+        0xa9402be9, // ldp x9, x10, [sp]
+        0xf869680b, // ldr x11, [x0, x9]
+        0xf86a680c, // ldr x12, [x0, x10]
+        0xa90007e8, // stp x8, x1, [sp]
+        0xf94007ed, // ldr x13, [sp, #8]
+        0xf86d680e, // ldr x14, [x0, x13]
+        0x910043ff, // add sp, sp, #16
+        0xd65f03c0, // ret
+    ];
+    assert_eq!(a64(&code), [(0x14, Kind::Address)]);
+}
+
 /// Constant data addressed through `adrp` is public.
 #[test]
 fn a64_constant_data_is_public() {

@@ -1,4 +1,4 @@
-# Functions of `mask` and their unmasked twins, linked for the Cortex-M0 (thumbv6m-none-eabi), for
+# Functions of `mask`, `shuffle` and `fault` and their unmasked twins, linked for the Cortex-M0, for
 # the leakage simulation of `side_channel_toolkit::leakage` in tests/leakage.rs. Not part of the
 # published crate.
 [package]

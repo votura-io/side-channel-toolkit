@@ -12,6 +12,8 @@
 //! and says so in its outcome.
 //!
 //! Every check of a gadget is matched by one of a gadget with a planted flaw, which must fail.
+//! [`check_draw`] checks the drawing of `shuffle` in the same way at order 1, its secrets the
+//! choices of the shuffle.
 
 extern crate std;
 
@@ -83,6 +85,9 @@ impl Ring for Probe {
     }
     fn mask_bits() -> u32 {
         WIDTH.with(Cell::get)
+    }
+    fn mask_public(value: u64) -> Self {
+        Probe(value as u8 & width_mask())
     }
     fn mask_random(rng: &mut impl FnMut() -> u64) -> Self {
         record(rng() as u8)
@@ -284,6 +289,36 @@ pub(super) fn check<const N: usize>(
         columns.push(by_probe);
     }
 
+    match compare(
+        &columns,
+        &secret_values,
+        width,
+        order,
+        probes,
+        runs,
+        exhaustive,
+    ) {
+        Some(leak) => Err(leak),
+        None => Ok(Outcome {
+            probes,
+            runs,
+            exhaustive,
+        }),
+    }
+}
+
+/// The first set of up to `order` probes whose values have a distribution that differs between
+/// the first secret and another: `columns[s][p]` holds the values of probe `p` in the runs for
+/// `secret_values[s]`.
+fn compare(
+    columns: &[Vec<Vec<u8>>],
+    secret_values: &[Vec<u8>],
+    width: u32,
+    order: usize,
+    probes: usize,
+    runs: u64,
+    exhaustive: bool,
+) -> Option<Leak> {
     let mut leak = None;
     for t in 1..=order.min(probes) {
         let bins = 1usize << (width as usize * t);
@@ -328,12 +363,85 @@ pub(super) fn check<const N: usize>(
             break;
         }
     }
-    match leak {
+    leak
+}
+
+/// A drawing of a shuffle of `N` on masked words, as [`crate::shuffle`] runs it: from the choices
+/// in two shares each, the order in two Boolean shares.
+pub(super) type Draw<const N: usize> =
+    fn(&[[Probe; 2]; N], &mut dyn FnMut() -> u64) -> [[Probe; 2]; N];
+
+/// The probing check of a drawing of a shuffle of `N` at order 1, on words of `width` bits. The
+/// secrets are the choices, every sequence of them, `j` in `0..=i` at the step of `i`. Each run
+/// shares each choice as the drawing takes it, `j0` uniform in `0..=i` and `j1` the rest modulo
+/// `i + 1`, records the shares as inputs, and draws the random words of the masks. The randomness
+/// is always sampled, `samples` runs for each sequence of choices.
+pub(super) fn check_draw<const N: usize>(
+    width: u32,
+    samples: u64,
+    draw: Draw<N>,
+) -> Result<Outcome, Leak> {
+    assert!((1..=8).contains(&width) && 2 * N <= 1 << width);
+    WIDTH.with(|w| w.set(width));
+    let mut secret_values: Vec<Vec<u8>> = std::vec![Vec::new()];
+    for i in (1..N).rev() {
+        secret_values = secret_values
+            .into_iter()
+            .flat_map(|prefix| {
+                (0..=i as u8).map(move |j| {
+                    let mut c = prefix.clone();
+                    c.push(j);
+                    c
+                })
+            })
+            .collect();
+    }
+    let mut columns: Vec<Vec<Vec<u8>>> = Vec::with_capacity(secret_values.len());
+    let mut probes = 0;
+    for secrets in &secret_values {
+        let mut state = 0x5eed_u64;
+        let mut by_probe: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..samples {
+            TRACE.with(|t| t.borrow_mut().clear());
+            let mut choices = [[Probe(0); 2]; N];
+            let mut expected: [u8; N] = core::array::from_fn(|k| k as u8);
+            for (step, i) in (1..N).rev().enumerate() {
+                let n = i as u64 + 1;
+                let j0 = splitmix(&mut state) % n;
+                let j1 = (u64::from(secrets[step]) + n - j0) % n;
+                choices[i] = [Probe(j0 as u8), Probe(j1 as u8)];
+                TRACE.with(|t| t.borrow_mut().extend([j0 as u8, j1 as u8]));
+                expected.swap(i, usize::from(secrets[step]));
+            }
+            let mut rng = || splitmix(&mut state);
+            let out = draw(&choices, &mut rng);
+            let order: Vec<u8> = out
+                .iter()
+                .map(|s| (s[0].0 ^ s[1].0) & width_mask())
+                .collect();
+            assert_eq!(order, expected, "a wrong order for the choices {secrets:?}");
+            let trace = TRACE.with(|t| t.borrow().clone());
+            if by_probe.is_empty() {
+                probes = trace.len();
+                by_probe = std::vec![Vec::with_capacity(samples as usize); probes];
+            }
+            assert_eq!(
+                trace.len(),
+                probes,
+                "the drawing records a varying number of values"
+            );
+            for (column, value) in by_probe.iter_mut().zip(trace) {
+                column.push(value);
+            }
+        }
+        columns.push(by_probe);
+    }
+    match compare(&columns, &secret_values, width, 1, probes, samples, false) {
         Some(leak) => Err(leak),
         None => Ok(Outcome {
             probes,
-            runs,
-            exhaustive,
+            runs: samples,
+            exhaustive: false,
         }),
     }
 }
@@ -506,6 +614,82 @@ mod tests {
         }
     }
 
+    fn is_zero<const N: usize>() -> Gadget<N> {
+        Gadget {
+            name: "is_zero",
+            inputs: B1,
+            output: Boolean,
+            run: |x, mut rng| gadget::is_zero(&x[0], &mut rng),
+            expect: |s, m| if s[0] == 0 { m } else { 0 },
+        }
+    }
+
+    /// The zero test without the refresh of the rotated copy.
+    fn is_zero_unrefreshed<const N: usize>() -> Gadget<N> {
+        Gadget {
+            name: "is_zero without refresh",
+            inputs: B1,
+            output: Boolean,
+            run: |x, mut rng| {
+                let mut y = x[0];
+                y[0] = y[0].mask_not();
+                let mut k = 1;
+                while k < Probe::mask_bits() {
+                    let rotated = gadget::map(&y, |s| s.mask_rotl(k));
+                    y = gadget::and(&y, &rotated, &mut rng);
+                    k *= 2;
+                }
+                y
+            },
+            expect: |s, m| if s[0] == 0 { m } else { 0 },
+        }
+    }
+
+    /// The drawing of a shuffle, as `shuffle::Permutation::random` runs it.
+    fn draw<const N: usize>(
+        choices: &[[Probe; 2]; N],
+        mut rng: &mut dyn FnMut() -> u64,
+    ) -> [[Probe; 2]; N] {
+        crate::shuffle::draw(choices, &mut rng)
+    }
+
+    /// The same drawing with each zero test on the XOR of its two shares, the word in the clear
+    /// that is zero exactly at the chosen entry: the flaw of a drawing that compares the choice
+    /// itself, as the drawing of 0.1.8 before its release did with `ct::Mask::eq`.
+    fn draw_in_the_clear<const N: usize>(
+        choices: &[[Probe; 2]; N],
+        mut rng: &mut dyn FnMut() -> u64,
+    ) -> [[Probe; 2]; N] {
+        let rng = &mut rng;
+        let mut order: [[Probe; 2]; N] =
+            core::array::from_fn(|k| gadget::mask_bool(Probe::mask_public(k as u64), rng));
+        for i in (1..N).rev() {
+            let [j0, j1] = choices[i];
+            let r = Probe::mask_random(rng);
+            let first = j0.mask_add(r);
+            let minus = r.mask_sub(j1);
+            let last = order[i];
+            let mut picked = last;
+            for (k, entry) in order[..=i].iter_mut().enumerate() {
+                let at = |c: usize| {
+                    [
+                        first.mask_sub(Probe::mask_public(c as u64)).mask_xor(minus),
+                        Probe::MASK_ZERO,
+                    ]
+                };
+                let here = gadget::xor(
+                    &gadget::is_zero(&at(k), rng),
+                    &gadget::is_zero(&at(k + i + 1), rng),
+                );
+                let swap = gadget::and(&here, &gadget::xor(entry, &last), rng);
+                *entry = gadget::xor(entry, &swap);
+                picked = gadget::xor(&picked, &swap);
+            }
+            order[i] = picked;
+        }
+        order
+    }
+
     fn secure<const N: usize>(gadget: Gadget<N>, width: u32, samples: u64) -> Outcome {
         match check(&gadget, width, N - 1, samples) {
             Ok(outcome) => {
@@ -575,6 +759,53 @@ mod tests {
     fn conversions_are_probing_secure_at_order_1() {
         assert!(secure(arith_to_bool::<2>(), 3, 0).exhaustive);
         assert!(secure(bool_to_arith::<2>(), 3, 0).exhaustive);
+    }
+
+    #[test]
+    fn is_zero_is_probing_secure() {
+        assert!(secure(is_zero::<2>(), 3, 0).exhaustive);
+        assert!(secure(is_zero::<3>(), 2, 0).exhaustive);
+    }
+
+    #[test]
+    fn is_zero_without_refresh_leaks() {
+        assert!(leaks(is_zero_unrefreshed::<2>(), 3, 0).exhaustive);
+    }
+
+    fn draw_secure<const N: usize>(width: u32, samples: u64) {
+        match check_draw::<N>(width, samples, draw::<N>) {
+            Ok(outcome) => std::eprintln!(
+                "secure: the drawing of a shuffle of {N}, {width} bits: {} values, {} runs for each sequence of choices, sampled",
+                outcome.probes,
+                outcome.runs,
+            ),
+            Err(leak) => panic!("the drawing of a shuffle of {N} leaks at order 1: {leak:?}"),
+        }
+    }
+
+    #[test]
+    fn the_drawing_of_a_shuffle_is_probing_secure() {
+        draw_secure::<2>(2, 1 << 14);
+    }
+
+    #[test]
+    #[ignore = "a release build: cargo test --release --lib mask -- --ignored"]
+    fn the_drawing_of_a_shuffle_of_3_and_4_is_probing_secure() {
+        draw_secure::<3>(3, 1 << 16);
+        draw_secure::<4>(3, 1 << 14);
+    }
+
+    #[test]
+    fn a_drawing_that_tests_the_choice_in_the_clear_leaks() {
+        match check_draw::<2>(2, 1 << 14, draw_in_the_clear::<2>) {
+            Ok(outcome) => panic!("the drawing in the clear passes: {outcome:?}"),
+            Err(leak) => std::eprintln!(
+                "leaks: the drawing in the clear, values {:?} differ between choices {:?} and {:?}",
+                leak.probes,
+                leak.secrets.0,
+                leak.secrets.1,
+            ),
+        }
     }
 
     #[test]

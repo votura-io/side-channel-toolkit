@@ -25,6 +25,8 @@ pub trait Ring: Copy {
     fn mask_rotl(self, k: u32) -> Self;
     /// The number of bits of a word.
     fn mask_bits() -> u32;
+    /// A public value, cut to the number of bits: a constant and not an intermediate value.
+    fn mask_public(value: u64) -> Self;
     /// A fresh random word, from words of 64 random bits.
     fn mask_random(rng: &mut impl FnMut() -> u64) -> Self;
 
@@ -189,6 +191,28 @@ pub(crate) fn expand<W: Ring, const N: usize>(x: W, rng: &mut impl FnMut() -> u6
     let mut s = [W::MASK_ZERO; N];
     s[0] = x;
     refresh_bool(&s, rng)
+}
+
+/// All ones where the value of a Boolean masking is zero, and zero elsewhere, in Boolean shares.
+/// The complement is ANDed with itself rotated by 1, 2, 4 and so on bits, until every bit is the
+/// AND of all the bits, with one AND and one refresh for each doubling. The rotated copy takes its
+/// refresh first: the AND of a masking with a rotation of the same shares has a cross product, one
+/// share ANDed with the other rotated, whose distribution depends on the value, which the probing
+/// check finds.
+#[inline(always)]
+pub(crate) fn is_zero<W: Ring, const N: usize>(
+    x: &[W; N],
+    rng: &mut impl FnMut() -> u64,
+) -> [W; N] {
+    let mut y = *x;
+    y[0] = y[0].mask_not();
+    let mut k = 1;
+    while k < W::mask_bits() {
+        let rotated = refresh_bool(&map(&y, |s| s.mask_rotl(k)), rng);
+        y = and(&y, &rotated, rng);
+        k *= 2;
+    }
+    y
 }
 
 /// The sum of two Boolean maskings modulo 2 to the number of bits, by a ripple of carries computed

@@ -20,6 +20,7 @@ use side_channel_toolkit::{
     ct::{self, Mask},
     fault,
     mask::{Arithmetic, Boolean},
+    shuffle::Permutation,
     spec, wipe,
 };
 
@@ -601,6 +602,39 @@ fn masking(rng: &mut Rng) {
     ));
 }
 
+/// The masked drawing of a shuffle of 16, in assembly on 32-bit Arm and in Rust elsewhere, against
+/// the shuffle of Fisher and Yates in the clear on the choices that its first 30 random words make.
+fn shuffling(rng: &mut Rng) {
+    for _ in 0..50 {
+        let mut first = [0u64; 30];
+        let mut used = 0;
+        let p = {
+            let mut words = || {
+                let w = rng.next();
+                if used < first.len() {
+                    first[used] = w;
+                }
+                used += 1;
+                w
+            };
+            Permutation::<16>::random(&mut words)
+        };
+        assert_eq!(used, 2896, "shuffle: the random words");
+        let mut order: [usize; 16] = core::array::from_fn(|k| k);
+        for (step, i) in (1..16).rev().enumerate() {
+            let pick = |w: u64| ((u128::from(w) * (i as u128 + 1)) >> 64) as usize;
+            let j = (pick(first[2 * step]) + pick(first[2 * step + 1])) % (i + 1);
+            order.swap(i, j);
+        }
+        for (position, &index) in order.iter().enumerate() {
+            assert_eq!(p.get(position), index, "shuffle at {position}");
+        }
+    }
+    print(format_args!(
+        "shuffle: 50 masked drawings of 16, each the permutation of its choices\n"
+    ));
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main() -> ! {
     print(format_args!(
@@ -634,6 +668,7 @@ extern "C" fn main() -> ! {
     spec_index();
     stack();
     masking(&mut rng);
+    shuffling(&mut rng);
     #[cfg(target_arch = "riscv32")]
     instruction_counts(&mut rng);
     print(format_args!("ok: every check holds\n"));

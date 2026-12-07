@@ -124,18 +124,52 @@ voltage glitches, may do things these two models do not, and only a board says w
 
 ## Shuffling (`shuffle`)
 
-- **Uniformity, exactly.** The drawing turns one choice in `0..=i` per step into a permutation.
-  A test runs every sequence of choices for `N` up to 7 and checks that they give every
-  permutation exactly once, so uniform choices give a uniform permutation. Each choice comes from
-  a 64-bit random word by a multiplication, within `N / 2^64` of uniform.
+- **Uniformity, exactly.** Each step of the drawing turns one choice in `0..=i` into a swap. A
+  test runs every sequence of choices for `N` up to 7 and checks that they give every permutation
+  exactly once, so uniform choices give a uniform permutation. Each choice is the sum modulo
+  `i + 1` of two shares, each from a 64-bit random word by a multiplication, within `N / 2^64` of
+  uniform.
+- **The masked drawing gives the same permutation.** For every sequence of choices up to `N = 7`,
+  each shared at random, the drawing on masked 32-bit and 8-bit words gives the permutation of the
+  shuffle in the clear. `Permutation::random` draws the shares of the choices first and then the
+  masks, 2,896 random words in all for 16.
 - **Uniformity, by sampling.** 240,000 drawn permutations of 5 pass Pearson's chi-square test at
-  a false alarm rate of about one in a million (statistic 100.6 against a limit of 207.5), and
+  a false alarm rate of about one in a million (statistic 130.8 against a limit of 207.5), and
   the naive shuffle that swaps each entry with any entry fails it (12,043).
+- **Probing, order 1.** The code of the drawing runs on words that record every value they take,
+  on every sequence of choices, for shuffles of 2, 3 and 4 on words of 2 and 3 bits, with its
+  randomness sampled, 16,384 to 65,536 runs for each sequence. No recorded value has a
+  distribution that depends on the choices. The zero test that finds the chosen entry passes the
+  exhaustive check with two and three shares. Two flawed drawings must fail: a zero test without
+  the refresh of its rotated copy, whose cross product of one share with the other rotated depends
+  on the value, and a drawing that tests the XOR of the two shares of the sum of the choice, the
+  word in the clear.
+- **The compiled drawing, simulated.** A drawing of 4 compiled for the Cortex-M0 runs on the
+  interpreter of `leakage`, a fixed sequence of choices against random ones, with fresh shares and
+  masks each run:
+
+  | Drawing | Hamming weight, largest \|t\| | Hamming distance, largest \|t\| |
+  |---|---|---|
+  | masked, in assembly | 3.58 | 3.58 |
+  | the twin: choices in the clear, swaps by `ct::Mask` | 550 | 383 |
+
+  At 50,000 runs a class. CI runs 5,000, where the twin reaches 179 and 123. The masked drawing
+  compiled from Rust passed in Hamming weight but not in Hamming distance (|t| 71): rustc copied
+  the two shares of the result of an AND of the zero test through one register (`ldr r0, [sp,
+  #244]`, then `ldr r0, [sp, #240]`), so the bits that flipped were those of the result. On 32-bit
+  Arm the steps of the drawing now run in assembly (`src/shuffle/arm.rs`). A drawing of 16 takes
+  97,080 instructions on the Cortex-M0, the same in every run, and gives the permutation of its
+  choices.
+- **On every board.** The bare-metal test draws 50 permutations of 16 under QEMU on the four
+  Cortex-M boards, in assembly, and on RV32, in Rust, and checks each against the shuffle in the
+  clear on its choices.
 - **Memcheck and the assembly checker** find no branch or address that depends on the random
   words in the drawing, and the checker flags a shuffle that swaps directly at the random index.
 
-Not covered: the shuffled operations themselves follow the secret order with their memory
-accesses, by design. That leaks to a cache, and it is meant for processors without one.
+Not covered: real hardware, as for masking. The indices that a permutation gives are in the
+clear, and the shuffled operations follow them, by design: their memory accesses leak the order
+to a cache, and the code that uses an index leaks it as it leaks any value, through its Hamming
+weight among others. Shuffling is meant for processors without a cache, together with masking.
 
 ## Valgrind and MemorySanitizer hooks (`ctgrind`)
 

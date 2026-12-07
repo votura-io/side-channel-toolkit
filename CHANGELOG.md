@@ -42,17 +42,30 @@ of the maintainer's time zone (US Pacific).
   for the Cortex-M0: none in the comparison makes it pass, while the plain comparison passes
   under about 100 per run. `leakage::Program::call_with_fault` injects the faults.
 - `shuffle::Permutation`: a uniformly random order of `0..N` for running independent operations
-  shuffled, drawn by the shuffle of Fisher and Yates without a branch or an address that depends
-  on the random words. A test checks that the `N!` sequences of choices map one to one onto the
-  permutations for `N` up to 7 and that the drawn permutations of 5 pass a chi-square test of
-  uniformity, which the classic naive shuffle fails. Memcheck and the assembly checker find
-  nothing in the drawing, and the checker flags a shuffle that swaps at the random index.
+  shuffled, drawn by the shuffle of Fisher and Yates in two Boolean shares, so that the power of
+  the drawing does not give the order away. Each choice is the sum of two shares that are uniform
+  on their own, a masked zero test finds the chosen entry, and a masked AND swaps it, and the
+  order stays masked until an index is read. The probing check covers the drawing at order 1 and
+  must find two flawed drawings, and on 32-bit Arm its steps run in assembly: in the simulation
+  on the Cortex-M0, the drawing of 4 leaks neither values nor transitions at 50,000 runs a class
+  (|t| at most 3.58), while a drawing with the choices in the clear reaches 550. Tests check that
+  the `N!` sequences of choices map one to one onto the permutations for `N` up to 7, that the
+  masked drawing gives the permutation of its choices, and that the drawn permutations of 5 pass
+  a chi-square test of uniformity, which the classic naive shuffle fails. Memcheck and the
+  assembly checker find nothing in the drawing, and the checker flags a shuffle that swaps at the
+  random index. The masking costs about 21 random words for each entry of each step: a drawing of
+  16 takes 2,896 random words and 97,080 instructions on the Cortex-M0.
 
 ### Changed
 
 - `asmcheck` follows a call through the global offset table of a shared library, where x86-64
   Linux calls a function of another crate, by the target that the file's dynamic relocations
   give the slot. It reported such a call as one it could not follow.
+- `asmcheck` on AArch64 keeps the registers of a pair load or store apart on the stack: a public
+  word that `stp` stores next to a secret one stays public when loaded back. The masked drawing
+  of `shuffle` keeps the end of a loop next to a share, and the checker reported the loop's
+  branch as a branch on a secret. The status register of an exclusive store no longer counts as
+  stored.
 - `asmcheck` on x86-64 knows when the low byte or word of a register that holds a secret was
   overwritten with a public value, as rustc leaves a loop flag in `cl`, and no longer reports a
   test of that byte alone as a branch on a secret.

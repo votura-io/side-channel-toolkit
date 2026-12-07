@@ -309,7 +309,8 @@ fn step(
         .any(|s| !memory(s) && registers(s).iter().any(|&r| st.secret(r)));
 
     // Memory.
-    let mut stack_write: Option<(i64, i64)> = None;
+    let mut stack_write: Option<Vec<(i64, i64, bool)>> = None;
+    let mut load_parts: Option<Vec<(Vec<u16>, bool)>> = None;
     let mut writeback: Option<(u16, i64, Option<u16>)> = None;
     if let Some(i) = at {
         let (base, offset, index, pre, update) = match ops[i] {
@@ -323,7 +324,9 @@ fn step(
         if st.secret(base) || index.is_some_and(|x| st.secret(x)) {
             found.push(Kind::Address);
         }
-        let moved: Vec<&Operand> = ops[..i]
+        // The status register of an exclusive store is not stored.
+        let exclusive = name.starts_with("STX") || name.starts_with("STLX");
+        let moved: Vec<&Operand> = ops[usize::from(exclusive)..i]
             .iter()
             .filter(|o| !registers(o).is_empty())
             .collect();
@@ -342,18 +345,53 @@ fn step(
             (FP, None) => st.fp.map(address),
             _ => None,
         };
+        // The registers of a pair, each with the bytes that it moves, one after the other: a
+        // public word next to a secret one on the stack stays public.
+        let parts: Vec<(i64, i64, Vec<u16>)> = if moved.len() >= 2 {
+            let mut at = 0;
+            moved
+                .iter()
+                .map(|o| {
+                    let w = if name == "LDPSW" { 4 } else { width(o) };
+                    at += w;
+                    (at - w, w, registers(o))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let stack_secret = |s: i64, size: i64| {
+            st.stack_secret
+                || (st.incoming_secret && s + size > 0)
+                || (s..s + size).any(|b| st.stack.contains(&b))
+        };
         match class {
             Class::Load => {
                 secret |= match slot {
-                    Some(s) => {
-                        st.stack_secret
-                            || (st.incoming_secret && s + size > 0)
-                            || (s..s + size).any(|b| st.stack.contains(&b))
-                    }
+                    Some(s) => stack_secret(s, size),
                     None => !(st.constant.contains(&base) && !index.is_some_and(|x| st.secret(x))),
                 };
+                if let (Some(s), false) = (slot, parts.is_empty()) {
+                    load_parts = Some(
+                        parts
+                            .iter()
+                            .map(|(at, w, regs)| (regs.clone(), stack_secret(s + at, *w)))
+                            .collect(),
+                    );
+                }
             }
-            Class::Store => stack_write = slot.map(|s| (s, size)),
+            Class::Store => {
+                stack_write = slot.map(|s| {
+                    if parts.is_empty() {
+                        std::vec![(s, size, secret)]
+                    } else {
+                        parts
+                            .iter()
+                            .map(|(at, w, regs)| (s + at, *w, regs.iter().any(|&r| st.secret(r))))
+                            .collect()
+                    }
+                })
+            }
             _ => {}
         }
         if update {
@@ -412,6 +450,10 @@ fn step(
                 continue;
             }
             st.constant.remove(&r);
+            let secret = load_parts
+                .as_ref()
+                .and_then(|parts| parts.iter().find(|(regs, _)| regs.contains(&r)))
+                .map_or(secret, |&(_, s)| s);
             if secret {
                 st.regs.insert(r);
             } else if !merges(name, d) {
@@ -434,7 +476,7 @@ fn step(
             st.stack_secret = true;
         }
     }
-    if let Some((s, size)) = stack_write {
+    for (s, size, secret) in stack_write.into_iter().flatten() {
         for b in s..s + size {
             if secret {
                 st.stack.insert(b);

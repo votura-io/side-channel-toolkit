@@ -343,11 +343,19 @@ pub extern "C" fn ct_leaky_mask_branch_on_share(a: &[u64; 2], o: &mut u64) {
     };
 }
 
-/// The drawing of a shuffled order of 16 from random words read through the argument.
+/// The masked drawing of a shuffled order of 16, its 2,896 random words from a generator seeded by
+/// a secret read through the argument. Not the words themselves through the argument: the drawing
+/// calls the closure from code that spills the closure's state, and the pointer to the words that
+/// it would keep there, reloaded, is memory away from the stack, secret in the eyes of the checker.
 #[unsafe(no_mangle)]
-pub extern "C" fn ct_probe_shuffle_random_16(r: &[u64; 15], o: &mut [usize; 16]) {
-    let mut words = r.iter().copied();
-    let mut rng = || words.next().unwrap_or(0);
+pub extern "C" fn ct_probe_shuffle_random_16(seed: &u64, o: &mut [usize; 16]) {
+    let mut state = *seed;
+    let mut rng = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
     let order = side_channel_toolkit::shuffle::Permutation::<16>::random(&mut rng);
     for (out, i) in o.iter_mut().zip(order.iter()) {
         *out = i;
