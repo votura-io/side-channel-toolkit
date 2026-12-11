@@ -340,7 +340,13 @@ jobs:
         with:
           toolchain: nightly
           components: rust-src
+      # How widely the kernel randomizes where it loads programs, which MemorySanitizer's fixed
+      # layout of memory must allow.
+      - run: sudo sysctl vm.mmap_rnd_bits
       - run: scripts/msan-selftest.sh ${{ matrix.target }}
+      # What the kernel logged of a crash: the faulting address and where the program was.
+      - if: failure()
+        run: sudo dmesg | grep -iE 'ctgrind|segfault|unhandled' | tail -n 20
 
   docs:
     runs-on: ubuntu-latest

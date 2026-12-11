@@ -20,9 +20,29 @@ log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
 status=0
 
+# MemorySanitizer keeps its shadow of memory at fixed addresses, and a kernel that spreads where it
+# loads a program wider than that layout allows can make the program crash before it starts. If a
+# first run is killed by a signal, the runs below turn that randomization off for the program
+# alone (setarch -R), and this prints what it found.
+run=()
+MSAN_OPTIONS=halt_on_error=1 "$bin" clean >"$log" 2>&1
+first=$?
+if [ "$first" -gt 128 ]; then
+    echo "a first run was killed by signal $((first - 128)): $(uname -m), kernel $(uname -r)," \
+        "page size $(getconf PAGESIZE), vm.mmap_rnd_bits" \
+        "$(cat /proc/sys/vm/mmap_rnd_bits 2>/dev/null || echo unknown)"
+    cat "$log"
+    if command -v setarch >/dev/null; then
+        run=(setarch "$(uname -m)" -R)
+        MSAN_OPTIONS=halt_on_error=1:verbosity=1 "${run[@]}" "$bin" clean >"$log" 2>&1
+        echo "without the randomization it ended with status $?:"
+        cat "$log"
+    fi
+fi
+
 # A report ends the program in these.
 for case in clean declassify ct-clean mask-clean; do
-    if MSAN_OPTIONS=halt_on_error=1 "$bin" "$case" >"$log" 2>&1; then
+    if MSAN_OPTIONS=halt_on_error=1 ${run[@]+"${run[@]}"} "$bin" "$case" >"$log" 2>&1; then
         echo "ok: $case runs without a report $(grep -E '^clean:' "$log")"
     else
         echo "FAIL: $case was reported"
@@ -34,7 +54,7 @@ done
 # Every case here runs in a window that expects a report, and a report outside a window makes
 # the exit status nonzero.
 for case in branch address register ct-leaky mask-leaky; do
-    if MSAN_OPTIONS=halt_on_error=0 "$bin" "$case" >"$log" 2>&1; then
+    if MSAN_OPTIONS=halt_on_error=0 ${run[@]+"${run[@]}"} "$bin" "$case" >"$log" 2>&1; then
         echo "ok: $case is reported $(grep -E '^leaky:' "$log")"
     else
         echo "FAIL: $case is not reported as expected"
@@ -43,7 +63,7 @@ for case in branch address register ct-leaky mask-leaky; do
     fi
 done
 
-if MSAN_OPTIONS=halt_on_error=0 "$bin" teeth >"$log" 2>&1; then
+if MSAN_OPTIONS=halt_on_error=0 ${run[@]+"${run[@]}"} "$bin" teeth >"$log" 2>&1; then
     echo "FAIL: a window around clean code passed"
     cat "$log"
     status=1
