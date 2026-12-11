@@ -5,15 +5,21 @@
 //!
 //! ```text
 //! cargo run --release --features timing --example timing_selftest -- \
-//!     [--clock instant|counter|cycles] [--measurements N] [--no-dit] [FILTER]
+//!     [--clock instant|counter|cycles] [--measurements N] [--seed N] [--no-dit] [FILTER]
 //! ```
 //!
+//! `--seed` gives every test that seed instead of one derived from its name, to draw other classes
+//! and inputs. The repeat of a test in a new process keeps a seed of its own.
+//!
 //! Each line gives the report of one target (`timing::Report`), and the exit status is 0 when
-//! every target behaves as expected. A test whose verdict is not the expected one runs once more
-//! with another seed, and fails only if the repeat agrees: a statistic lands beyond the threshold
-//! now and then without a leak (one control in 261 on an Apple M4 and an AMD EPYC, and the control
-//! of `lt_slices` in 5 runs of 30 on GitHub's arm64 runner, for a cause not found yet), while a
-//! leak, and a leaky twin that works, shows every time. On AArch64
+//! every target behaves as expected. A test whose verdict is not the expected one runs once more,
+//! with another seed, in a new process of this program, and fails only if the repeat agrees. A
+//! statistic lands beyond the threshold now and then without a leak (one control in 261 on an
+//! Apple M4 and an AMD EPYC, and the control of `lt_slices` in 5 runs of 30 on GitHub's arm64
+//! runner, for a cause not found yet), and on an AMD EPYC under load such a flag held within a
+//! process and passed in the next, so that a repeat in the same process would not tell it from a
+//! leak (3 controls in 600 flagged there, each in a process of its own, and each passed in the
+//! next, docs/timing.md). A leak, and a leaky twin that works, shows in every process. On AArch64
 //! the targets run with DIT set where the processor has it, unless `--no-dit`, since the
 //! primitives of `ct` rely on it there.
 //!
@@ -354,39 +360,156 @@ const TARGETS: &[Target] = &[
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: timing_selftest [--clock instant|counter|cycles] [--measurements N] [--no-dit] \
-         [FILTER]"
+        "usage: timing_selftest [--clock instant|counter|cycles] [--measurements N] [--seed N] \
+         [--no-dit] [FILTER]"
     );
     ExitCode::from(2)
 }
 
+/// The exit statuses of a repeat in a new process: the verdict expected, not expected, or no leak
+/// in the division twin on a processor that divides in constant time.
+const REPEAT_OK: u8 = 0;
+const REPEAT_FAIL: u8 = 1;
+const REPEAT_CONSTANT_DIVIDER: u8 = 3;
+
+/// How the tests of a run are set up.
+#[derive(Clone, Copy)]
+struct Setup {
+    clock: Clock,
+    measurements: Option<usize>,
+    seed: Option<u64>,
+}
+
+/// Runs one test of `target` under the seed of `setup`, or else the one derived from `name`.
+fn run(target: &Target, control: bool, name: &str, setup: Setup) -> Report {
+    let mut test = Test::new(name).clock(setup.clock);
+    if let Some(n) = setup.measurements {
+        test = test.measurements(n);
+    }
+    if let Some(seed) = setup.seed {
+        test = test.seed(seed);
+    }
+    (target.run)(test, control)
+}
+
+fn label(target: &Target, control: bool) -> &'static str {
+    match (control, target.kind) {
+        (true, _) => "control",
+        (false, Kind::Clean) => "clean",
+        (false, _) => "leaky",
+    }
+}
+
+/// The repeat of a test whose verdict was not the expected one, with another seed: prints its line
+/// and returns the exit status of the process that runs it.
+fn repeat(target: &Target, control: bool, setup: Setup) -> u8 {
+    let expected = !control && target.kind != Kind::Clean;
+    let name = format!("{} (repeat)", target.name);
+    let report = run(target, control, &name, setup);
+    let label = label(target, control);
+    if report.leak() == expected {
+        println!("{:<5} {label:<8} {report}", "ok");
+        REPEAT_OK
+    } else if target.kind == Kind::LeakyIfTheDividerIs && !control {
+        println!("{:<5} {label:<8} {report}", "none");
+        println!(
+            "      this processor divides in constant time, at least for these operands: no leak \
+             to find"
+        );
+        REPEAT_CONSTANT_DIVIDER
+    } else {
+        println!("{:<5} {label:<8} {report}", "FAIL");
+        REPEAT_FAIL
+    }
+}
+
+/// Runs the repeat of target `index` in a new process of this program, which places its memory
+/// anew: on an AMD EPYC, a test without a leak in its code flagged again and again within one
+/// process and passed in the next (docs/timing.md), so a repeat in the same process cannot tell
+/// such a flag from a leak.
+fn repeat_in_new_process(index: usize, control: bool, passed_on: &[String]) -> Result<u8, String> {
+    let program = std::env::current_exe().map_err(|e| format!("the path of this program: {e}"))?;
+    let status = std::process::Command::new(program)
+        .args(passed_on)
+        .arg("--repeat")
+        .arg(index.to_string())
+        .arg(if control { "control" } else { "test" })
+        .status()
+        .map_err(|e| format!("a new process: {e}"))?;
+    match status.code() {
+        Some(code)
+            if [REPEAT_OK, REPEAT_FAIL, REPEAT_CONSTANT_DIVIDER]
+                .iter()
+                .any(|&c| i32::from(c) == code) =>
+        {
+            Ok(code as u8)
+        }
+        _ => Err(format!("the repeat ended with {status}")),
+    }
+}
+
 fn main() -> ExitCode {
     let mut clock = None;
-    let mut measurements = None;
+    let mut measurements: Option<usize> = None;
+    let mut seed = None;
     let mut use_dit = true;
     let mut filter = String::new();
+    // `--repeat INDEX control|test`: the repeat of one test, in the new process that
+    // `repeat_in_new_process` starts
+    let mut repeat_of = None;
+    // the options that a repeat in a new process gets too
+    let mut passed_on = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--clock" => {
-                clock = match args.next().as_deref() {
+                let name = args.next();
+                clock = match name.as_deref() {
                     Some("instant") => Some(Clock::Instant),
                     Some("counter") => Some(Clock::Counter),
                     Some("cycles") => Some(Clock::Cycles),
                     _ => return usage(),
-                }
+                };
+                passed_on.extend([arg, name.unwrap_or_default()]);
             }
             "--measurements" => match args.next().and_then(|n| n.parse().ok()) {
-                Some(n) => measurements = Some(n),
+                Some(n) => {
+                    measurements = Some(n);
+                    passed_on.extend([arg, n.to_string()]);
+                }
                 None => return usage(),
             },
-            "--no-dit" => use_dit = false,
+            // not passed on: a repeat keeps a seed of its own
+            "--seed" => match args.next().and_then(|n| n.parse::<u64>().ok()) {
+                Some(n) => seed = Some(n),
+                None => return usage(),
+            },
+            "--no-dit" => {
+                use_dit = false;
+                passed_on.push(arg);
+            }
+            "--repeat" => {
+                let index = args.next().and_then(|i| i.parse::<usize>().ok());
+                repeat_of = match (index, args.next().as_deref()) {
+                    (Some(i), Some("control")) if i < TARGETS.len() => Some((i, true)),
+                    (Some(i), Some("test")) if i < TARGETS.len() => Some((i, false)),
+                    _ => return usage(),
+                };
+            }
             _ if arg.starts_with('-') => return usage(),
             _ => filter = arg,
         }
     }
     let clock = clock.unwrap_or_else(Clock::best);
+    let setup = Setup {
+        clock,
+        measurements,
+        seed,
+    };
     let _dit = use_dit.then(dit::DitGuard::new);
+    if let Some((index, control)) = repeat_of {
+        return ExitCode::from(repeat(&TARGETS[index], control, setup));
+    }
     println!(
         "timing_selftest: clock {clock}, DIT {}, back end of ct {}",
         if dit::is_enabled() {
@@ -401,43 +524,35 @@ fn main() -> ExitCode {
     let (mut checked, mut failed) = (0, 0);
     let mut repeated = 0;
     let mut constant_divider = false;
-    for target in TARGETS.iter().filter(|t| t.name.contains(&filter)) {
+    for (index, target) in TARGETS
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.name.contains(&filter))
+    {
         for control in [false, true] {
             let expected = !control && target.kind != Kind::Clean;
-            let label = match (control, target.kind) {
-                (true, _) => "control",
-                (false, Kind::Clean) => "clean",
-                (false, _) => "leaky",
-            };
-            // a verdict that is not the expected one is tested again, with another seed
-            let mut name = target.name.to_string();
-            let ok = loop {
-                let mut test = Test::new(name.as_str()).clock(clock);
-                if let Some(n) = measurements {
-                    test = test.measurements(n);
-                }
-                let report = (target.run)(test, control);
-                let ok = report.leak() == expected;
-                if !ok
-                    && name != target.name
-                    && target.kind == Kind::LeakyIfTheDividerIs
-                    && !control
-                {
-                    println!("{:<5} {label:<8} {report}", "none");
-                    println!(
-                        "      this processor divides in constant time, at least for these \
-                         operands: no leak to find"
-                    );
-                    constant_divider = true;
-                    break true;
-                }
-                if ok || name != target.name {
-                    println!("{:<5} {label:<8} {report}", if ok { "ok" } else { "FAIL" });
-                    break ok;
-                }
+            let label = label(target, control);
+            let report = run(target, control, target.name, setup);
+            let ok = if report.leak() == expected {
+                println!("{:<5} {label:<8} {report}", "ok");
+                true
+            } else {
+                // a verdict that is not the expected one is tested again, with another seed, in a
+                // new process
                 println!("{:<5} {label:<8} {report}", "again");
-                name.push_str(" (repeat)");
                 repeated += 1;
+                match repeat_in_new_process(index, control, &passed_on) {
+                    Ok(REPEAT_OK) => true,
+                    Ok(REPEAT_CONSTANT_DIVIDER) => {
+                        constant_divider = true;
+                        true
+                    }
+                    Ok(_) => false,
+                    Err(e) => {
+                        println!("FAIL  {label:<8} {}: {e}", target.name);
+                        false
+                    }
+                }
             };
             checked += 1;
             if !ok {
@@ -451,7 +566,7 @@ fn main() -> ExitCode {
     }
     let mut note = match repeated {
         0 => String::new(),
-        n => format!(" ({n} repeated)"),
+        n => format!(" ({n} repeated in a new process)"),
     };
     if constant_divider {
         note.push_str(", the division without a leak on this processor");

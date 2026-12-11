@@ -4,6 +4,27 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's time zone (US Pacific).
 
+## [Unreleased]
+
+### Added
+
+- `--seed N` for the timing self-test: every test draws its classes and inputs with that seed
+  instead of one derived from its name.
+
+### Changed
+
+- The timing self-test repeats a test with an unexpected verdict in a new process of itself,
+  not in the same one. On an AMD EPYC virtual machine under load, flags without a leak in the
+  code held within a process and changed from one process to the next. Found and measured by
+  voleith.
+- The docs of `timing` no longer say that noise cannot make a constant-time operation fail, or
+  that a statistic far beyond the threshold is a leak. On that machine a load or a store of 64
+  bytes flagged at |t| up to 36.8, and controls at up to 9.21. They advise a repeat in new
+  processes, and `docs/timing.md` gives the runs. Among them, the self-test of this version on
+  that machine, every test in a process of its own: 3 of 600 controls flagged, at up to 7.89, and
+  each passed in a new process, while none of 400 tests of the primitives flagged and all 40 runs
+  of the leaky twins did.
+
 ## [0.1.8] - 2026-12-07
 
 ### Added

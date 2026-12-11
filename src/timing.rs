@@ -85,8 +85,16 @@
 //! implementation would treat it differently from random ones, such as zero, an input equal to
 //! the secret it is compared with, or the index 0 of a table. Run the test on a machine that is
 //! otherwise quiet and plugged in, pinned to one core where the system allows it (`taskset` on
-//! Linux): noise makes a leak harder to see, but cannot make a constant-time operation fail,
-//! since both classes share it.
+//! Linux). Noise that does not depend on the class makes a leak harder to see but cannot make
+//! one, since the random order spreads it over both classes.
+//!
+//! "Leak found" is not proof either. It says that the time differed between the classes on this
+//! machine, in this process, and not why. On an AMD EPYC (Zen 3) virtual machine under load, a
+//! load or a store of 64 bytes, with no branch and no address that depends on the data, flagged in
+//! 12 of 76 runs of a million measurements (|t| up to 36.8, in the cropped tests), with either
+//! class the faster, and the same test with the same seed flagged in one process and passed in
+//! another (voleith's runs, 10 and 11 December 2026). Within a process such a flag held, so a
+//! repeat in the same process does not tell it from a leak.
 //!
 //! The statistics take the measurements as independent. At [`THRESHOLD`], one statistic of an
 //! operation without a leak exceeds it with a probability of about 7 in a million under the normal
@@ -94,9 +102,14 @@
 //! Measurements of real machines are not independent (caches, predictors, frequency), which is
 //! what the random order and the controls are for: a test with the fixed input in both classes
 //! must not report a leak either (`examples/timing_selftest.rs`). Of 261 such controls on an
-//! Apple M4 and an AMD EPYC, at 100,000 and a million measurements, one went beyond the threshold,
-//! at 4.85, so the rate of the normal approximation is optimistic: repeat a test that lands just
-//! beyond 4.5, and read one far beyond it as a leak.
+//! Apple M4 and an AMD EPYC on 2 and 3 December 2026, at 100,000 and a million measurements, one
+//! went beyond the threshold, at 4.85. On the same EPYC later, at a load average of 55 to 120 from
+//! other programs, controls went beyond it at up to 9.21, once in two processes in a row. In the
+//! self-test there, each test in a process of its own, 3 of 600 controls did, at up to 7.89, and
+//! each passed in the next process (11 December 2026). On a GitHub runner with an Intel Xeon a
+//! control went beyond it at 7.17. So repeat a test that flags in new processes, and read it as a
+//! leak only if it keeps flagging there while its control passes. Whether the code branches or
+//! indexes on a secret, `ctgrind` and `asmcheck` show more directly.
 //!
 //! On the Apple M4, a value that a program loads and then computes with takes a time that depends
 //! on whether it repeats from one call to the next: strongly without DIT, much less with it, and

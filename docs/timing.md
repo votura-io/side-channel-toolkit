@@ -54,10 +54,13 @@ the portable one, at the default 100,000 measurements.
 
 ## False alarms
 
-A statistic lands beyond 4.5 now and then without a leak. Of 261 controls in the runs of 2 and 3
-December, one did, at 4.85. So the self-test repeats a test whose verdict is unexpected, with
-another seed, and fails only if the repeat agrees. A real leak shows every time. In your own
-tests, likewise repeat a test that lands beyond 4.5 before reading it as a leak.
+A statistic lands beyond 4.5 now and then without a leak in the code. Of 261 controls in the runs
+of 2 and 3 December, one did, at 4.85. Some machines do it far more often and far beyond the
+threshold, in a way that holds within a process and changes from one process to the next (the AMD
+EPYC below). So the self-test repeats a test whose verdict is unexpected in a new process of
+itself, with another seed, and fails only if the repeat agrees: a leak in the code shows in every
+process. In your own tests, likewise repeat a test that flags in new processes, and read it as a
+leak only if it keeps flagging there while its control passes.
 
 Seen on GitHub's runners so far:
 
@@ -77,6 +80,50 @@ Seen on GitHub's runners so far:
   that test stayed at or below 2.88. On the M4 the change did not raise it: over 15 runs each, at
   most 2.93 with the change and 4.31 without. Whether the change or the runner caused it is not
   known yet.
+
+Seen on the AMD EPYC (Zen 3) virtual machine of the measurements above, shared with other
+programs: on 10 and 11 December voleith ran a copy of this module's loop of measurements there,
+with a million measurements a test, pinned to cores away from other work, at a load average of 56
+to 120.
+
+- A store of 64 bytes to the same place in every call flagged in 8 of 52 runs, and a load of 64
+  bytes XORed into one word in 4 of 24 (|t| 4.5 to 36.8). Neither has a branch or an address that
+  depends on the data. Every flag came from a cropped test, the means apart by a fraction of a
+  percent, and either class was the faster.
+- The same test with the same seed, and so the same classes and inputs, flagged at 36.75 in one
+  process, passed four times in a second and flagged at 7.69 with the other sign in a third.
+  Repeats within a process agreed.
+- Controls flagged too, in voleith's own tests: one at 9.21 and again at 6.06 in a new process,
+  another at 5.39 and 6.10 within a process. On a GitHub runner with an Intel Xeon Platinum 8573C,
+  a control flagged at 7.17 and 6.60 within a process.
+- One flagged run kept its raw measurements: the transposition of 128 rows, 0x6d in every byte
+  against random bytes, |t| 5.43 at the crop of 91.2 %. There the difference sat at particular
+  positions of a block of measurements, which is to say at particular places in memory, with
+  both signs (|t| 6.9 at one position and 5.6 at another, the 64 positions together a sum of
+  squares of 198 where about 64 is expected), and not in how many measurements of each class a
+  block held. Two runs of the same test that passed showed no such positions.
+
+The cause is not known. A flag that follows where the inputs lie, and so changes when a new
+process places its memory anew, fits all of it but the controls, whose classes get the same
+inputs. voleith's `docs/side-channels.md` records the runs.
+
+The self-test of 0.1.9 ran on the same machine on 11 December, at a load average of 55 to 64,
+with rustc 1.100 and the time stamp counter. Each control and each test of a primitive ran with
+50 seeds and each leaky twin with 10, a million measurements each, every test in a process of its
+own, as the self-test runs a repeat, with the seed set by `--seed`. Four cores ran them, 71, 87,
+103 and 119, one test at a time each.
+
+- 3 of the 600 controls flagged, all three the control of `Mask::lt` and `select` on `u64`, at
+  7.89, 6.44 and 4.74. Each passed when repeated in a new process with another seed, at 2.26,
+  1.56 and 1.87. Under the normal approximation, 600 controls would give fewer than 0.2 flags in
+  all, so these are the effect above and not chance.
+- None of the 400 tests of the primitives flagged (largest |t| 3.42), and all 40 runs of the leaky
+  twins did (smallest |t| 4,547).
+- Each target always ran on the same core, `lt` and `select` on core 71, so the run does not tell
+  whether the target or the core made the difference. The other targets on that core passed.
+
+So none of the 1,000 tests without a leak failed the self-test, which fails a test only when its
+repeat in a new process flags too.
 
 ## Inputs must be made the same way
 
