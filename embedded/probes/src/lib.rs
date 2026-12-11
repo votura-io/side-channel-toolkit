@@ -1,6 +1,7 @@
 //! Probes of the primitives of `ct` and of `spec::index`: each an exported function that the
 //! compiler keeps, so that scripts/probe-branches.sh can read its assembly. The arguments are
-//! pointers, so that the values come from memory, as secrets do.
+//! pointers, so that the values come from memory, as secrets do. The leaky twins (`l_`) are for
+//! `ct-asmcheck`, which must report each of them, while it reports none of the probes (`p_`).
 
 #![no_std]
 
@@ -75,4 +76,49 @@ pub extern "C" fn p_lookup_into(t: &[u32; 64], i: &usize, out: &mut [u32; 4]) {
 #[unsafe(no_mangle)]
 pub extern "C" fn p_spec_index(i: &usize, len: &usize) -> usize {
     spec::index(*i, *len)
+}
+
+/// A branch on a secret.
+#[unsafe(no_mangle)]
+pub extern "C" fn l_branch(i: &[u32; 3], o: &mut u32) {
+    if i[0] & 1 == 1 {
+        *o = core::hint::black_box(i[1]);
+    } else {
+        *o = i[2];
+    }
+}
+
+/// A loop as long as a secret.
+#[unsafe(no_mangle)]
+pub extern "C" fn l_loop(i: &u8, o: &mut u32) {
+    let mut acc = 0u32;
+    for k in 0..(*i & 15) {
+        acc = core::hint::black_box(acc + u32::from(k));
+    }
+    *o = acc;
+}
+
+/// A comparison that returns at the first difference. The side effect on the way out keeps the
+/// compiler from making it branch-free.
+#[unsafe(no_mangle)]
+pub extern "C" fn l_early_exit(a: &[u8; 64], b: &[u8; 64], o: &mut usize) {
+    for i in 0..64 {
+        if a[i] != b[i] {
+            *o = core::hint::black_box(i);
+            return;
+        }
+    }
+    *o = 64;
+}
+
+/// A load at a secret index.
+#[unsafe(no_mangle)]
+pub extern "C" fn l_index(table: &[u32; 16], index: &usize, o: &mut u32) {
+    *o = table[*index & 15];
+}
+
+/// A division by a secret: an instruction where the processor has one, a call where it does not.
+#[unsafe(no_mangle)]
+pub extern "C" fn l_division(i: &[u32; 2], o: &mut u32) {
+    *o = i[0] / (i[1] | 1);
 }

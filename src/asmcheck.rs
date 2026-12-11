@@ -39,21 +39,31 @@
 //! - a conditional branch on a secret ([`Kind::Branch`]),
 //! - a load, store or prefetch at an address that depends on a secret ([`Kind::Address`]),
 //! - a division with a secret operand ([`Kind::Division`]): `div` and `idiv` on x86-64, `udiv` and
-//!   `sdiv` on AArch64,
+//!   `sdiv` on AArch64 and 32-bit Arm, `div`, `divu`, `rem`, `remu` and their 32-bit forms on
+//!   RISC-V,
 //! - an indirect jump, whose targets the checker cannot follow ([`Kind::IndirectJump`]),
 //! - a call into code that the checker does not follow ([`Kind::Call`]): outside the file, or
 //!   through a pointer whose value the file does not give,
 //! - bytes that do not decode as an instruction ([`Kind::Undecodable`]).
 //!
+//! On 32-bit Arm an instruction runs or not on the flags when it lies in an `IT` block of Thumb or
+//! has a condition in A32. On secret flags it is a branch if it is a memory access, a branch or a
+//! return, whose running or not shows in time, and a selection otherwise, whose result is secret.
+//!
 //! # Limits
 //!
 //! - [`check_code`] stays within the bytes it gets. [`check_object`] follows calls into the
 //!   functions of the file, direct ones and those through the global offset table of a shared
-//!   library, where x86-64 Linux calls a function of another crate, to a depth of 16.
+//!   library, where x86-64 Linux calls a function of another crate, to a depth of 16. On 32-bit
+//!   Arm and RISC-V it follows direct calls (`bl`, `blx`, `jal`, and the `auipc` and `jalr` of a
+//!   far call) but not those through a procedure linkage table.
 //! - It tracks the stack through the stack and frame pointers, and memory elsewhere as secret as a
 //!   whole: a function that loads a pointer and follows it reads at a secret address in its eyes.
 //! - It knows nothing of declassification: a branch on a value revealed on purpose is a finding.
-//! - It reads x86-64 and AArch64 code in ELF and Mach-O files.
+//! - It reads x86-64 and AArch64 code in ELF and Mach-O files, and 32-bit Arm (A32 and Thumb) and
+//!   RISC-V (RV32 and RV64 with C, M, A, F, D, Zba, Zbb, Zbc, Zbs, Zbkb, Zbkx and Zicond) code in
+//!   ELF files. On 32-bit Arm the registers of the floating-point and vector unit count as one,
+//!   secret or not, and on RISC-V the vector extension does not decode.
 //! - Like Memcheck, it sees no instruction whose time depends on its operands other than division,
 //!   and no effect of the microarchitecture such as a prefetcher. A function without findings is
 //!   evidence about that build, not a proof about others.
@@ -67,6 +77,8 @@ use std::vec::Vec;
 use object::{Object, ObjectSection, ObjectSymbol, ObjectSymbolTable, SymbolKind};
 
 mod aarch64;
+mod arm;
+mod riscv;
 mod x86_64;
 
 /// The instruction sets that the checker reads.
@@ -77,6 +89,14 @@ pub enum Arch {
     X86_64,
     /// AArch64 (A64).
     Aarch64,
+    /// 32-bit Arm in the A32 instruction set.
+    Arm,
+    /// 32-bit Arm in the T32 instruction set, Thumb and Thumb-2.
+    Thumb,
+    /// RISC-V with 32-bit registers.
+    Riscv32,
+    /// RISC-V with 64-bit registers.
+    Riscv64,
 }
 
 /// What an instruction may reveal (module docs).
@@ -203,6 +223,27 @@ fn check_with<'a>(
             )
             .findings
         }
+        Arch::Riscv32 | Arch::Riscv64 => {
+            let rv64 = arch == Arch::Riscv64;
+            riscv::analyze(
+                code,
+                address,
+                rv64,
+                &mut riscv::Calls::new(resolve, rv64),
+                &riscv::Entry::default(),
+            )
+            .findings
+        }
+        Arch::Arm | Arch::Thumb => {
+            arm::analyze(
+                code,
+                address,
+                arch == Arch::Thumb,
+                &mut arm::Calls::new(resolve),
+                &arm::Entry::default(),
+            )
+            .findings
+        }
     };
     findings.sort_by_key(|f| (f.address, f.kind));
     findings.dedup();
@@ -228,8 +269,15 @@ pub fn check_object(
     let arch = match file.architecture() {
         object::Architecture::X86_64 => Arch::X86_64,
         object::Architecture::Aarch64 => Arch::Aarch64,
+        object::Architecture::Arm => Arch::Arm,
+        object::Architecture::Riscv32 => Arch::Riscv32,
+        object::Architecture::Riscv64 => Arch::Riscv64,
         other => return Err(Error(format!("the checker does not read {other:?} code"))),
     };
+    // On 32-bit Arm the lowest bit of a function's address says that it is Thumb code, which
+    // starts at the address without it.
+    let arm = arch == Arch::Arm;
+    let mut thumb: BTreeMap<(usize, u64), bool> = BTreeMap::new();
     let macho = file.format() == object::BinaryFormat::MachO;
 
     // (section, address) to the names and the size of the symbols there.
@@ -249,7 +297,16 @@ pub fn check_object(
         if name.is_empty() {
             continue;
         }
-        let entry = symbols.entry((section.0, symbol.address())).or_default();
+        let address = if arm {
+            thumb.insert(
+                (section.0, symbol.address() & !1),
+                symbol.address() & 1 == 1,
+            );
+            symbol.address() & !1
+        } else {
+            symbol.address()
+        };
+        let entry = symbols.entry((section.0, address)).or_default();
         if !entry.0.iter().any(|n| n == name) {
             entry.0.push(name.to_string());
         }
@@ -329,7 +386,7 @@ pub fn check_object(
     let pointer = |slot: u64| pointers.get(&slot).copied();
 
     let mut functions = Vec::new();
-    for (&(_, address), &(names, bytes)) in &code {
+    for (&(section, address), &(names, bytes)) in &code {
         let chosen: Vec<(&String, String)> = names
             .iter()
             .map(|n| (n, demangle(n)))
@@ -338,6 +395,10 @@ pub fn check_object(
         if chosen.is_empty() {
             continue;
         }
+        let arch = match thumb.get(&(section, address)) {
+            Some(true) => Arch::Thumb,
+            _ => arch,
+        };
         let findings = check_with(arch, bytes, address, &resolve, &pointer);
         for (name, demangled) in chosen {
             functions.push(Function {

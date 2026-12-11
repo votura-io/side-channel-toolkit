@@ -8,6 +8,17 @@ of the maintainer's local time zone.
 
 ### Added
 
+- `asmcheck` and `ct-asmcheck` read 32-bit Arm (A32 and Thumb, from ARMv6-M to ARMv8-M and
+  ARMv7-A) and RISC-V (RV32 and RV64) code in ELF files, `Arch::Arm`, `Arch::Thumb`,
+  `Arch::Riscv32` and `Arch::Riscv64`. On 32-bit Arm they follow Thumb's `IT` blocks and A32's
+  conditions, and a memory access, a branch or a return that runs or not on secret flags is a
+  finding. They read Thumb functions from the address that ELF marks with its lowest bit, the A32
+  media instructions that yaxpeax-arm 0.5 does not decode, and the instructions of the
+  floating-point and vector unit, whose registers count as one. RISC-V has a decoder of its own,
+  for the base instructions, C, M, A, F, D, Zba, Zbb, Zbc, Zbs, Zbkb, Zbkx and Zicond, which
+  matched llvm-objdump on 143 instructions. CI runs it on the probes of `embedded/probes` and five
+  new leaky twins for Thumb-1, Thumb-2 with and without NEON, A32, RV32 and RV64, with both back
+  ends (`scripts/asmcheck-probes.sh`).
 - `wipe::SecretVec::spare_capacity_mut` and `wipe::SecretVec::set_len`, as on `Vec`: values
   written into the spare capacity and taken in with `set_len`, to fill a vector without writing it
   twice, as mayo of quadric does for the tables of `O` and `V`. A shorter length wipes the places

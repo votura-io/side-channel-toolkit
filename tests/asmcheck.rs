@@ -382,3 +382,273 @@ fn a64_calls_and_jumps() {
 fn a_file_that_is_not_an_object_is_refused() {
     assert!(check_object(b"not an object file", |_| true).is_err());
 }
+
+fn thumb(code: &[u8]) -> Vec<(u64, Kind)> {
+    findings(Arch::Thumb, code)
+}
+
+fn a32(code: &[u8]) -> Vec<(u64, Kind)> {
+    findings(Arch::Arm, code)
+}
+
+fn rv64(code: &[u8]) -> Vec<(u64, Kind)> {
+    findings(Arch::Riscv64, code)
+}
+
+fn rv32(code: &[u8]) -> Vec<(u64, Kind)> {
+    findings(Arch::Riscv32, code)
+}
+
+/// Thumb: a branch, an address and a divisor that depend on a secret.
+#[test]
+fn thumb_branch_address_and_division() {
+    let branch = [
+        0x01, 0x68, // 0: ldr r1, [r0]
+        0x00, 0x29, // 2: cmp r1, #0x0
+        0x00, 0xd0, // 4: beq 0x8 @ imm = #0x0
+        0x01, 0x20, // 6: movs r0, #0x1
+        0x70, 0x47, // 8: bx lr
+    ];
+    assert_eq!(thumb(&branch), [(0x4, Kind::Branch)]);
+    let address = [
+        0x01, 0x68, // 0: ldr r1, [r0]
+        0x50, 0x58, // 2: ldr r0, [r2, r1]
+        0x70, 0x47, // 4: bx lr
+    ];
+    assert_eq!(thumb(&address), [(0x2, Kind::Address)]);
+    let division = [
+        0x01, 0x68, // 0: ldr r1, [r0]
+        0xb2, 0xfb, 0xf1, 0xf0, // 2: udiv r0, r2, r1
+        0x70, 0x47, // 6: bx lr
+    ];
+    assert_eq!(thumb(&division), [(0x2, Kind::Division)]);
+}
+
+/// Thumb's `IT`: a load that runs or not on secret flags is a finding, a move is a selection,
+/// whose result is secret, so that a load from it is one too.
+#[test]
+fn thumb_conditional_execution() {
+    let load = [
+        0x01, 0x68, // 0: ldr r1, [r0]
+        0x00, 0x29, // 2: cmp r1, #0x0
+        0x08, 0xbf, // 4: it eq
+        0x1a, 0x68, // 6: ldreq r2, [r3]
+        0x70, 0x47, // 8: bx lr
+    ];
+    assert_eq!(thumb(&load), [(0x6, Kind::Branch)]);
+    let select = [
+        0x01, 0x68, // 0: ldr r1, [r0]
+        0x00, 0x29, // 2: cmp r1, #0x0
+        0x08, 0xbf, // 4: it eq
+        0x1a, 0x46, // 6: moveq r2, r3
+        0x22, 0x60, // 8: str r2, [r4]
+        0x10, 0x68, // a: ldr r0, [r2]
+        0x70, 0x47, // c: bx lr
+    ];
+    assert_eq!(thumb(&select), [(0xa, Kind::Address)]);
+}
+
+/// The stack keeps what it holds, public or secret, and a loop with a public counter branches on
+/// nothing secret.
+#[test]
+fn thumb_stack_and_loop() {
+    let stack = [
+        0x10, 0xb5, // 0: push {r4, lr}
+        0x82, 0xb0, // 2: sub sp, #0x8
+        0x01, 0x91, // 4: str r1, [sp, #0x4]
+        0x02, 0x68, // 6: ldr r2, [r0]
+        0x00, 0x92, // 8: str r2, [sp]
+        0x01, 0x9b, // a: ldr r3, [sp, #0x4]
+        0x18, 0x68, // c: ldr r0, [r3]
+        0x00, 0x9b, // e: ldr r3, [sp]
+        0x18, 0x68, // 10: ldr r0, [r3]
+        0x02, 0xb0, // 12: add sp, #0x8
+        0x10, 0xbd, // 14: pop {r4, pc}
+    ];
+    assert_eq!(thumb(&stack), [(0x10, Kind::Address)]);
+    let counted = [
+        0x00, 0x22, // 0: movs r2, #0x0
+        0x83, 0x5c, // 2: ldrb r3, [r0, r2]
+        0x01, 0x32, // 4: adds r2, #0x1
+        0x10, 0x2a, // 6: cmp r2, #0x10
+        0xfb, 0xd1, // 8: bne 0x48 @ imm = #-0xa
+        0x70, 0x47, // a: bx lr
+    ];
+    assert_eq!(thumb(&counted), vec![]);
+}
+
+/// A table branch on a secret index: an address, a branch, and an indirect jump.
+#[test]
+fn thumb_table_branch() {
+    let table = [
+        0x01, 0x68, // 0: ldr r1, [r0]
+        0xdf, 0xe8, 0x01, 0xf0, // 2: tbb [pc, r1]
+        0x02, 0x02, // 6: .short 0x0202
+        0x70, 0x47, // 8: bx lr
+    ];
+    assert_eq!(
+        thumb(&table),
+        [
+            (0x2, Kind::Branch),
+            (0x2, Kind::Address),
+            (0x2, Kind::IndirectJump)
+        ]
+    );
+}
+
+/// The vector unit: a secret loaded into it and moved to a core register is a secret there, a
+/// vector store is no finding, and `vpush` moves the stack pointer by what it stores.
+#[test]
+fn thumb_vector_unit() {
+    let moved = [
+        0x60, 0xf9, 0x0f, 0x07, // 0: vld1.8 {d16}, [r0]
+        0xd0, 0xee, 0x90, 0x1b, // 4: vmov.u8 r1, d16[0]
+        0x50, 0x58, // 8: ldr r0, [r2, r1]
+        0x70, 0x47, // a: bx lr
+    ];
+    assert_eq!(thumb(&moved), [(0x8, Kind::Address)]);
+    let stored = [
+        0x60, 0xf9, 0x0f, 0x07, // 0: vld1.8 {d16}, [r0]
+        0x40, 0xff, 0xb1, 0x01, // 4: veor d16, d16, d17
+        0x41, 0xf9, 0x0f, 0x07, // 8: vst1.8 {d16}, [r1]
+        0x70, 0x47, // c: bx lr
+    ];
+    assert_eq!(thumb(&stored), vec![]);
+    let pushed = [
+        0x2d, 0xed, 0x02, 0x8b, // 0: vpush {d8}
+        0x82, 0xb0, // 4: sub sp, #0x8
+        0x00, 0x91, // 6: str r1, [sp]
+        0x00, 0x9a, // 8: ldr r2, [sp]
+        0x10, 0x68, // a: ldr r0, [r2]
+        0x02, 0xb0, // c: add sp, #0x8
+        0xbd, 0xec, 0x02, 0x8b, // e: vpop {d8}
+        0x70, 0x47, // 12: bx lr
+    ];
+    assert_eq!(thumb(&pushed), vec![]);
+}
+
+/// A32: conditional execution on secret flags, a selection, and the media instructions that
+/// yaxpeax-arm does not decode (`uxtb`, `rev`), which carry the secret.
+#[test]
+fn a32_conditional_execution_and_media() {
+    let load = [
+        0x00, 0x10, 0x90, 0xe5, // 0: ldr r1, [r0]
+        0x00, 0x00, 0x51, 0xe3, // 4: cmp r1, #0
+        0x00, 0x20, 0x93, 0x15, // 8: ldrne r2, [r3]
+        0x1e, 0xff, 0x2f, 0xe1, // c: bx lr
+    ];
+    assert_eq!(a32(&load), [(0x8, Kind::Branch)]);
+    let select = [
+        0x00, 0x10, 0x90, 0xe5, // 0: ldr r1, [r0]
+        0x00, 0x00, 0x51, 0xe3, // 4: cmp r1, #0
+        0x03, 0x20, 0xa0, 0x11, // 8: movne r2, r3
+        0x00, 0x20, 0x84, 0xe5, // c: str r2, [r4]
+        0x1e, 0xff, 0x2f, 0xe1, // 10: bx lr
+    ];
+    assert_eq!(a32(&select), vec![]);
+    let media = [
+        0x00, 0x10, 0x90, 0xe5, // 0: ldr r1, [r0]
+        0x71, 0x10, 0xef, 0xe6, // 4: uxtb r1, r1
+        0x31, 0x1f, 0xbf, 0xe6, // 8: rev r1, r1
+        0x01, 0x00, 0x92, 0xe7, // c: ldr r0, [r2, r1]
+        0x1e, 0xff, 0x2f, 0xe1, // 10: bx lr
+    ];
+    assert_eq!(a32(&media), [(0xc, Kind::Address)]);
+    let ret = [
+        0x00, 0x10, 0x90, 0xe5, // 0: ldr r1, [r0]
+        0x00, 0x00, 0x51, 0xe3, // 4: cmp r1, #0
+        0x1e, 0xff, 0x2f, 0x11, // 8: bxne lr
+        0x1e, 0xff, 0x2f, 0xe1, // c: bx lr
+    ];
+    assert_eq!(a32(&ret), [(0x8, Kind::Branch)]);
+}
+
+/// A32 `mvn` with an immediate, which yaxpeax-arm gives the register of its unused field Rn: a loop
+/// counter made with it stays public while that register holds a secret.
+#[test]
+fn a32_mvn_ignores_its_unused_register() {
+    let counted = [
+        0x00, 0x00, 0x91, 0xe5, // 0: ldr r0, [r1]
+        0x3f, 0x10, 0xe0, 0xe3, // 4: mvn r1, #63
+        0x04, 0x10, 0x91, 0xe2, // 8: adds r1, r1, #4
+        0xfd, 0xff, 0xff, 0x1a, // c: bne 0x8
+        0x1e, 0xff, 0x2f, 0xe1, // 10: bx lr
+    ];
+    assert_eq!(a32(&counted), vec![]);
+}
+
+/// RISC-V: a branch, an address and a divisor that depend on a secret, compressed or not.
+#[test]
+fn riscv_branch_address_and_division() {
+    let branch = [
+        0x0c, 0x61, // 0: ld a1, 0x0(a0)
+        0x91, 0xc1, // 2: beqz a1, 0x6
+        0x05, 0x45, // 4: li a0, 0x1
+        0x82, 0x80, // 6: ret
+    ];
+    assert_eq!(rv64(&branch), [(0x2, Kind::Branch)]);
+    let address = [
+        0x0c, 0x61, // 0: ld a1, 0x0(a0)
+        0x2e, 0x96, // 2: add a2, a2, a1
+        0x08, 0x62, // 4: ld a0, 0x0(a2)
+        0x82, 0x80, // 6: ret
+    ];
+    assert_eq!(rv64(&address), [(0x4, Kind::Address)]);
+    let division = [
+        0x0c, 0x41, // 0: lw a1, 0x0(a0)
+        0x33, 0x55, 0xb6, 0x02, // 2: divu a0, a2, a1
+        0x82, 0x80, // 6: ret
+    ];
+    assert_eq!(rv64(&division), [(0x2, Kind::Division)]);
+    let compressed = [
+        0x0c, 0x41, // 0: lw a1, 0x0(a0)
+        0x91, 0xc1, // 2: beqz a1, 0x6
+        0x05, 0x45, // 4: li a0, 0x1
+        0x82, 0x80, // 6: ret
+    ];
+    assert_eq!(rv32(&compressed), [(0x2, Kind::Branch)]);
+}
+
+/// RISC-V: the stack keeps what it holds, constant data that `auipc` addresses is public, a loop
+/// with a public counter branches on nothing secret, and `czero` selects.
+#[test]
+fn riscv_what_stays_public() {
+    let stack = [
+        0x41, 0x11, // 0: addi sp, sp, -0x10
+        0x32, 0xe4, // 2: sd a2, 0x8(sp)
+        0x0c, 0x61, // 4: ld a1, 0x0(a0)
+        0x2e, 0xe0, // 6: sd a1, 0x0(sp)
+        0xa2, 0x66, // 8: ld a3, 0x8(sp)
+        0x98, 0x62, // a: ld a4, 0x0(a3)
+        0x82, 0x66, // c: ld a3, 0x0(sp)
+        0x98, 0x62, // e: ld a4, 0x0(a3)
+        0x41, 0x01, // 10: addi sp, sp, 0x10
+        0x82, 0x80, // 12: ret
+    ];
+    assert_eq!(rv64(&stack), [(0xe, Kind::Address)]);
+    let constant = [
+        0x97, 0x05, 0x00, 0x00, // 0: auipc a1, 0x0
+        0x90, 0x69, // 4: ld a2, 0x10(a1)
+        0xb2, 0x96, // 6: add a3, a3, a2
+        0x88, 0x62, // 8: ld a0, 0x0(a3)
+        0x82, 0x80, // a: ret
+    ];
+    assert_eq!(rv64(&constant), vec![]);
+    let counted = [
+        0x01, 0x46, // 0: li a2, 0x0
+        0xb3, 0x06, 0xc5, 0x00, // 2: add a3, a0, a2
+        0x03, 0xc7, 0x06, 0x00, // 6: lbu a4, 0x0(a3)
+        0x05, 0x06, // a: addi a2, a2, 0x1
+        0xc1, 0x47, // c: li a5, 0x10
+        0xe3, 0x1a, 0xf6, 0xfe, // e: bne a2, a5, 0x3a
+        0x82, 0x80, // 12: ret
+    ];
+    assert_eq!(rv64(&counted), vec![]);
+    let select = [
+        0x0c, 0x61, // 0: ld a1, 0x0(a0)
+        0x33, 0x56, 0xb6, 0x0e, // 2: czero.eqz a2, a2, a1
+        0x90, 0xe2, // 6: sd a2, 0x0(a3)
+        0x82, 0x80, // 8: ret
+    ];
+    assert_eq!(rv64(&select), vec![]);
+}

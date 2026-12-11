@@ -9,7 +9,8 @@ const USAGE: &str = "\
 usage: ct-asmcheck FILE [--clean PREFIX]... [--leaky PREFIX]...
 
 Checks functions of FILE, an object file, an executable or a library with x86-64 or AArch64 code
-in ELF or Mach-O, for conditional branches, memory addresses and divisions that depend on secrets.
+in ELF or Mach-O, or 32-bit Arm (A32, Thumb) or RISC-V (RV32, RV64) code in ELF, for conditional
+branches, memory addresses and divisions that depend on secrets.
 Every function whose name starts with a --clean prefix must have no finding, and every function
 whose name starts with a --leaky prefix must have one at least. A checked function reads its
 secrets from memory through public pointers: the documentation of side_channel_toolkit::asmcheck

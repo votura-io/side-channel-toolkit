@@ -60,8 +60,8 @@ zeroize = []
 subtle = ["dep:subtle"]
 # Conversions between `ct::Mask` and `ctutils::Choice`, both ways. ctutils needs Rust 1.87.
 ctutils = ["dep:ctutils"]
-# `asmcheck` and the binary `ct-asmcheck`: a static check of compiled x86-64 and AArch64 code for
-# branches, addresses and divisions that depend on secrets.
+# `asmcheck` and the binary `ct-asmcheck`: a static check of compiled x86-64, AArch64, 32-bit Arm
+# and RISC-V code for branches, addresses and divisions that depend on secrets.
 asmcheck = ["std", "dep:object", "dep:iced-x86", "dep:yaxpeax-arm", "dep:yaxpeax-arch", "dep:rustc-demangle"]
 # `leakage`: a simulation of the power that compiled ARMv6-M code leaks, on an interpreter.
 leakage = ["std", "dep:object"]

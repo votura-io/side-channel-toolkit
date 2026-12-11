@@ -14,7 +14,13 @@ pass.
   Memcheck's error count.
 - **Assembly checker.** `ct-asmcheck` reads every primitive on every integer type in release
   builds on x86-64 and arm64 Linux and on macOS, with both back ends. Probes with a planted leak
-  of each kind must be reported.
+  of each kind must be reported. On Thumb-1, Thumb-2 (with and without NEON), A32, RV32 and RV64 it
+  reads the probes of `embedded/probes` as object files, on Rust 1.85 and stable with both back
+  ends: none of the 42 probes may have a finding, and each of the 5 leaky twins (a branch, a loop,
+  an early exit, a secret index, a division) must have one (`scripts/asmcheck-probes.sh`). Its
+  decoding of RISC-V matched llvm-objdump on 143 instructions of every kind it reads, and its
+  tests run machine code that LLVM assembled for each case: conditional execution in an `IT` block
+  and in A32, the stack, loops, table branches, and the vector unit.
 - **Microcontrollers.** A bare-metal test runs every primitive on every integer type against
   plain Rust under qemu-system on a Cortex-M0, M3, M4 and M33 and on RV32, with both back ends
   (`scripts/qemu-system-test.sh`). On RV32 it also counts the instructions each primitive retires

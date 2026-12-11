@@ -299,7 +299,8 @@ jobs:
 
   # The assembly of the primitives on Thumb-1, Thumb-2, A32, RV32 and RV64, with both back ends,
   # on Rust 1.85 and stable (scripts/probe-branches.sh): no conditional branch, and on RISC-V only
-  # instructions on Zkt's list.
+  # instructions on Zkt's list. And ct-asmcheck on the same probes and their leaky twins
+  # (scripts/asmcheck-probes.sh): no finding in a probe, one in each twin.
   probes:
     strategy:
       fail-fast: false
@@ -319,6 +320,10 @@ jobs:
       - run: rustup target add $TARGETS
       - run: scripts/probe-branches.sh $TARGETS
       - run: scripts/probe-branches.sh $TARGETS
+        env:
+          RUSTFLAGS: --cfg side_channel_toolkit_portable
+      - run: scripts/asmcheck-probes.sh $TARGETS
+      - run: scripts/asmcheck-probes.sh $TARGETS
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
 

@@ -84,9 +84,9 @@ cargo build --release --example my_check --features side-channel-toolkit/ctgrind
 valgrind --error-exitcode=1 target/release/examples/my_check
 ```
 
-**In the compiled code.** `ct-asmcheck` reads x86-64 and AArch64 machine code and reports the
-branches, memory accesses and divisions that depend on secrets, including on macOS, where
-Valgrind does not run.
+**In the compiled code.** `ct-asmcheck` reads x86-64, AArch64, 32-bit Arm and RISC-V machine
+code and reports the branches, memory accesses and divisions that depend on secrets, including on
+macOS and microcontrollers, where Valgrind does not run.
 
 ```text
 cargo install side-channel-toolkit --features asmcheck --bin ct-asmcheck
@@ -132,7 +132,7 @@ Each module's documentation says what its check finds and what it cannot see.
 | Valgrind hooks | Linux on x86-64, AArch64, x86, 32-bit Arm, RISC-V 64, s390x and PowerPC 64 (Rust 1.95) |
 | `wipe::stack_depth` | x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x |
 | `wipe::Locked` | Unix and Windows |
-| `ct-asmcheck` reads | x86-64 and AArch64, ELF and Mach-O |
+| `ct-asmcheck` reads | x86-64 and AArch64 in ELF and Mach-O, 32-bit Arm (A32, Thumb) and RISC-V in ELF |
 | `mask` gadgets and the `shuffle` drawing in assembly | 32-bit Arm, two shares. Rust elsewhere |
 | `leakage` simulates | Cortex-M0 (ARMv6-M) programs |
 
