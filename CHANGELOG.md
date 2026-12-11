@@ -2,9 +2,9 @@
 
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
-of the maintainer's time zone (US Pacific).
+of the maintainer's local time zone.
 
-## [Unreleased]
+## [0.1.9] - 2026-12-11
 
 ### Added
 
