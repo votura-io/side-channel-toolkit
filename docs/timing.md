@@ -125,6 +125,15 @@ own, as the self-test runs a repeat, with the seed set by `--seed`. Four cores r
 So none of the 1,000 tests without a leak failed the self-test, which fails a test only when its
 repeat in a new process flags too.
 
+The same afternoon the load average was 117 to 162, from programs on other cores, and the run was
+repeated on six cores that were otherwise idle, every job of it at random on one of them. The 600
+controls gave no flag, and of 200 tests of the primitives (25 seeds) one flagged, `swap_slices`
+at 5.10 at the crop of 99.9 %. Rebuilt copies of voleith's two probes, a store and a load of 64
+bytes, flagged in none of 40 runs each. A version of the harness that put the two inputs of each
+preparation and the inputs of each block at random places did no better there, with no flag at
+all, and was less sensitive to inputs of 64 bytes, by up to 3.3 times for the load: a block placed
+at any byte offset splits cache lines in some blocks and not in others. It was not adopted.
+
 ## Inputs must be made the same way
 
 Both classes must run the same code on inputs in the same buffer, and their inputs must be made

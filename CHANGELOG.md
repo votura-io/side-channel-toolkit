@@ -23,6 +23,10 @@ of the maintainer's local time zone.
   another crate called `zeroed` in a frame of its own, under which the allocator ran: in mayo's
   signing on the M4 that made the deepest point of the stack 128 to 176 bytes deeper than a
   `Vec` made in place. Found by quadric with `wipe::stack_depth`.
+- `docs/timing.md` records a second run of the self-test on the AMD EPYC, on idle cores at a high
+  load from other programs: no control flagged in 600. A placement of inputs at random places,
+  meant to remove the one thing that a control's classes did differently, did no better there and
+  lost sensitivity to inputs of 64 bytes, so it was not adopted.
 
 ## [0.1.9] - 2026-12-11
 
