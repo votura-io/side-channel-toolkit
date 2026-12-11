@@ -359,7 +359,9 @@ fn locked_holds_bytes() {
     locked.fill(0xa5);
     assert!(locked.iter().all(|&b| b == 0xa5));
     assert_eq!(format!("{locked:?}"), "Locked(10000 bytes)");
-    assert!(wipe::Locked::zeroed(0).expect("nothing to lock").is_empty());
+    let empty = wipe::Locked::zeroed(0).expect("nothing to lock");
+    assert!(empty.is_empty());
+    empty.wipe_on_fork().expect("nothing to wipe");
     let too_long = wipe::Locked::zeroed(usize::MAX).expect_err("no room");
     assert_eq!(too_long.kind(), std::io::ErrorKind::OutOfMemory);
 }
@@ -402,6 +404,86 @@ fn locked_pages_are_locked_and_left_out_of_core_dumps() {
     let (kb, flags) = smaps(plain.as_ptr() as usize);
     assert_eq!(kb, 0);
     assert!(!flags.iter().any(|f| f == "lo" || f == "dd"), "{flags:?}");
+}
+
+/// After `wipe_on_fork`, a child forked from this process reads zeros where the parent keeps its
+/// bytes, and Linux marks the mapping (`wf` in `/proc/self/smaps`). Without it the child reads the
+/// bytes, which shows that the test tells the two apart.
+#[cfg(all(
+    feature = "lock",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn locked_wipe_on_fork_gives_a_child_zeros() {
+    let mut wiped = wipe::Locked::zeroed(4096 + 1).expect("two pages locked");
+    wiped.wipe_on_fork().expect("Linux 4.14 or later");
+    wiped.fill(0xa5);
+    let mut kept = wipe::Locked::zeroed(4096 + 1).expect("two pages locked");
+    kept.fill(0xa5);
+
+    let (_, flags) = smaps(wiped.as_ptr() as usize);
+    assert!(flags.iter().any(|f| f == "wf"), "{flags:?}");
+    let (_, flags) = smaps(kept.as_ptr() as usize);
+    assert!(!flags.iter().any(|f| f == "wf"), "{flags:?}");
+
+    assert_eq!(read_in_a_child(&wiped), 0, "the child reads zeros");
+    assert_eq!(read_in_a_child(&kept), 1, "the child reads the bytes");
+    assert!(
+        wiped.iter().all(|&b| b == 0xa5),
+        "the parent keeps its bytes"
+    );
+}
+
+/// What a child forked from this process reads in `bytes`, as its exit status: 0 for zeros, 1 for
+/// 0xa5 throughout and 2 for anything else.
+#[cfg(all(
+    feature = "lock",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn read_in_a_child(bytes: &[u8]) -> i32 {
+    // SAFETY: the child only reads memory and calls `_exit`, which a child may do after the fork
+    // of a process with other threads, and the parent waits for it.
+    unsafe {
+        let pid = libc::fork();
+        assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            let status = if bytes.iter().all(|&b| b == 0) {
+                0
+            } else if bytes.iter().all(|&b| b == 0xa5) {
+                1
+            } else {
+                2
+            };
+            libc::_exit(status);
+        }
+        let mut status = 0;
+        assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        assert!(libc::WIFEXITED(status), "status {status:#x}");
+        libc::WEXITSTATUS(status)
+    }
+}
+
+/// Elsewhere `wipe_on_fork` says that it cannot, and on Windows, which has no fork, it has
+/// nothing to do.
+#[cfg(all(
+    feature = "lock",
+    any(
+        windows,
+        all(unix, not(any(target_os = "linux", target_os = "android")))
+    )
+))]
+#[test]
+fn locked_wipe_on_fork_elsewhere() {
+    let locked = wipe::Locked::zeroed(1).expect("a byte locked");
+    let result = locked.wipe_on_fork();
+    if cfg!(windows) {
+        result.expect("nothing to do");
+    } else {
+        let refused = result.expect_err("no way to wipe a child's copy");
+        assert_eq!(refused.kind(), std::io::ErrorKind::Unsupported);
+    }
 }
 
 /// The kilobytes locked and the flags of the mapping that holds `address`, from

@@ -223,7 +223,12 @@ QEMU models neither the DWT nor the register that turns it on.
   on x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x, and on the five microcontrollers.
 - On Linux, `/proc/self/smaps` must show the pages of `Locked` as locked and left out of core
   dumps, and those of a vector as neither. Under `ulimit -l 0`, `Locked` must report the refusal.
-  On Windows the tests check that `Locked` holds its bytes.
+  After `wipe_on_fork`, a forked child must read zeros where the parent keeps its bytes, and
+  without it the child must read the bytes.
+- On Windows, a `Locked` buffer must hold a place among the blocks that Windows Error Reporting
+  leaves out: with every place taken, `Locked::zeroed` must fail, with one place free a buffer
+  must take it, and its drop must give it back. That a dump really lacks the bytes is not tested,
+  since it needs a crash that Windows Error Reporting reports.
 
 Wiping is best effort. The compiler may copy a secret into registers and stack slots that no
 wiped object owns, and only `Locked` keeps the operating system from copying memory to swap or a

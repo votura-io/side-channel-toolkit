@@ -8,11 +8,20 @@ of the maintainer's time zone (US Pacific).
 
 ### Added
 
+- `wipe::Locked::wipe_on_fork`: asks Linux to give every process forked from this one zeros in
+  place of the buffer (`MADV_WIPEONFORK`, from Linux 4.14), for a secret that no child uses. A
+  child reads the zeros as if they were the secret, so it is a choice and not the default. It
+  fails with `Unsupported` on other Unix systems and has nothing to do on Windows.
 - `--seed N` for the timing self-test: every test draws its classes and inputs with that seed
   instead of one derived from its name.
 
 ### Changed
 
+- `wipe::Locked` on Windows leaves its bytes out of the reports of Windows Error Reporting
+  (`WerRegisterExcludedMemoryBlock`, from Windows 10 version 1703, looked up when first needed,
+  so that a program still starts on an older Windows). Windows leaves out at most 512 blocks in a
+  process, so beyond 512 buffers alive at once `Locked::zeroed` now fails there, as it does
+  wherever Windows refuses.
 - The timing self-test repeats a test with an unexpected verdict in a new process of itself,
   not in the same one. On an AMD EPYC virtual machine under load, flags without a leak in the
   code held within a process and changed from one process to the next. Found and measured by
