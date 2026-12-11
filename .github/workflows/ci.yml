@@ -322,43 +322,19 @@ jobs:
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
 
-  # The self-test under MemorySanitizer, on nightly (scripts/msan-selftest.sh), on x86-64 and
-  # arm64 Linux.
+  # The self-test under MemorySanitizer, on nightly (scripts/msan-selftest.sh). Not on arm64 Linux
+  # yet: there -Zbuild-std instruments the outline atomics of compiler_builtins, which the runtime
+  # of MemorySanitizer calls in __msan_init before its shadow exists, so every instrumented program
+  # crashes before main, an empty one too (rustc 1.102.0-nightly of 2026-12-10, docs/testing.md).
   msan:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly
           components: rust-src
-      # How widely the kernel randomizes where it loads programs, which MemorySanitizer's fixed
-      # layout of memory must allow.
-      - run: sudo sysctl vm.mmap_rnd_bits
-      - run: scripts/msan-selftest.sh ${{ matrix.target }}
-      # On a failure: what the kernel logged, where the program was when it crashed, and whether a
-      # program that does nothing survives the same build.
-      - if: failure()
-        run: |
-          sudo dmesg | grep -iE 'ctgrind|segfault|unhandled' | tail -n 20 || true
-          sudo apt-get update -qq && sudo apt-get install -y -qq gdb > /dev/null
-          gdb -q -batch -ex run -ex bt -ex 'info registers pc sp' -ex 'x/8i $pc-16' \
-            --args target/${{ matrix.target }}/release/examples/ctgrind_selftest clean || true
-          cd "$RUNNER_TEMP" && cargo +nightly new -q hello && cd hello
-          for flags in "-Zsanitizer=memory" "-Zsanitizer=memory -Zsanitizer-recover=memory \
-            -Cllvm-args=-msan-eager-checks=0 -Cllvm-args=-msan-check-access-address=1"; do
-            echo "hello with $flags"
-            if RUSTFLAGS="$flags" cargo +nightly run -q -Zbuild-std --release \
-              --target ${{ matrix.target }}; then echo "ran"; else echo "ended with $?"; fi
-          done
+      - run: scripts/msan-selftest.sh
 
   docs:
     runs-on: ubuntu-latest

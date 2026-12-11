@@ -14,8 +14,6 @@ of the maintainer's local time zone.
   fails with `Unsupported` on other Unix systems and has nothing to do on Windows.
 - `--seed N` for the timing self-test: every test draws its classes and inputs with that seed
   instead of one derived from its name.
-- CI runs the self-test of `ctgrind` under MemorySanitizer on arm64 Linux too, where it had not
-  run before.
 - `.github/workflows/release.yml`: a tag `vX.Y.Z` publishes that version to crates.io through
   crates.io's trusted publishing, with no token stored in the repository, once it has checked
   that the version in `Cargo.toml`, an entry of this changelog and a passing run of CI on a
@@ -23,6 +21,10 @@ of the maintainer's local time zone.
 
 ### Changed
 
+- `docs/testing.md` says why the self-test of `ctgrind` under MemorySanitizer does not run on
+  arm64 Linux yet: with `-Zbuild-std` the toolchain instruments the helpers of `compiler_builtins`
+  that atomic operations call there, MemorySanitizer's runtime calls one of them before its shadow
+  memory exists, and so every instrumented program crashes before `main`, an empty one too.
 - `wipe::Locked` on Windows leaves its bytes out of the reports of Windows Error Reporting
   (`WerRegisterExcludedMemoryBlock`, from Windows 10 version 1703, looked up when first needed,
   so that a program still starts on an older Windows). Windows leaves out at most 512 blocks in a
