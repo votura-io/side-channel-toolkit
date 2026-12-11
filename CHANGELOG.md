@@ -17,6 +17,13 @@ of the maintainer's local time zone.
   instruments the atomic helpers of `compiler_builtins` and every instrumented program crashes in
   `__msan_init` otherwise (rust-lang/rust#166163).
 
+### Changed
+
+- `wipe::Scratch::zeroed` and `wipe::Scratch::from_vec` are `#[inline]`. Without it a caller in
+  another crate called `zeroed` in a frame of its own, under which the allocator ran: in mayo's
+  signing on the M4 that made the deepest point of the stack 128 to 176 bytes deeper than a
+  `Vec` made in place. Found by quadric with `wipe::stack_depth`.
+
 ## [0.1.9] - 2026-12-11
 
 ### Added

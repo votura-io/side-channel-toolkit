@@ -130,14 +130,19 @@ pub fn wipe_vec<T: Copy>(v: &mut Vec<T>) {
 #[cfg(feature = "alloc")]
 pub struct Scratch(Vec<u8>);
 
+// `#[inline]` on the constructors too: without it a caller in another crate calls `zeroed`, whose
+// frame then lies under the allocator's, and in mayo's signing on the M4 that made the deepest
+// point of the stack 128 to 176 bytes deeper than a `Vec` made in place.
 #[cfg(feature = "alloc")]
 impl Scratch {
     /// `n` zero bytes.
+    #[inline]
     pub fn zeroed(n: usize) -> Self {
         Self(vec![0; n])
     }
 
     /// Takes over `bytes`, to wipe them on drop.
+    #[inline]
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         Self(bytes)
     }
