@@ -298,6 +298,41 @@ impl<T: Copy> SecretVec<T> {
         self.truncate(0);
     }
 
+    /// The places past the length, up to the capacity, as `Vec::spare_capacity_mut`: write values
+    /// there and take them in with [`Self::set_len`], to fill the vector without writing it twice.
+    /// With the feature `zeroize` ([`ENABLED`]), places that held values hold zeros, and the others
+    /// were never written by this vector.
+    ///
+    /// ```
+    /// use side_channel_toolkit::wipe::SecretVec;
+    ///
+    /// let mut table = SecretVec::<u64>::with_capacity(4);
+    /// for (place, i) in table.spare_capacity_mut()[..4].iter_mut().zip(0u64..) {
+    ///     place.write(i * i);
+    /// }
+    /// // SAFETY: the first four places past the length were just written.
+    /// unsafe { table.set_len(4) };
+    /// assert_eq!(*table, [0, 1, 4, 9]);
+    /// ```
+    pub fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<T>] {
+        self.0.spare_capacity_mut()
+    }
+
+    /// Sets the length to `len`, as `Vec::set_len`. A shorter length wipes the places of the values
+    /// past it, as [`Self::truncate`] does.
+    ///
+    /// # Safety
+    /// `len` is at most [`Self::capacity`], and the places from the length up to a longer `len`
+    /// hold values written there, through [`Self::spare_capacity_mut`].
+    pub unsafe fn set_len(&mut self, len: usize) {
+        if len <= self.0.len() {
+            self.truncate(len);
+        } else {
+            // SAFETY: the caller's promise.
+            unsafe { self.0.set_len(len) }
+        }
+    }
+
     /// Wipes the places from the length up to `end`, which held values before.
     fn wipe_spare(&mut self, end: usize) {
         let len = self.0.len();

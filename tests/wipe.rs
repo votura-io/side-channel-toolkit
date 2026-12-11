@@ -224,6 +224,39 @@ fn secret_vec_wipes_what_it_leaves() {
     assert_eq!(zero_when_freed(full, block), ENABLED);
 }
 
+/// Values written into the spare capacity of a `SecretVec` and taken in with `set_len` become its
+/// values, in the same allocation, and a shorter `set_len` wipes the places past it as `truncate`
+/// does.
+#[test]
+fn secret_vec_fills_its_spare_capacity() {
+    let mut v = SecretVec::<u32>::with_capacity(8);
+    let block = v.as_ptr();
+    for (place, i) in v.spare_capacity_mut()[..8].iter_mut().zip(0u32..) {
+        place.write(0x8000_0000 | i);
+    }
+    // SAFETY: the first eight places past the length were just written.
+    unsafe { v.set_len(8) };
+    assert_eq!(v.as_ptr(), block, "the same allocation");
+    assert_eq!(v.len(), 8);
+    assert_eq!(v[7], 0x8000_0007);
+
+    // SAFETY: a shorter length needs nothing written.
+    unsafe { v.set_len(3) };
+    assert_eq!(*v, [0x8000_0000, 0x8000_0001, 0x8000_0002]);
+    // The places past the length, which held values, are zero with the feature and as they were
+    // without it.
+    let spare: Vec<u32> = v.spare_capacity_mut()[..5]
+        .iter()
+        // SAFETY: each place held a value, wiped or not, so its bytes are initialized.
+        .map(|place| unsafe { place.assume_init_read() })
+        .collect();
+    let expected = |i: u32| if ENABLED { 0 } else { 0x8000_0000 | i };
+    assert!(
+        spare.iter().zip(3u32..).all(|(&x, i)| x == expected(i)),
+        "{spare:x?}"
+    );
+}
+
 /// The twin of `SecretVec`: a `Vec` that grows hands its old allocation back as it was, which the
 /// inspection must see.
 #[test]

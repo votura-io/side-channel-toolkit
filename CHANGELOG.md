@@ -4,6 +4,15 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
+## [Unreleased]
+
+### Added
+
+- `wipe::SecretVec::spare_capacity_mut` and `wipe::SecretVec::set_len`, as on `Vec`: values
+  written into the spare capacity and taken in with `set_len`, to fill a vector without writing it
+  twice, as mayo of quadric does for the tables of `O` and `V`. A shorter length wipes the places
+  of the values past it, as `truncate` does. Asked for by quadric.
+
 ## [0.1.9] - 2026-12-11
 
 ### Added
