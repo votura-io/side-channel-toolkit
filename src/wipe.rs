@@ -8,7 +8,8 @@
 //! vector of plain values that also wipes the allocation it moves out of when it grows and the
 //! values it drops when it shrinks. [`Secret`] wraps any value that `zeroize` can wipe and wipes it
 //! when it is dropped. With the feature `lock`, [`Locked`] is a byte buffer in pages of its own
-//! that the operating system keeps out of swap, and on Linux out of core dumps.
+//! that the operating system keeps out of swap, on Linux out of core dumps and, if asked, out of
+//! forked children, and on Windows out of the reports of Windows Error Reporting.
 //!
 //! [`wipe_stack`] overwrites the stack below its caller's frame, where the frames of the functions
 //! that the caller called kept their locals: copies of secrets that no type owns, such as the key

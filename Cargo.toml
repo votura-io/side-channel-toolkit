@@ -43,8 +43,8 @@ default = ["std", "zeroize"]
 std = ["alloc"]
 # `wipe::Scratch`, `wipe::SecretVec` and `wipe::wipe_vec`, and the wiping of vectors by `zeroize`.
 alloc = ["zeroize/alloc"]
-# `wipe::Locked`: bytes in pages of their own, locked into memory and out of core dumps, on Unix
-# and Windows. libc on Unix.
+# `wipe::Locked`: bytes in pages of their own, locked into memory and out of core dumps (Linux)
+# or error reports (Windows), on Unix and Windows. libc on Unix.
 lock = ["std", "dep:libc"]
 # `dit::pool` and `dit::pool_builder`: rayon thread pools whose threads run with DIT set.
 rayon = ["std", "dep:rayon"]
