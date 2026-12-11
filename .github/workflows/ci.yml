@@ -322,19 +322,25 @@ jobs:
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
 
-  # The self-test under MemorySanitizer, on nightly (scripts/msan-selftest.sh). Not on arm64 Linux
-  # yet: there -Zbuild-std instruments the outline atomics of compiler_builtins, which the runtime
-  # of MemorySanitizer calls in __msan_init before its shadow exists, so every instrumented program
-  # crashes before main, an empty one too (rustc 1.102.0-nightly of 2026-12-10, docs/testing.md).
+  # The self-test under MemorySanitizer, on nightly (scripts/msan-selftest.sh), on x86-64 and arm64
+  # Linux. On arm64 the script links libgcc whole, for want of a fix of rust-lang/rust#166163.
   msan:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly
           components: rust-src
-      - run: scripts/msan-selftest.sh
+      - run: scripts/msan-selftest.sh ${{ matrix.target }}
 
   docs:
     runs-on: ubuntu-latest

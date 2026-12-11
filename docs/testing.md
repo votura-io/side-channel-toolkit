@@ -184,15 +184,18 @@ weight among others. Shuffling is meant for processors without a cache, together
   request has just marked defined. This happens with Valgrind 3.24 and 3.27.1 alike. Whether QEMU
   or Memcheck on s390x is the cause needs real hardware to settle.
 - **MemorySanitizer.** The self-test also runs on nightly under MemorySanitizer
-  (`scripts/msan-selftest.sh`), on x86-64 Linux. It reports nothing in the 1661 clean cases and
-  reports each of the 247 leaky twins, each checked in a window where a report must come.
-- **MemorySanitizer on arm64 Linux, not yet.** There every program that MemorySanitizer
-  instruments crashes before `main`, an empty one too (rustc 1.102.0-nightly of 10 December 2026
-  on GitHub's arm64 runner). The standard library rebuilt for it (`-Zbuild-std`) instruments the
-  helpers of `compiler_builtins` that atomic operations call on AArch64 Linux, and the runtime of
-  MemorySanitizer calls one of them in `__msan_init`, before its shadow memory exists: under gdb
-  the crash is in `__aarch64_swp1_acq`, called from `ReportFile::SetReportPath`. x86-64 has no
-  such helpers. The self-test can run on arm64 once the toolchain leaves them uninstrumented.
+  (`scripts/msan-selftest.sh`), on x86-64 and arm64 Linux. It reports nothing in the 1661 clean
+  cases and reports each of the 247 leaky twins, each checked in a window where a report must
+  come.
+- **MemorySanitizer on arm64 Linux needs libgcc.** Without it every program that MemorySanitizer
+  instruments crashes before `main` there, an empty one too (rustc 1.102.0-nightly of 10 December
+  2026 on GitHub's arm64 runner, rust-lang/rust#166163). The standard library rebuilt for it
+  (`-Zbuild-std`) instruments the helpers of `compiler_builtins` that atomic operations call on
+  AArch64 Linux, and the runtime of MemorySanitizer calls one of them in `__msan_init`, before its
+  shadow memory exists: under gdb the crash is in `__aarch64_swp1_acq`, called from
+  `ReportFile::SetReportPath`. x86-64 has no such helpers. So the script links libgcc whole on
+  arm64, and the program runs on libgcc's helpers, which are not instrumented. That would hide only
+  a secret that passes through an atomic operation, and none in the self-test does.
 
 ## Speculation barriers (`spec`)
 

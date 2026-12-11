@@ -12,6 +12,10 @@ of the maintainer's local time zone.
   written into the spare capacity and taken in with `set_len`, to fill a vector without writing it
   twice, as mayo of quadric does for the tables of `O` and `V`. A shorter length wipes the places
   of the values past it, as `truncate` does. Asked for by quadric.
+- CI runs the self-test of `ctgrind` under MemorySanitizer on arm64 Linux too. There
+  `scripts/msan-selftest.sh` links libgcc whole, since with `-Zbuild-std` the toolchain
+  instruments the atomic helpers of `compiler_builtins` and every instrumented program crashes in
+  `__msan_init` otherwise (rust-lang/rust#166163).
 
 ## [0.1.9] - 2026-12-11
 

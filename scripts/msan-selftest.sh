@@ -13,6 +13,18 @@ target="${1:-x86_64-unknown-linux-gnu}"
 export RUSTFLAGS="-Zsanitizer=memory -Zsanitizer-recover=memory \
 -Cllvm-args=-msan-eager-checks=0 -Cllvm-args=-msan-check-access-address=1 \
 --cfg side_channel_toolkit_msan"
+# On AArch64, -Zbuild-std instruments the helpers of compiler_builtins that atomic operations call,
+# and MemorySanitizer's runtime calls one of them before its shadow memory exists, so every program
+# crashes in __msan_init (rust-lang/rust#166163). With libgcc linked in whole, the program runs on
+# libgcc's helpers, which are not instrumented. That matters only for a secret that passes through
+# an atomic operation, and none in the self-test does.
+case "$target" in
+aarch64-*)
+    libgcc="$(cc -print-libgcc-file-name)" || exit 2
+    RUSTFLAGS="$RUSTFLAGS -Clink-arg=-Wl,--whole-archive -Clink-arg=$libgcc \
+-Clink-arg=-Wl,--no-whole-archive"
+    ;;
+esac
 cargo +nightly build -Zbuild-std --target "$target" --release --features subtle,ctutils \
     --example ctgrind_selftest || exit 2
 bin="target/$target/release/examples/ctgrind_selftest"
