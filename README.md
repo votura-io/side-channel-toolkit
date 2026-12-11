@@ -35,7 +35,7 @@ The crate is `no_std` and depends only on `zeroize` by default.
 
 ```toml
 [dependencies]
-side-channel-toolkit = "0.1.9"
+side-channel-toolkit = "0.1.10"
 ```
 
 ```rust
