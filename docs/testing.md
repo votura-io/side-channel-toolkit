@@ -184,8 +184,9 @@ weight among others. Shuffling is meant for processors without a cache, together
   request has just marked defined. This happens with Valgrind 3.24 and 3.27.1 alike. Whether QEMU
   or Memcheck on s390x is the cause needs real hardware to settle.
 - **MemorySanitizer.** The self-test also runs on nightly under MemorySanitizer
-  (`scripts/msan-selftest.sh`). It reports nothing in the 1661 clean cases and reports each of the
-  247 leaky twins, each checked in a window where a report must come.
+  (`scripts/msan-selftest.sh`), on x86-64 and arm64 Linux. It reports nothing in the 1661 clean
+  cases and reports each of the 247 leaky twins, each checked in a window where a report must
+  come.
 
 ## Speculation barriers (`spec`)
 

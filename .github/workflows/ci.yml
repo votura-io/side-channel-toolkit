@@ -322,16 +322,25 @@ jobs:
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
 
-  # The self-test under MemorySanitizer, on nightly (scripts/msan-selftest.sh).
+  # The self-test under MemorySanitizer, on nightly (scripts/msan-selftest.sh), on x86-64 and
+  # arm64 Linux.
   msan:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly
           components: rust-src
-      - run: scripts/msan-selftest.sh
+      - run: scripts/msan-selftest.sh ${{ matrix.target }}
 
   docs:
     runs-on: ubuntu-latest

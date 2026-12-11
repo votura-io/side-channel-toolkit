@@ -14,6 +14,12 @@ of the maintainer's time zone (US Pacific).
   fails with `Unsupported` on other Unix systems and has nothing to do on Windows.
 - `--seed N` for the timing self-test: every test draws its classes and inputs with that seed
   instead of one derived from its name.
+- CI runs the self-test of `ctgrind` under MemorySanitizer on arm64 Linux too, where it had not
+  run before.
+- `.github/workflows/release.yml`: a tag `vX.Y.Z` publishes that version to crates.io through
+  crates.io's trusted publishing, with no token stored in the repository, once it has checked
+  that the version in `Cargo.toml`, an entry of this changelog and a passing run of CI on a
+  commit of `main` agree with the tag.
 
 ### Changed
 

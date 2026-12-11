@@ -58,7 +58,8 @@
 //! addresses. It reports a secret that enters inline assembly at the assembly, whatever happens to
 //! the result, so in this build `ct` uses its portable back end, whose barriers are
 //! `core::hint::black_box`. The assembly back ends are checked by Memcheck and by `asmcheck`
-//! instead. `scripts/msan-selftest.sh` runs the self-test this way.
+//! instead. `scripts/msan-selftest.sh` runs the self-test this way, and CI runs it on x86-64 and
+//! arm64 Linux (`--target aarch64-unknown-linux-gnu`).
 //!
 //! # Marking the right bytes
 //!
