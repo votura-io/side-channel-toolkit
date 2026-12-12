@@ -29,6 +29,8 @@ pub trait Ring: Copy {
     fn mask_public(value: u64) -> Self;
     /// A fresh random word, from words of 64 random bits.
     fn mask_random(rng: &mut impl FnMut() -> u64) -> Self;
+    /// The word cut to 64 bits: a conversion and not an intermediate value.
+    fn mask_to_u64(self) -> u64;
 
     /// [`and`] of two maskings of two shares in assembly, where this crate has it for the type and
     /// the target, reading the shares where they are. `None` elsewhere.
@@ -52,6 +54,42 @@ pub trait Ring: Copy {
     /// [`arith_to_bool`] of two shares in assembly, likewise.
     #[inline(always)]
     fn mask_arith_to_bool2(_: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+        None
+    }
+}
+
+/// The operations of the gadgets modulo `q` on one share, a value in `0..q`. Every result is a new
+/// intermediate value.
+pub(crate) trait Zq: Copy {
+    /// The Boolean word that holds a value modulo `q`, in the conversions.
+    type Word: Ring;
+
+    /// Zero and one, constants and not intermediate values.
+    const ZQ_ZERO: Self;
+    const ZQ_ONE: Self;
+
+    fn zq_add(self, other: Self) -> Self;
+    fn zq_sub(self, other: Self) -> Self;
+    fn zq_mul(self, other: Self) -> Self;
+    /// A fresh random value, from words of 64 random bits.
+    fn zq_random(rng: &mut impl FnMut() -> u64) -> Self;
+    /// The value of a word that is 0 or 1: a conversion and not an intermediate value.
+    fn zq_from_bit<W: Ring>(bit: W) -> Self;
+    /// The value as a Boolean word: a conversion and not an intermediate value.
+    fn zq_to_word(self) -> Self::Word;
+    /// The modulus `q`.
+    fn zq_modulus() -> u64;
+
+    /// [`mul_mod`] of two maskings of two shares in assembly, where this crate has it for the
+    /// type and the target, reading the shares where they are. `None` elsewhere.
+    #[inline(always)]
+    fn zq_mul2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+        None
+    }
+
+    /// [`mod_to_bool`] of two shares in assembly, likewise.
+    #[inline(always)]
+    fn zq_to_bool2(_: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self::Word; 2]> {
         None
     }
 }
@@ -297,4 +335,158 @@ pub(crate) fn bool_to_arith<W: Ring, const N: usize>(
     let b = refresh_bool(&b, rng);
     out[0] = unmask_bool(&b);
     out
+}
+
+/// `x` in `N` shares modulo `q`: `N - 1` random values and `x` minus all of them.
+#[inline(always)]
+pub(crate) fn mask_mod<F: Zq, const N: usize>(x: F, rng: &mut impl FnMut() -> u64) -> [F; N] {
+    let mut s = [F::ZQ_ZERO; N];
+    let mut first = x;
+    for share in s.iter_mut().skip(1) {
+        *share = F::zq_random(rng);
+        first = first.zq_sub(*share);
+    }
+    s[0] = first;
+    s
+}
+
+/// The value of a masking modulo `q`: the sum of its shares.
+#[inline(always)]
+pub(crate) fn unmask_mod<F: Zq, const N: usize>(s: &[F; N]) -> F {
+    s[1..].iter().fold(s[0], |acc, &share| acc.zq_add(share))
+}
+
+/// New shares modulo `q` of the same value: a fresh random value added to one share and
+/// subtracted from the other of each pair, `N (N - 1) / 2` in all.
+#[inline(always)]
+pub(crate) fn refresh_mod<F: Zq, const N: usize>(
+    a: &[F; N],
+    rng: &mut impl FnMut() -> u64,
+) -> [F; N] {
+    let mut z = *a;
+    for i in 0..N {
+        for j in i + 1..N {
+            let r = F::zq_random(rng);
+            z[i] = z[i].zq_add(r);
+            z[j] = z[j].zq_sub(r);
+        }
+    }
+    z
+}
+
+/// The product of two maskings modulo `q` by the multiplication of Ishai, Sahai and Wagner, as
+/// [`and`] for Boolean shares: a fresh random value for each pair of shares, which the cross
+/// products take before they meet, `(r + a_i b_j) + a_j b_i` in that order.
+#[inline(always)]
+pub(crate) fn mul_mod<F: Zq, const N: usize>(
+    a: &[F; N],
+    b: &[F; N],
+    rng: &mut impl FnMut() -> u64,
+) -> [F; N] {
+    if N == 2 {
+        if let Some(z) = F::zq_mul2(a, b, rng) {
+            return core::array::from_fn(|i| z[i]);
+        }
+    }
+    let mut z: [F; N] = core::array::from_fn(|i| a[i].zq_mul(b[i]));
+    for i in 0..N {
+        for j in i + 1..N {
+            let r = F::zq_random(rng);
+            z[i] = z[i].zq_sub(r);
+            let cross = r.zq_add(a[i].zq_mul(b[j])).zq_add(a[j].zq_mul(b[i]));
+            z[j] = z[j].zq_add(cross);
+        }
+    }
+    z
+}
+
+/// Shares modulo `q` of a bit in `N` Boolean shares, each a word that is 0 or 1, one share at a
+/// time. With shares `a` of the bits up to `i - 1`, XORed, and a zero share at `i`, the shares
+/// up to `i` are refreshed, then each multiplied by `1 - 2 b_i`, and `b_i` added to the last:
+/// `B ^ b = b + (1 - 2 b) B` for bits. Without the refresh, the first product shows the first
+/// share with a sign that depends on the second, which the probing check finds.
+#[inline(always)]
+pub(crate) fn bit_to_mod<W: Ring, F: Zq, const N: usize>(
+    bits: &[W; N],
+    rng: &mut impl FnMut() -> u64,
+) -> [F; N] {
+    let mut a = [F::ZQ_ZERO; N];
+    a[0] = F::zq_from_bit(bits[0]);
+    for i in 1..N {
+        for j in 0..=i {
+            for k in j + 1..=i {
+                let r = F::zq_random(rng);
+                a[j] = a[j].zq_add(r);
+                a[k] = a[k].zq_sub(r);
+            }
+        }
+        let b = F::zq_from_bit(bits[i]);
+        let sign = F::ZQ_ONE.zq_sub(b.zq_add(b));
+        for share in a[..=i].iter_mut() {
+            *share = share.zq_mul(sign);
+        }
+        a[i] = a[i].zq_add(b);
+    }
+    a
+}
+
+/// Shares modulo `q` of the value of a Boolean masking, whatever its word: each bit converted by
+/// [`bit_to_mod`], from the highest, and the shares doubled before each next bit is added, so
+/// that the result is the value of the whole word modulo `q`.
+#[inline(always)]
+pub(crate) fn bool_to_mod<W: Ring, F: Zq, const N: usize>(
+    x: &[W; N],
+    rng: &mut impl FnMut() -> u64,
+) -> [F; N] {
+    let one = W::mask_public(1);
+    let top = W::mask_bits() - 1;
+    let bit = |j: u32| map(x, |s| s.mask_shr(j).mask_and(one));
+    let mut acc = bit_to_mod::<W, F, N>(&bit(top), rng);
+    for j in (0..top).rev() {
+        let next = bit_to_mod::<W, F, N>(&bit(j), rng);
+        acc = core::array::from_fn(|i| acc[i].zq_add(acc[i]).zq_add(next[i]));
+    }
+    acc
+}
+
+/// The sum modulo `q` of two Boolean maskings of values below `q`, where `q` is at most 2 to the
+/// number of bits minus 2: the sum `s` by [`add_bool`], then `t = s - q`, negative exactly where
+/// `s` is below `q`, and `s` there, else `t`, chosen by an AND with the sign of `t` spread over
+/// the word, refreshed, since it comes from the same shares as the other input of the AND.
+#[inline(always)]
+pub(crate) fn add_mod_bool<W: Ring, const N: usize>(
+    x: &[W; N],
+    y: &[W; N],
+    q: u64,
+    rng: &mut impl FnMut() -> u64,
+) -> [W; N] {
+    let s = add_bool(x, y, rng);
+    let mut minus_q = [W::MASK_ZERO; N];
+    minus_q[0] = W::mask_public(0u64.wrapping_sub(q));
+    let t = add_bool(&s, &minus_q, rng);
+    let top = W::mask_bits() - 1;
+    let negative = refresh_bool(&map(&t, |w| w.mask_shr(top).mask_neg()), rng);
+    let keep = and(&xor(&s, &t), &negative, rng);
+    xor(&t, &keep)
+}
+
+/// Boolean shares of the value of a masking modulo `q`: each share expanded into a Boolean
+/// masking of its own and added with [`add_mod_bool`].
+#[inline(always)]
+pub(crate) fn mod_to_bool<F: Zq, const N: usize>(
+    a: &[F; N],
+    rng: &mut impl FnMut() -> u64,
+) -> [F::Word; N] {
+    if N == 2 {
+        if let Some(z) = F::zq_to_bool2(a, rng) {
+            return core::array::from_fn(|i| z[i]);
+        }
+    }
+    let q = F::zq_modulus();
+    let mut b = expand(a[0].zq_to_word(), rng);
+    for &share in &a[1..] {
+        let y = expand(share.zq_to_word(), rng);
+        b = add_mod_bool(&b, &y, q, rng);
+    }
+    b
 }

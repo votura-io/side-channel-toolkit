@@ -63,18 +63,37 @@ guarantees from Apple.
   | addition of Boolean maskings | 1 (3-bit words), 2 (2-bit words) | every value |
   | arithmetic to Boolean, Boolean to arithmetic | 1 (3-bit words), 2 (2-bit words) | every value at order 1, sampled at order 2 |
   | AND of `a ^ b` and `a`, refreshed or not | 1, 2, 3 | every value |
+  | product modulo q | 1 (q = 2, 3, 5, 7, 11, 13), 2 (q = 3, 5) | every value |
+  | refresh modulo q | 2 (q = 5) | every value |
+  | a bit to shares modulo q | 1, 2 (q = 3, 5, 7, 13) | every value |
+  | Boolean to modulo q | 1 (q = 5, 7 on 3-bit words, 13 on 4-bit words), 2 (q = 3 on 2-bit words, 5 on 3-bit words) | every value, sampled at order 2 for q = 5 |
+  | modulo q to Boolean | 1 (q = 3 on 4-bit words, 5 on 5-bit words), 2 (q = 3) | sampled, 16,384 runs per secret at order 1 |
 
-  AND works bit by bit, each bit with random bits of its own, so 1-bit words settle it.
+  AND works bit by bit, each bit with random bits of its own, so 1-bit words settle it. Modulo q
+  the check enumerates each random value over its q values, and an operation records its sum,
+  difference or product before the reduction as well as its result, since every value that the
+  reduction of `src/mask/modular.rs` computes is a function of the one before it.
 - **Planted flaws.** The check must find four gadgets with a flaw: an AND that combines the cross
   products before adding the random word, one that reuses one random word for every pair, a
   gadget that unmasks and masks again, and a conversion without the refreshes, which leaks
-  already at order 1 with three shares.
+  already at order 1 with three shares. Modulo q it must find five more: a product whose cross
+  products meet before the random value (q = 5), one random value for every pair (q = 3, order
+  2), a gadget that unmasks and masks again, a conversion of a bit without its refreshes (orders 1
+  and 2), and a conversion to Boolean shares without the refreshes of the expanded shares, which
+  leaks at order 1 already (sampled).
 - **Results.** Every operation runs against plain integer arithmetic on random values, on every
-  word type and two to five shares.
+  word type and two to five shares, and modulo nine moduli from 2 to 2^30 - 35, among them
+  2^29 and the largest primes below 2^25 and 2^30, with two to five shares, and the conversion
+  from Boolean shares of every word type. The reduction of Barrett matches the remainder on every
+  input below 2^20 for five moduli, on every `u32` for 3329 and 8380417 (in a release build), and
+  on edges and random inputs for the rest.
 - **Memcheck and the assembly checker.** Like the primitives of `ct`, the gadgets must not branch
   on secrets or use them as addresses. The Valgrind self-test runs every gadget on shares and
   random words marked as secret, on every word type with two and three shares, and Memcheck must
-  report nothing, while a branch on a share must be reported. The assembly checker reads AND,
+  report nothing, while a branch on a share must be reported. It runs every gadget modulo 3329
+  and 8380417 with two and three shares and modulo 12289 with two too, and two twins modulo 3329,
+  a reduction that branches on a share and a load at an address made from one, must each be
+  reported, counted apart as the twins of the primitives are. The assembly checker reads AND,
   addition, refresh and both conversions on `u32` and `u64` with two and three shares, and must
   flag a branch on a share.
 
@@ -101,9 +120,41 @@ guarantees from Apple.
   register. The assembly takes the shares from memory and gives them back there, so no share
   sits in a register at the boundary, but the code that calls the gadgets moves shares too, and
   only a simulation of the whole computation says whether it keeps them apart.
+- **Modulo q, simulated.** The product, both conversions, the product with a public value, and a
+  chain of the operations on each share with a refresh, modulo 3329 with two shares, compiled for
+  the Cortex-M0 and run on the same interpreter, must compute the right values in 100 cases each
+  and leak in neither model:
+
+  | Modulo 3329, two shares | Hamming weight, largest \|t\| | Hamming distance, largest \|t\| |
+  |---|---|---|
+  | product | 2.48 | 2.74 |
+  | to Boolean shares | 3.33 | 2.95 |
+  | from Boolean shares of `u16` | 3.13 | 3.96 |
+  | product with a public value | 2.16 | 2.61 |
+  | sum, difference, negation, sum with a public value, refresh | 3.18 | 3.15 |
+  | unmasked product (the twin) | 1,862 | 1,862 |
+
+  At 200,000 runs a class. CI runs 5,000, with the same bound of 4.5.
+
+  In Rust they leaked transitions on the Cortex-M0 in three ways. The conversion to Boolean shares
+  copied the shares of the sum between its two additions through one register (`ldr r0, [sp,
+  #0xc4]`, then `ldr r0, [sp, #0xc0]`, |t| 319 at 50,000 runs a class). Every product into 64
+  bits is a call of `__aeabi_lmul` there, which keeps its first operand in a slot of its stack
+  frame, so the reductions of two shares wrote one over the other (|t| 100 in `from_shares`, 13
+  between the cross products of the product). And `from_shares`, inlined, reduced the shares into
+  a place of its own, from which the caller moved them through one register (|t| 159). The
+  conversion from Boolean shares, in Rust, put the products of the two shares of the top bit with
+  its sign into one register one after the other (`mov r4, r0` after each call), |t| 12 at
+  200,000 runs a class, which a test whose secrets stayed below 3329 had missed, since the top
+  bit of the word was then always zero. So on 32-bit Arm the product and both conversions of two
+  shares, and the operations on each share, the refresh and the reduction in `from_shares` for
+  any number, run in assembly (`src/mask/arm.rs`) with four products of 16-bit halves instead of
+  the call, and the functions that build a masking stay out of line, so that each writes its
+  result where the caller wants it.
 - **On every Cortex-M.** The bare-metal test under qemu-system runs AND, the addition and both
   conversions on 200 pairs against plain arithmetic on the Cortex-M0, M3, M4 and M33, the same
-  assembly in Thumb-1 and Thumb-2, and the tests run on A32 and Thumb-2 Linux under QEMU.
+  assembly in Thumb-1 and Thumb-2, and every operation modulo 3329 and 8380417 with two and three
+  shares on 100 pairs, and the tests run on A32 and Thumb-2 Linux under QEMU.
 
 Not covered: real hardware. A processor leaks more than these two models, through its pipeline,
 its buses and glitches, and only a measurement on a board says how much.

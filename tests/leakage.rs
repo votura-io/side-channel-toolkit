@@ -31,6 +31,18 @@ fn generator(seed: u64) -> impl FnMut() -> u32 {
     }
 }
 
+/// The random 32-bit words that the masking probes of embedded/leakage take, `WORDS` there.
+const WORDS: usize = 160;
+
+/// The modulus of the probes modulo q.
+const Q: u32 = 3329;
+
+/// Two shares modulo `Q` of `x`.
+fn modular_shares(x: u32, rng: &mut (impl FnMut() -> u32 + ?Sized)) -> [u32; 2] {
+    let r = rng() % Q;
+    [(x % Q + Q - r) % Q, r]
+}
+
 fn words(xs: &[u32]) -> Arg {
     Arg::Bytes(xs.iter().flat_map(|x| x.to_le_bytes()).collect())
 }
@@ -55,7 +67,7 @@ fn the_compiled_gadgets_compute_the_right_values() {
     let mut rng = generator(1);
     for _ in 0..200 {
         let (a, b) = (rng(), rng());
-        let r: Vec<u32> = (0..128).map(|_| rng()).collect();
+        let r: Vec<u32> = (0..WORDS).map(|_| rng()).collect();
         let args = [
             words(&shares(a, &mut rng)),
             words(&shares(b, &mut rng)),
@@ -91,12 +103,111 @@ fn the_compiled_gadgets_compute_the_right_values() {
     }
 }
 
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn the_compiled_gadgets_modulo_q_compute_the_right_values() {
+    let p = program();
+    let mut rng = generator(2);
+    for round in 0..100 {
+        let (a, b) = match round {
+            0 => (0, 0),
+            1 => (Q - 1, Q - 1),
+            _ => (rng() % Q, rng() % Q),
+        };
+        let r: Vec<u32> = (0..WORDS).map(|_| rng()).collect();
+        let run = p
+            .call(
+                "leak_mask_mod_mul_public_3329_2",
+                &[
+                    words(&modular_shares(a, &mut rng)),
+                    words(&[b]),
+                    words(&[0, 0]),
+                ],
+            )
+            .unwrap();
+        let out = u32s(&run.buffers[2]);
+        assert!(out.iter().all(|&s| s < Q));
+        assert_eq!((out[0] + out[1]) % Q, a * b % Q);
+        let run = p
+            .call(
+                "leak_mask_mod_linear_3329_2",
+                &[
+                    words(&modular_shares(a, &mut rng)),
+                    words(&modular_shares(b, &mut rng)),
+                    words(&r),
+                    words(&[0, 0]),
+                ],
+            )
+            .unwrap();
+        let out = u32s(&run.buffers[3]);
+        assert!(out.iter().all(|&s| s < Q));
+        assert_eq!((out[0] + out[1]) % Q, (2 * Q - a + 5) % Q);
+        let args = [
+            words(&modular_shares(a, &mut rng)),
+            words(&modular_shares(b, &mut rng)),
+            words(&r),
+            words(&[0, 0]),
+        ];
+        let run = p.call("leak_mask_mod_mul_3329_2", &args).unwrap();
+        let out = u32s(&run.buffers[3]);
+        assert!(out.iter().all(|&s| s < Q));
+        assert_eq!((out[0] + out[1]) % Q, a * b % Q);
+        let args = [
+            words(&modular_shares(a, &mut rng)),
+            words(&r),
+            words(&[0, 0]),
+        ];
+        let run = p.call("leak_mask_mod_to_boolean_3329_2", &args).unwrap();
+        let out = u32s(&run.buffers[2]);
+        assert_eq!(out[0] ^ out[1], a);
+        let x = rng() & 0xffff;
+        let args = [words(&shares(x, &mut rng)), words(&r), words(&[0, 0])];
+        let run = p.call("leak_mask_mod_from_boolean_3329_2", &args).unwrap();
+        let out = u32s(&run.buffers[2]);
+        assert!(out.iter().all(|&s| s < Q));
+        assert_eq!((out[0] + out[1]) % Q, (x & 0xffff) % Q);
+        let run = p
+            .call(
+                "leak_plain_mod_mul_3329",
+                &[words(&[a]), words(&[b]), words(&[0])],
+            )
+            .unwrap();
+        assert_eq!(u32s(&run.buffers[2])[0], a * b);
+    }
+}
+
 /// The arguments of a probe for the secrets `a` and `b`, in fresh shares, with fresh random words.
+/// The probes modulo q take the secrets modulo `Q`, and the conversion from Boolean shares their
+/// low 16 bits.
 fn arguments(function: &str, a: u32, b: u32, rng: &mut dyn FnMut() -> u32) -> Vec<Arg> {
-    let r: Vec<u32> = (0..128).map(|_| rng()).collect();
+    let r: Vec<u32> = (0..WORDS).map(|_| rng()).collect();
     let (ra, rb) = (rng(), rng());
     match function {
         "leak_plain_and_u32" => vec![words(&[a]), words(&[b]), words(&[0])],
+        "leak_plain_mod_mul_3329" => vec![words(&[a % Q]), words(&[b % Q]), words(&[0])],
+        "leak_mask_mod_mul_3329_2" => vec![
+            words(&modular_shares(a, &mut *rng)),
+            words(&modular_shares(b, &mut *rng)),
+            words(&r),
+            words(&[0, 0]),
+        ],
+        "leak_mask_mod_to_boolean_3329_2" => {
+            vec![
+                words(&modular_shares(a, &mut *rng)),
+                words(&r),
+                words(&[0, 0]),
+            ]
+        }
+        // The public value is the same in both classes: only secrets differ.
+        "leak_mask_mod_mul_public_3329_2" => vec![
+            words(&modular_shares(a, &mut *rng)),
+            words(&[1234]),
+            words(&[0, 0]),
+        ],
+        "leak_mask_mod_from_boolean_3329_2" => {
+            let (a, ra) = (a & 0xffff, ra & 0xffff);
+            vec![words(&[a ^ ra, ra]), words(&r), words(&[0, 0])]
+        }
         "leak_mask_to_arithmetic_u32_2" => vec![words(&[a ^ ra, ra]), words(&r), words(&[0, 0])],
         "leak_mask_to_boolean_u32_2" => {
             vec![words(&[a.wrapping_sub(ra), ra]), words(&r), words(&[0, 0])]
@@ -157,6 +268,39 @@ fn the_masked_gadgets_leak_no_hamming_weight_and_the_twin_does() {
     }
     let (t, _, _) = assess(&p, "leak_plain_and_u32", Model::Value, 5000);
     assert!(t > 100.0, "the unmasked twin must leak: |t| {t:.2}");
+}
+
+/// The masking modulo q compiled for the Cortex-M0, against its twin, the product in the clear:
+/// in the model of the values each instruction writes, and in that of the bits it flips. The
+/// product, both conversions, the product with a public value, the operations on each share and
+/// the reduction of the shares in `from_shares` run in assembly there (`mask::arm`): in Rust, the
+/// compiler moved both shares of a masking through one register, and `__aeabi_lmul` kept two
+/// shares in one slot of its stack frame (docs/testing.md). The secrets of the conversion from
+/// Boolean shares take all 16 bits: its leak in Rust showed only in the top one.
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn the_gadgets_modulo_q_leak_in_neither_model_and_the_twin_does() {
+    let p = program();
+    for model in [Model::Value, Model::Transition] {
+        for function in [
+            "leak_mask_mod_mul_3329_2",
+            "leak_mask_mod_to_boolean_3329_2",
+            "leak_mask_mod_from_boolean_3329_2",
+            "leak_mask_mod_mul_public_3329_2",
+            "leak_mask_mod_linear_3329_2",
+        ] {
+            let (t, address, _) = assess(&p, function, model, 5000);
+            assert!(
+                t < 4.5,
+                "{function} leaks in {model:?} at {address:#x}: |t| {t:.2}"
+            );
+        }
+        let (t, _, _) = assess(&p, "leak_plain_mod_mul_3329", model, 5000);
+        assert!(
+            t > 50.0,
+            "the unmasked twin must leak in {model:?}: |t| {t:.2}"
+        );
+    }
 }
 
 /// The masked gadgets on the bits that each write flips. On the Cortex-M0 they run in assembly
@@ -436,3 +580,4 @@ fn single_faults_make_the_plain_comparison_pass() {
         "no single fault makes the plain comparison pass: the campaign may not reach it"
     );
 }
+

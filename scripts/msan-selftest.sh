@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds the self-test of `ctgrind` for MemorySanitizer on a nightly compiler and checks that it
-# reports what it must: nothing in the cases `clean`, `declassify` and `ct-clean`, every case of
-# `branch`, `address`, `register` and `ct-leaky`, and the case `teeth`, a window that expects a
-# report around clean code, must end the program.
+# reports what it must: nothing in the cases `clean`, `declassify`, `ct-clean` and `mask-clean`,
+# every case of `branch`, `address`, `register`, `ct-leaky` and `mask-leaky`, and the case `teeth`,
+# a window that expects a report around clean code, must end the program.
 #
 #     scripts/msan-selftest.sh [TARGET]    # x86_64-unknown-linux-gnu by default
 #

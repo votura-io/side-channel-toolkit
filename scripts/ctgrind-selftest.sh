@@ -5,9 +5,10 @@
 # primitive of ct runs on secrets and Memcheck must report nothing. In ct-leaky, a leaky twin of
 # each primitive runs, and each must be reported, which the self-test checks itself by counting
 # Memcheck's errors around each case. In mask-clean every masking gadget runs on secret shares and
-# Memcheck must report nothing, and mask-leaky, a branch on a share, must be reported. Outside
-# Valgrind the self-test must refuse to run, so that a build without the client requests cannot
-# pass.
+# Memcheck must report nothing, and in mask-leaky three twins, a branch on a Boolean share and a
+# branch and a load at an address made from a share modulo q, must each be reported, counted as in
+# ct-leaky. Outside Valgrind the self-test must refuse to run, so that a build without the client
+# requests cannot pass.
 #
 # Usage: scripts/ctgrind-selftest.sh target/release/examples/ctgrind_selftest
 
@@ -54,18 +55,18 @@ for case in ct-clean mask-clean; do
         status=1
     fi
 done
-expect mask-leaky "Conditional jump or move depends on uninitialised value"
-
 # Memcheck's exit status says nothing here, since every twin causes errors: the self-test's own
 # status tells whether each one did.
-if valgrind --tool=memcheck --leak-check=no "$bin" ct-leaky >"$log" 2>&1; then
-    echo "ok: ct-leaky reports every twin: $(grep -E '^leaky:' "$log")"
-else
-    echo "FAIL: ct-leaky, a twin was not reported or the run failed"
-    grep -E '^(FAIL|leaky:)' "$log"
-    tail -n 20 "$log"
-    status=1
-fi
+for case in ct-leaky mask-leaky; do
+    if valgrind --tool=memcheck --leak-check=no "$bin" "$case" >"$log" 2>&1; then
+        echo "ok: $case reports every twin: $(grep -E '^leaky:' "$log")"
+    else
+        echo "FAIL: $case, a twin was not reported or the run failed"
+        grep -E '^(FAIL|leaky:)' "$log"
+        tail -n 20 "$log"
+        status=1
+    fi
+done
 
 if "$bin" clean >/dev/null 2>&1; then
     echo "FAIL: the self-test ran outside Valgrind"

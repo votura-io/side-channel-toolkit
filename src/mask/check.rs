@@ -14,17 +14,39 @@
 //! Every check of a gadget is matched by one of a gadget with a planted flaw, which must fail.
 //! [`check_draw`] checks the drawing of `shuffle` in the same way at order 1, its secrets the
 //! choices of the shuffle.
+//!
+//! The gadgets modulo `q` run on the same word, with a small `q`, at most 15. An operation modulo
+//! `q` records the sum, the difference or the product before its reduction as well as the result:
+//! every value that the reduction of [`super::modular`] computes is a function of the one before
+//! it, so a probe on any of them learns no more than one on that. A random value modulo `q` takes
+//! its `q` values in the enumeration, a random word its 2 to the width.
 
 extern crate std;
 
 use std::cell::{Cell, RefCell};
 use std::vec::Vec;
 
-use super::gadget::{self, Ring};
+use super::gadget::{self, Ring, Zq};
 
 std::thread_local! {
     static TRACE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static WIDTH: Cell<u32> = const { Cell::new(1) };
+    /// The modulus of the operations modulo `q`, 0 in a check without them.
+    static MODULUS: Cell<u8> = const { Cell::new(0) };
+    /// Whether the random word that a gadget draws now is for a value modulo `q`.
+    static DRAW_MODULAR: Cell<bool> = const { Cell::new(false) };
+}
+
+fn modulus() -> u8 {
+    let q = MODULUS.with(Cell::get);
+    assert!(q >= 2, "an operation modulo q in a check without a modulus");
+    q
+}
+
+/// Records a value as it is, which an operation modulo `q` computes.
+fn trace(value: u8) -> Probe {
+    TRACE.with(|t| t.borrow_mut().push(value));
+    Probe(value)
 }
 
 /// The most bits of randomness that the check enumerates. Beyond, it samples.
@@ -90,7 +112,51 @@ impl Ring for Probe {
         Probe(value as u8 & width_mask())
     }
     fn mask_random(rng: &mut impl FnMut() -> u64) -> Self {
+        DRAW_MODULAR.with(|d| d.set(false));
         record(rng() as u8)
+    }
+    fn mask_to_u64(self) -> u64 {
+        u64::from(self.0)
+    }
+}
+
+impl Zq for Probe {
+    type Word = Probe;
+
+    const ZQ_ZERO: Self = Probe(0);
+    const ZQ_ONE: Self = Probe(1);
+
+    fn zq_add(self, other: Self) -> Self {
+        let q = u16::from(modulus());
+        let sum = u16::from(self.0) + u16::from(other.0);
+        trace(sum as u8);
+        trace((sum % q) as u8)
+    }
+    /// The difference before its reduction is above `-q`: recorded plus `q`.
+    fn zq_sub(self, other: Self) -> Self {
+        let q = u16::from(modulus());
+        let shifted = u16::from(self.0) + q - u16::from(other.0);
+        trace(shifted as u8);
+        trace((shifted % q) as u8)
+    }
+    fn zq_mul(self, other: Self) -> Self {
+        let q = u16::from(modulus());
+        let product = u16::from(self.0) * u16::from(other.0);
+        trace(product as u8);
+        trace((product % q) as u8)
+    }
+    fn zq_random(rng: &mut impl FnMut() -> u64) -> Self {
+        DRAW_MODULAR.with(|d| d.set(true));
+        trace((rng() % u64::from(modulus())) as u8)
+    }
+    fn zq_from_bit<W: Ring>(bit: W) -> Self {
+        Probe(bit.mask_to_u64() as u8)
+    }
+    fn zq_to_word(self) -> Probe {
+        self
+    }
+    fn zq_modulus() -> u64 {
+        u64::from(modulus())
     }
 }
 
@@ -99,6 +165,8 @@ impl Ring for Probe {
 pub(super) enum Sharing {
     Boolean,
     Arithmetic,
+    /// Modulo `q`, with shares in `0..q`.
+    Modular,
 }
 
 impl Sharing {
@@ -107,23 +175,50 @@ impl Sharing {
         match self {
             Sharing::Boolean => shares.iter().fold(0, |acc, s| acc ^ s.0) & m,
             Sharing::Arithmetic => shares.iter().fold(0u8, |acc, s| acc.wrapping_add(s.0)) & m,
+            Sharing::Modular => {
+                let q = u16::from(modulus());
+                (shares
+                    .iter()
+                    .fold(0u16, |acc, s| (acc + u16::from(s.0)) % q)) as u8
+            }
         }
     }
 
-    /// Shares `secret` with the random words `r`, without recording: the inputs of a gadget are
-    /// given shared.
+    /// The number of values of a secret or of a share.
+    fn range(self) -> u64 {
+        match self {
+            Sharing::Boolean | Sharing::Arithmetic => 1 << WIDTH.with(Cell::get),
+            Sharing::Modular => u64::from(modulus()),
+        }
+    }
+
+    /// Shares `secret` with the random words `r`, each in the range, without recording: the
+    /// inputs of a gadget are given shared.
     fn share<const N: usize>(self, secret: u8, r: &[u8]) -> [Probe; N] {
         let m = width_mask();
         let mut shares = [Probe(0); N];
         let mut first = secret;
         for (share, &word) in shares[1..].iter_mut().zip(r) {
-            *share = Probe(word & m);
             first = match self {
-                Sharing::Boolean => first ^ share.0,
-                Sharing::Arithmetic => first.wrapping_sub(share.0),
+                Sharing::Boolean => {
+                    *share = Probe(word & m);
+                    first ^ share.0
+                }
+                Sharing::Arithmetic => {
+                    *share = Probe(word & m);
+                    first.wrapping_sub(share.0)
+                }
+                Sharing::Modular => {
+                    let q = modulus();
+                    *share = Probe(word % q);
+                    (first + q - share.0) % q
+                }
             };
         }
-        shares[0] = Probe(first & m);
+        shares[0] = Probe(match self {
+            Sharing::Modular => first,
+            _ => first & m,
+        });
         shares
     }
 }
@@ -196,16 +291,27 @@ fn run<const N: usize>(gadget: &Gadget<N>, secrets: &[u8], words: &[u8]) -> Vec<
     TRACE.with(|t| t.borrow().clone())
 }
 
-/// The number of random words that a run of the gadget draws.
-fn random_words<const N: usize>(gadget: &Gadget<N>) -> usize {
+/// The number of values of each random word of a run: the shares of the inputs first, then the
+/// draws of the gadget, a word or a value modulo `q` each.
+fn ranges<const N: usize>(gadget: &Gadget<N>) -> Vec<u64> {
+    let mut ranges: Vec<u64> = gadget
+        .inputs
+        .iter()
+        .flat_map(|sharing| std::iter::repeat_n(sharing.range(), N - 1))
+        .collect();
     let inputs = std::vec![[Probe(0); N]; gadget.inputs.len()];
-    let mut count = 0;
+    let mut draws = Vec::new();
     let mut rng = || {
-        count += 1;
+        draws.push(if DRAW_MODULAR.with(Cell::get) {
+            u64::from(modulus())
+        } else {
+            1 << WIDTH.with(Cell::get)
+        });
         0
     };
     (gadget.run)(&inputs, &mut rng);
-    count
+    ranges.extend(draws);
+    ranges
 }
 
 /// All sets of `t` indices below `n`, in order.
@@ -241,20 +347,33 @@ pub(super) fn check<const N: usize>(
     order: usize,
     samples: u64,
 ) -> Result<Outcome, Leak> {
-    assert!((1..=8).contains(&width) && order >= 1);
+    check_mod(gadget, width, 0, order, samples)
+}
+
+/// [`check`] for a gadget with operations modulo `q`, at most 15, so that a product of two values
+/// fits the 8 bits of a recorded value. Its Boolean words have `width` bits.
+pub(super) fn check_mod<const N: usize>(
+    gadget: &Gadget<N>,
+    width: u32,
+    q: u8,
+    order: usize,
+    samples: u64,
+) -> Result<Outcome, Leak> {
+    assert!((1..=8).contains(&width) && order >= 1 && q <= 15);
     WIDTH.with(|w| w.set(width));
-    let words = gadget.inputs.len() * (N - 1) + random_words(gadget);
-    let bits = width * words as u32;
-    let exhaustive = bits <= EXHAUSTIVE_BITS;
-    let runs = if exhaustive { 1u64 << bits } else { samples };
+    MODULUS.with(|m| m.set(q));
+    let ranges = ranges(gadget);
+    let total = ranges
+        .iter()
+        .try_fold(1u64, |acc, &r| acc.checked_mul(r))
+        .filter(|&t| t <= 1 << EXHAUSTIVE_BITS);
+    let exhaustive = total.is_some();
+    let runs = total.unwrap_or(samples);
 
     // Every value of the secrets, and for each, the recorded values of every run, by probe.
-    let secret_values: Vec<Vec<u8>> = (0..1u64 << (width * gadget.inputs.len() as u32))
-        .map(|s| {
-            (0..gadget.inputs.len())
-                .map(|i| ((s >> (width * i as u32)) as u8) & width_mask())
-                .collect()
-        })
+    let secret_ranges: Vec<u64> = gadget.inputs.iter().map(|s| s.range()).collect();
+    let secret_values: Vec<Vec<u8>> = (0..secret_ranges.iter().product::<u64>())
+        .map(|s| digits(s, &secret_ranges))
         .collect();
     let mut columns: Vec<Vec<Vec<u8>>> = Vec::with_capacity(secret_values.len());
     let mut probes = 0;
@@ -262,15 +381,14 @@ pub(super) fn check<const N: usize>(
         let mut state = 0x5eed_u64;
         let mut by_probe: Vec<Vec<u8>> = Vec::new();
         for r in 0..runs {
-            let words: Vec<u8> = (0..words)
-                .map(|i| {
-                    if exhaustive {
-                        ((r >> (width * i as u32)) as u8) & width_mask()
-                    } else {
-                        splitmix(&mut state) as u8 & width_mask()
-                    }
-                })
-                .collect();
+            let words: Vec<u8> = if exhaustive {
+                digits(r, &ranges)
+            } else {
+                ranges
+                    .iter()
+                    .map(|&range| (splitmix(&mut state) % range) as u8)
+                    .collect()
+            };
             let trace = run(gadget, secrets, &words);
             if by_probe.is_empty() {
                 probes = trace.len();
@@ -289,10 +407,19 @@ pub(super) fn check<const N: usize>(
         columns.push(by_probe);
     }
 
+    // The bits that every recorded value fits in.
+    let largest = columns
+        .iter()
+        .flatten()
+        .flatten()
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let bits = (u8::BITS - largest.leading_zeros()).max(1);
     match compare(
         &columns,
         &secret_values,
-        width,
+        bits,
         order,
         probes,
         runs,
@@ -305,6 +432,18 @@ pub(super) fn check<const N: usize>(
             exhaustive,
         }),
     }
+}
+
+/// The digits of `x` in the mixed radix of `ranges`, the first digit the least significant.
+fn digits(mut x: u64, ranges: &[u64]) -> Vec<u8> {
+    ranges
+        .iter()
+        .map(|&range| {
+            let digit = x % range;
+            x /= range;
+            digit as u8
+        })
+        .collect()
 }
 
 /// The first set of up to `order` probes whose values have a distribution that differs between
@@ -831,6 +970,293 @@ mod tests {
     #[ignore = "a release build: cargo test --release --lib mask -- --ignored"]
     fn conversion_without_refresh_leaks_at_order_2() {
         leaks(arith_to_bool_unrefreshed::<3>(), 2, 1 << 16);
+    }
+
+    const M1: &[Sharing] = &[Sharing::Modular];
+    const M2: &[Sharing] = &[Sharing::Modular, Sharing::Modular];
+
+    fn mul_mod<const N: usize>() -> Gadget<N> {
+        Gadget {
+            name: "mul modulo q",
+            inputs: M2,
+            output: Sharing::Modular,
+            run: |x, mut rng| gadget::mul_mod(&x[0], &x[1], &mut rng),
+            expect: |s, _| (u16::from(s[0]) * u16::from(s[1]) % u16::from(modulus())) as u8,
+        }
+    }
+
+    fn refresh_mod<const N: usize>() -> Gadget<N> {
+        Gadget {
+            name: "refresh modulo q",
+            inputs: M1,
+            output: Sharing::Modular,
+            run: |x, mut rng| gadget::refresh_mod(&x[0], &mut rng),
+            expect: |s, _| s[0],
+        }
+    }
+
+    /// The conversion of a bit, on Boolean words of one bit.
+    fn bit_to_mod<const N: usize>() -> Gadget<N> {
+        Gadget {
+            name: "bit_to_mod",
+            inputs: B1,
+            output: Sharing::Modular,
+            run: |x, mut rng| gadget::bit_to_mod::<Probe, Probe, N>(&x[0], &mut rng),
+            expect: |s, _| s[0],
+        }
+    }
+
+    fn bool_to_mod<const N: usize>() -> Gadget<N> {
+        Gadget {
+            name: "bool_to_mod",
+            inputs: B1,
+            output: Sharing::Modular,
+            run: |x, mut rng| gadget::bool_to_mod::<Probe, Probe, N>(&x[0], &mut rng),
+            expect: |s, _| s[0] % modulus(),
+        }
+    }
+
+    fn mod_to_bool<const N: usize>() -> Gadget<N> {
+        Gadget {
+            name: "mod_to_bool",
+            inputs: M1,
+            output: Boolean,
+            run: |x, mut rng| gadget::mod_to_bool(&x[0], &mut rng),
+            expect: |s, _| s[0],
+        }
+    }
+
+    /// The flaws modulo q. The cross products of a pair meet before the random value does.
+    fn mul_mod_unprotected_cross<const N: usize>() -> Gadget<N> {
+        Gadget {
+            name: "mul modulo q, cross products first",
+            inputs: M2,
+            output: Sharing::Modular,
+            run: |x, mut rng| {
+                let (a, b) = (&x[0], &x[1]);
+                let mut z: [Probe; N] = core::array::from_fn(|i| a[i].zq_mul(b[i]));
+                for i in 0..N {
+                    for j in i + 1..N {
+                        let r = Probe::zq_random(&mut rng);
+                        z[i] = z[i].zq_sub(r);
+                        let cross = a[i].zq_mul(b[j]).zq_add(a[j].zq_mul(b[i])).zq_add(r);
+                        z[j] = z[j].zq_add(cross);
+                    }
+                }
+                z
+            },
+            expect: |s, _| (u16::from(s[0]) * u16::from(s[1]) % u16::from(modulus())) as u8,
+        }
+    }
+
+    /// One random value for every pair.
+    fn mul_mod_one_random<const N: usize>() -> Gadget<N> {
+        Gadget {
+            name: "mul modulo q, one random value",
+            inputs: M2,
+            output: Sharing::Modular,
+            run: |x, mut rng| {
+                let (a, b) = (&x[0], &x[1]);
+                let r = Probe::zq_random(&mut rng);
+                let mut z: [Probe; N] = core::array::from_fn(|i| a[i].zq_mul(b[i]));
+                for i in 0..N {
+                    for j in i + 1..N {
+                        z[i] = z[i].zq_sub(r);
+                        let cross = r.zq_add(a[i].zq_mul(b[j])).zq_add(a[j].zq_mul(b[i]));
+                        z[j] = z[j].zq_add(cross);
+                    }
+                }
+                z
+            },
+            expect: |s, _| (u16::from(s[0]) * u16::from(s[1]) % u16::from(modulus())) as u8,
+        }
+    }
+
+    /// The conversion of a bit without the refreshes.
+    fn bit_to_mod_unrefreshed<const N: usize>() -> Gadget<N> {
+        Gadget {
+            name: "bit_to_mod without refresh",
+            inputs: B1,
+            output: Sharing::Modular,
+            run: |x, _| {
+                let bits = &x[0];
+                let mut a = [Probe::ZQ_ZERO; N];
+                a[0] = Probe::zq_from_bit(bits[0]);
+                for i in 1..N {
+                    let b = Probe::zq_from_bit(bits[i]);
+                    let sign = Probe::ZQ_ONE.zq_sub(b.zq_add(b));
+                    for share in a[..=i].iter_mut() {
+                        *share = share.zq_mul(sign);
+                    }
+                    a[i] = a[i].zq_add(b);
+                }
+                a
+            },
+            expect: |s, _| s[0],
+        }
+    }
+
+    /// The value in the clear, then masked again.
+    fn remask_mod<const N: usize>() -> Gadget<N> {
+        Gadget {
+            name: "unmask and mask again modulo q",
+            inputs: M1,
+            output: Sharing::Modular,
+            run: |x, mut rng| gadget::mask_mod(gadget::unmask_mod(&x[0]), &mut rng),
+            expect: |s, _| s[0],
+        }
+    }
+
+    /// The shares modulo q expanded into Boolean maskings without a refresh.
+    fn mod_to_bool_unrefreshed<const N: usize>() -> Gadget<N> {
+        Gadget {
+            name: "mod_to_bool without refresh",
+            inputs: M1,
+            output: Boolean,
+            run: |x, mut rng| {
+                let plain = |v: Probe| {
+                    let mut s = [Probe::MASK_ZERO; N];
+                    s[0] = v;
+                    s
+                };
+                let q = Probe::zq_modulus();
+                let mut b = plain(x[0][0]);
+                for &share in &x[0][1..] {
+                    b = gadget::add_mod_bool(&b, &plain(share), q, &mut rng);
+                }
+                b
+            },
+            expect: |s, _| s[0],
+        }
+    }
+
+    fn secure_mod<const N: usize>(gadget: Gadget<N>, width: u32, q: u8, samples: u64) -> Outcome {
+        match check_mod(&gadget, width, q, N - 1, samples) {
+            Ok(outcome) => {
+                std::eprintln!(
+                    "secure: {}, {N} shares, q = {q}, words of {width} bits: {} values, {} runs per secret, {}",
+                    gadget.name,
+                    outcome.probes,
+                    outcome.runs,
+                    if outcome.exhaustive {
+                        "every value of the randomness"
+                    } else {
+                        "sampled"
+                    },
+                );
+                outcome
+            }
+            Err(leak) => panic!(
+                "{} leaks at order {} modulo {q}: {leak:?}",
+                gadget.name,
+                N - 1
+            ),
+        }
+    }
+
+    fn leaks_mod<const N: usize>(gadget: Gadget<N>, width: u32, q: u8, samples: u64) -> Leak {
+        match check_mod(&gadget, width, q, N - 1, samples) {
+            Ok(outcome) => panic!(
+                "{} passes modulo {q}, but has a flaw: {outcome:?}",
+                gadget.name
+            ),
+            Err(leak) => {
+                std::eprintln!(
+                    "leaks: {}, {N} shares, q = {q}: values {:?} differ between secrets {:?} and {:?}, {}",
+                    gadget.name,
+                    leak.probes,
+                    leak.secrets.0,
+                    leak.secrets.1,
+                    if leak.exhaustive {
+                        "exactly"
+                    } else {
+                        "sampled"
+                    },
+                );
+                leak
+            }
+        }
+    }
+
+    #[test]
+    fn mul_mod_is_probing_secure_at_order_1() {
+        for q in [2, 3, 5, 7, 11, 13] {
+            assert!(secure_mod(mul_mod::<2>(), 8, q, 0).exhaustive);
+        }
+    }
+
+    #[test]
+    fn mul_mod_is_probing_secure_at_order_2() {
+        assert!(secure_mod(mul_mod::<3>(), 8, 3, 0).exhaustive);
+    }
+
+    #[test]
+    fn mul_mod_with_a_flaw_leaks() {
+        assert!(leaks_mod(mul_mod_unprotected_cross::<2>(), 8, 5, 0).exhaustive);
+        assert!(leaks_mod(mul_mod_one_random::<3>(), 8, 3, 0).exhaustive);
+        assert!(leaks_mod(remask_mod::<3>(), 8, 5, 0).exhaustive);
+    }
+
+    #[test]
+    fn refresh_mod_is_probing_secure() {
+        assert!(secure_mod(refresh_mod::<3>(), 8, 5, 0).exhaustive);
+    }
+
+    #[test]
+    fn bit_to_mod_is_probing_secure() {
+        for q in [3, 5, 7, 13] {
+            assert!(secure_mod(bit_to_mod::<2>(), 1, q, 0).exhaustive);
+            assert!(secure_mod(bit_to_mod::<3>(), 1, q, 0).exhaustive);
+        }
+    }
+
+    #[test]
+    fn bit_to_mod_without_refresh_leaks() {
+        assert!(leaks_mod(bit_to_mod_unrefreshed::<2>(), 1, 5, 0).exhaustive);
+        assert!(leaks_mod(bit_to_mod_unrefreshed::<3>(), 1, 5, 0).exhaustive);
+    }
+
+    #[test]
+    fn bool_to_mod_is_probing_secure_at_order_1() {
+        assert!(secure_mod(bool_to_mod::<2>(), 3, 5, 0).exhaustive);
+        assert!(secure_mod(bool_to_mod::<2>(), 3, 7, 0).exhaustive);
+    }
+
+    #[test]
+    #[ignore = "a release build: cargo test --release --lib mask -- --ignored"]
+    fn bool_to_mod_is_probing_secure_at_order_1_on_wider_words() {
+        assert!(secure_mod(bool_to_mod::<2>(), 4, 13, 0).exhaustive);
+    }
+
+    #[test]
+    fn mod_to_bool_is_probing_secure_at_order_1() {
+        secure_mod(mod_to_bool::<2>(), 4, 3, 1 << 14);
+        secure_mod(mod_to_bool::<2>(), 5, 5, 1 << 14);
+    }
+
+    #[test]
+    fn mod_to_bool_without_refresh_leaks() {
+        leaks_mod(mod_to_bool_unrefreshed::<2>(), 4, 3, 1 << 14);
+    }
+
+    #[test]
+    #[ignore = "a release build: cargo test --release --lib mask -- --ignored"]
+    fn mul_mod_is_probing_secure_at_order_2_for_larger_moduli() {
+        assert!(secure_mod(mul_mod::<3>(), 8, 5, 0).exhaustive);
+    }
+
+    #[test]
+    #[ignore = "a release build: cargo test --release --lib mask -- --ignored"]
+    fn conversions_modulo_q_are_probing_secure_at_order_2() {
+        assert!(secure_mod(bool_to_mod::<3>(), 2, 3, 0).exhaustive);
+        secure_mod(bool_to_mod::<3>(), 3, 5, 1 << 16);
+        secure_mod(mod_to_bool::<3>(), 4, 3, 1 << 16);
+    }
+
+    #[test]
+    #[ignore = "a release build: cargo test --release --lib mask -- --ignored"]
+    fn mod_to_bool_without_refresh_leaks_at_order_2() {
+        leaks_mod(mod_to_bool_unrefreshed::<3>(), 4, 3, 1 << 16);
     }
 
     /// AND on two maskings computed from the same one: secure in the probing model at these

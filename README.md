@@ -19,7 +19,7 @@ crate gives you building blocks that avoid these leaks, and tools that check for
 | [`ct`] | Constant-time selection, comparison, swap and table lookup |
 | [`dit`] | Arm's data-independent timing (DIT) for the length of a computation |
 | [`fault`] | A comparison that a single injected fault cannot turn into a pass |
-| [`mask`] | Boolean and arithmetic masking of any order, against power and electromagnetic analysis |
+| [`mask`] | Boolean and arithmetic masking of any order, modulo 2^k and modulo a prime for lattice schemes, against power and electromagnetic analysis |
 | [`ctgrind`] | Marks secrets for a constant-time check under Valgrind or MemorySanitizer |
 | [`shuffle`] | A random order for independent operations, drawn masked |
 | [`spec`] | A speculation barrier and an index clamped without a branch (Spectre v1) |
@@ -133,7 +133,7 @@ Each module's documentation says what its check finds and what it cannot see.
 | `wipe::stack_depth` | x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x |
 | `wipe::Locked` | Unix and Windows |
 | `ct-asmcheck` reads | x86-64 and AArch64 in ELF and Mach-O, 32-bit Arm (A32, Thumb) and RISC-V in ELF |
-| `mask` gadgets and the `shuffle` drawing in assembly | 32-bit Arm, two shares. Rust elsewhere |
+| `mask` gadgets and the `shuffle` drawing in assembly | 32-bit Arm, two shares, and modulo a prime also the operations on each share. Rust elsewhere |
 | `leakage` simulates | Cortex-M0 (ARMv6-M) programs |
 
 ## How it is tested
@@ -143,9 +143,10 @@ arm64 Linux and with the assembly checker on Linux and macOS, and times a select
 the timing self-test on all three systems. Each check also runs code with a planted leak that it
 must catch, so a check that stopped working fails the build. The tests also run under QEMU on
 five microcontrollers and on 32-bit Arm, RISC-V 64, PowerPC 64 and s390x Linux, and natively on
-32-bit x86. The masking gadgets also pass a probing check on every value of their randomness,
-the drawing of a shuffle one on a sample of it, and both a simulation of their compiled Cortex-M0
-code. The comparison of `fault` passes a campaign of every single fault in its compiled code.
+32-bit x86. The masking gadgets, modulo 2^k and modulo a prime, also pass a probing check on
+every value of their randomness or a sample of it, as does the drawing of a shuffle, and both a
+simulation of their compiled Cortex-M0 code. The comparison of `fault` passes a campaign of every
+single fault in its compiled code.
 
 Nothing has run on a real microcontroller or RISC-V processor yet. See
 [`docs/testing.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/docs/testing.md)

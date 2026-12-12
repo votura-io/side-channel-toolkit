@@ -42,7 +42,7 @@ fn main() {
         "ct-clean" => ct_cases::run(true),
         "ct-leaky" => ct_cases::run(false),
         "mask-clean" => mask_cases::clean(),
-        "mask-leaky" => expect_report("mask-leaky", mask_cases::leaky),
+        "mask-leaky" => mask_cases::leaky(),
         "teeth" if ctgrind::MSAN => expect_report("teeth: clean code", || clean(&key)),
         _ => {
             eprintln!(

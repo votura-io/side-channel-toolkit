@@ -19,7 +19,7 @@ use core::fmt::{self, Write};
 use side_channel_toolkit::{
     ct::{self, Mask},
     fault,
-    mask::{Arithmetic, Boolean},
+    mask::{Arithmetic, Boolean, Modular},
     shuffle::Permutation,
     spec, wipe,
 };
@@ -602,6 +602,56 @@ fn masking(rng: &mut Rng) {
     ));
 }
 
+/// The masking modulo `Q` with `N` shares, in assembly on Cortex-M with two shares and for the
+/// operations on each share, against plain arithmetic modulo `Q`.
+fn modular<const Q: u32, const N: usize>(rng: &mut Rng) {
+    let mut words = || rng.next();
+    let q = u64::from(Q);
+    for round in 0..100 {
+        let (a, b) = match round {
+            0 => (0, Q - 1),
+            _ => (words() as u32, words() as u32),
+        };
+        let (x, y) = (u64::from(a) % q, u64::from(b) % q);
+        let r = |v: u64| (v % q) as u32;
+        let ma = Modular::<Q, N>::mask(a, &mut words);
+        let mb = Modular::<Q, N>::from_shares(*Modular::<Q, N>::mask(b, &mut words).shares());
+        assert_eq!(ma.unmask(), r(x), "mask");
+        assert_eq!(ma.mul(&mb, &mut words).unmask(), r(x * y), "mul");
+        assert_eq!(ma.mul_public(b).unmask(), r(x * y), "mul_public");
+        assert_eq!(ma.add(&mb).unmask(), r(x + y), "add");
+        assert_eq!(ma.sub(&mb).unmask(), r(x + q - y), "sub");
+        assert_eq!(ma.neg().unmask(), r(q - x), "neg");
+        assert_eq!(ma.add_public(b).unmask(), r(x + y), "add_public");
+        assert_eq!(ma.refresh(&mut words).unmask(), r(x), "refresh");
+        let boolean = ma.to_boolean(&mut words);
+        assert_eq!(u64::from(boolean.unmask()), x, "to_boolean");
+        assert_eq!(
+            boolean.to_modular::<Q>(&mut words).unmask(),
+            r(x),
+            "to_modular"
+        );
+        let shares = core::array::from_fn(|_| words() as u32);
+        let sum = shares.iter().map(|&s| u64::from(s) % q).sum::<u64>();
+        assert_eq!(
+            Modular::<Q, N>::from_shares(shares).unmask(),
+            r(sum),
+            "from_shares"
+        );
+    }
+}
+
+/// The masking modulo ML-KEM's and ML-DSA's moduli, with two and three shares.
+fn masking_modular(rng: &mut Rng) {
+    modular::<3329, 2>(rng);
+    modular::<3329, 3>(rng);
+    modular::<8380417, 2>(rng);
+    modular::<8380417, 3>(rng);
+    print(format_args!(
+        "masking modulo q: every operation on 100 pairs, modulo 3329 and 8380417, 2 and 3 shares\n"
+    ));
+}
+
 /// The masked drawing of a shuffle of 16, in assembly on 32-bit Arm and in Rust elsewhere, against
 /// the shuffle of Fisher and Yates in the clear on the choices that its first 30 random words make.
 fn shuffling(rng: &mut Rng) {
@@ -668,6 +718,7 @@ extern "C" fn main() -> ! {
     spec_index();
     stack();
     masking(&mut rng);
+    masking_modular(&mut rng);
     shuffling(&mut rng);
     #[cfg(target_arch = "riscv32")]
     instruction_counts(&mut rng);

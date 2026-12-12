@@ -1,7 +1,7 @@
 //! The masked operations against plain arithmetic, on every word type and two to five shares,
-//! for random secrets. The probing check of the gadgets is in `src/mask/check.rs`.
+//! and modulo several moduli, for random secrets. The probing check of the gadgets is in `src/mask/check.rs`.
 
-use side_channel_toolkit::mask::{Arithmetic, Boolean, Word};
+use side_channel_toolkit::mask::{Arithmetic, Boolean, Modular, Word};
 
 /// A generator for the tests, splitmix64.
 fn generator(seed: u64) -> impl FnMut() -> u64 {
@@ -148,4 +148,120 @@ fn debug_hides_the_shares() {
     assert_eq!(format!("{m:?}"), "Boolean masking in 3 shares");
     let a = Arithmetic::<u32, 2>::mask(7, &mut rng);
     assert_eq!(format!("{a:?}"), "arithmetic masking in 2 shares");
+}
+
+/// The operations modulo `Q` against plain arithmetic modulo `Q`, with secrets and public values
+/// from the whole of `u32`, which the masking takes modulo `Q`, and the edges of `0..Q`.
+fn modular_operations<const Q: u32, const N: usize>() {
+    let mut rng = generator(u64::from(Q) * 31 + N as u64);
+    let q = u64::from(Q);
+    let modq = |x: u64| (x % q) as u32;
+    for round in 0..200 {
+        let (a, b) = match round {
+            0 => (0, 0),
+            1 => (Q - 1, Q - 1),
+            2 => (Q, u32::MAX),
+            _ => (rng() as u32, rng() as u32),
+        };
+        let (x, y) = (u64::from(a) % q, u64::from(b) % q);
+        let ma = Modular::<Q, N>::mask(a, &mut rng);
+        let mb = Modular::<Q, N>::mask(b, &mut rng);
+        assert!(ma.shares().iter().all(|&s| s < Q));
+        assert_eq!(ma.unmask(), modq(x));
+        assert_eq!(ma.add(&mb).unmask(), modq(x + y));
+        assert_eq!(ma.sub(&mb).unmask(), modq(x + q - y));
+        assert_eq!(ma.neg().unmask(), modq(q - x));
+        assert_eq!(ma.add_public(b).unmask(), modq(x + y));
+        assert_eq!(ma.mul_public(b).unmask(), modq(x * y));
+        assert_eq!(ma.mul(&mb, &mut rng).unmask(), modq(x * y));
+        assert_eq!(ma.refresh(&mut rng).unmask(), modq(x));
+        let boolean = ma.to_boolean(&mut rng);
+        assert_eq!(boolean.unmask(), modq(x));
+        assert_eq!(boolean.to_modular::<Q>(&mut rng).unmask(), modq(x));
+        assert_eq!(Modular::<Q, N>::from_shares(*ma.shares()).unmask(), modq(x));
+        // Shares from elsewhere, each taken modulo Q.
+        let raw: [u32; N] = core::array::from_fn(|_| rng() as u32);
+        let sum = raw.iter().map(|&s| u64::from(s) % q).sum::<u64>();
+        let from = Modular::<Q, N>::from_shares(raw);
+        assert!(from.shares().iter().all(|&s| s < Q));
+        assert_eq!(from.unmask(), modq(sum));
+    }
+}
+
+/// Boolean maskings of every word type to shares modulo `Q`: the value of the whole word modulo
+/// `Q`.
+fn boolean_to_modular<const Q: u32, const N: usize>() {
+    let mut rng = generator(u64::from(Q) * 17 + N as u64);
+    let q = u128::from(Q);
+    for _ in 0..50 {
+        let w = rng();
+        assert_eq!(
+            Boolean::<u8, N>::mask(w as u8, &mut rng)
+                .to_modular::<Q>(&mut rng)
+                .unmask(),
+            (u128::from(w as u8) % q) as u32
+        );
+        assert_eq!(
+            Boolean::<u16, N>::mask(w as u16, &mut rng)
+                .to_modular::<Q>(&mut rng)
+                .unmask(),
+            (u128::from(w as u16) % q) as u32
+        );
+        assert_eq!(
+            Boolean::<u32, N>::mask(w as u32, &mut rng)
+                .to_modular::<Q>(&mut rng)
+                .unmask(),
+            (u128::from(w as u32) % q) as u32
+        );
+        assert_eq!(
+            Boolean::<u64, N>::mask(w, &mut rng)
+                .to_modular::<Q>(&mut rng)
+                .unmask(),
+            (u128::from(w) % q) as u32
+        );
+        let wide = (u128::from(w) << 64) | u128::from(rng());
+        assert_eq!(
+            Boolean::<u128, N>::mask(wide, &mut rng)
+                .to_modular::<Q>(&mut rng)
+                .unmask(),
+            (wide % q) as u32
+        );
+    }
+}
+
+macro_rules! for_each_modulus {
+    ($check:ident) => {
+        $check::<2, 2>();
+        $check::<3, 3>();
+        $check::<3329, 2>();
+        $check::<3329, 3>();
+        $check::<7681, 4>();
+        $check::<12289, 2>();
+        $check::<8380417, 2>();
+        $check::<8380417, 5>();
+        $check::<{ (1 << 25) - 39 }, 3>();
+        $check::<{ 1 << 29 }, 2>();
+        $check::<{ (1 << 30) - 35 }, 2>();
+        $check::<{ (1 << 30) - 35 }, 3>();
+    };
+}
+
+#[test]
+fn modular_operations_match_plain_ones() {
+    for_each_modulus!(modular_operations);
+}
+
+#[test]
+fn boolean_maskings_convert_to_modular_ones() {
+    for_each_modulus!(boolean_to_modular);
+}
+
+#[test]
+fn modular_masking_draws_fresh_shares_and_hides_them() {
+    let mut rng = generator(9);
+    let first = Modular::<3329, 3>::mask(1234, &mut rng);
+    let second = Modular::<3329, 3>::mask(1234, &mut rng);
+    assert_ne!(first.shares(), second.shares());
+    assert_ne!(first.refresh(&mut rng).shares(), first.shares());
+    assert_eq!(format!("{first:?}"), "masking modulo 3329 in 3 shares");
 }

@@ -8,7 +8,7 @@
 use side_channel_toolkit::{
     ct::Mask,
     fault,
-    mask::{Arithmetic, Boolean},
+    mask::{Arithmetic, Boolean, Modular},
     shuffle::Permutation,
 };
 
@@ -23,10 +23,11 @@ pub extern "C" fn leakage_entry() -> ! {
     loop {}
 }
 
-/// The random words a probe gets: enough for the largest, a conversion of 32-bit words, which
-/// draws 34. Each is used once: a probe that ran out would panic, which ends the simulation as an
-/// error, rather than reuse one, which would leak.
-const WORDS: usize = 128;
+/// The random 32-bit words a probe gets, two for each 64-bit word it draws: enough for the
+/// largest, the conversion of a masking modulo 3329 to Boolean shares, which draws 66. Each is
+/// used once: a probe that ran out would panic, which ends the simulation as an error, rather
+/// than reuse one, which would leak.
+const WORDS: usize = 160;
 
 /// Random 64-bit words from `r`, in turn.
 fn words(r: &[u32; WORDS]) -> impl FnMut() -> u64 + '_ {
@@ -40,7 +41,12 @@ fn words(r: &[u32; WORDS]) -> impl FnMut() -> u64 + '_ {
 
 /// The AND of two secrets in two shares each.
 #[unsafe(no_mangle)]
-pub extern "C" fn leak_mask_and_u32_2(a: &[u32; 2], b: &[u32; 2], r: &[u32; WORDS], out: &mut [u32; 2]) {
+pub extern "C" fn leak_mask_and_u32_2(
+    a: &[u32; 2],
+    b: &[u32; 2],
+    r: &[u32; WORDS],
+    out: &mut [u32; 2],
+) {
     let (a, b) = (Boolean::from_shares(*a), Boolean::from_shares(*b));
     *out = *a.and(&b, &mut words(r)).shares();
 }
@@ -53,21 +59,102 @@ pub extern "C" fn leak_plain_and_u32(a: &u32, b: &u32, out: &mut u32) {
 
 /// The sum of two secrets in two Boolean shares each.
 #[unsafe(no_mangle)]
-pub extern "C" fn leak_mask_add_u32_2(a: &[u32; 2], b: &[u32; 2], r: &[u32; WORDS], out: &mut [u32; 2]) {
+pub extern "C" fn leak_mask_add_u32_2(
+    a: &[u32; 2],
+    b: &[u32; 2],
+    r: &[u32; WORDS],
+    out: &mut [u32; 2],
+) {
     let (a, b) = (Boolean::from_shares(*a), Boolean::from_shares(*b));
     *out = *a.add(&b, &mut words(r)).shares();
 }
 
 /// The conversion of a secret in two Boolean shares to arithmetic ones.
 #[unsafe(no_mangle)]
-pub extern "C" fn leak_mask_to_arithmetic_u32_2(a: &[u32; 2], r: &[u32; WORDS], out: &mut [u32; 2]) {
-    *out = *Boolean::from_shares(*a).to_arithmetic(&mut words(r)).shares();
+pub extern "C" fn leak_mask_to_arithmetic_u32_2(
+    a: &[u32; 2],
+    r: &[u32; WORDS],
+    out: &mut [u32; 2],
+) {
+    *out = *Boolean::from_shares(*a)
+        .to_arithmetic(&mut words(r))
+        .shares();
 }
 
 /// The conversion of a secret in two arithmetic shares to Boolean ones.
 #[unsafe(no_mangle)]
 pub extern "C" fn leak_mask_to_boolean_u32_2(a: &[u32; 2], r: &[u32; WORDS], out: &mut [u32; 2]) {
-    *out = *Arithmetic::from_shares(*a).to_boolean(&mut words(r)).shares();
+    *out = *Arithmetic::from_shares(*a)
+        .to_boolean(&mut words(r))
+        .shares();
+}
+
+/// The product of two secrets modulo 3329 in two shares each.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_mod_mul_3329_2(
+    a: &[u32; 2],
+    b: &[u32; 2],
+    r: &[u32; WORDS],
+    out: &mut [u32; 2],
+) {
+    let a = Modular::<3329, 2>::from_shares(*a);
+    let b = Modular::<3329, 2>::from_shares(*b);
+    *out = *a.mul(&b, &mut words(r)).shares();
+}
+
+/// The conversion of a secret modulo 3329 in two shares to Boolean ones.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_mod_to_boolean_3329_2(
+    a: &[u32; 2],
+    r: &[u32; WORDS],
+    out: &mut [u32; 2],
+) {
+    *out = *Modular::<3329, 2>::from_shares(*a)
+        .to_boolean(&mut words(r))
+        .shares();
+}
+
+/// The conversion of a secret in two Boolean shares of 16 bits to shares modulo 3329.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_mod_from_boolean_3329_2(
+    a: &[u32; 2],
+    r: &[u32; WORDS],
+    out: &mut [u32; 2],
+) {
+    let b = Boolean::<u16, 2>::from_shares([a[0] as u16, a[1] as u16]);
+    *out = *b.to_modular::<3329>(&mut words(r)).shares();
+}
+
+/// The product of a secret modulo 3329 in two shares with a public value.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_mod_mul_public_3329_2(a: &[u32; 2], c: &u32, out: &mut [u32; 2]) {
+    let a = Modular::<3329, 2>::from_shares(*a);
+    *out = *a.mul_public(*c).shares();
+}
+
+/// The operations on each share modulo 3329, in a chain, and a refresh.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_mod_linear_3329_2(
+    a: &[u32; 2],
+    b: &[u32; 2],
+    r: &[u32; WORDS],
+    out: &mut [u32; 2],
+) {
+    let a = Modular::<3329, 2>::from_shares(*a);
+    let b = Modular::<3329, 2>::from_shares(*b);
+    *out = *a
+        .add(&b)
+        .sub(&b)
+        .neg()
+        .add_public(5)
+        .refresh(&mut words(r))
+        .shares();
+}
+
+/// The product of the same secrets in the clear, before its reduction: the twin that leaks.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_plain_mod_mul_3329(a: &u32, b: &u32, out: &mut u32) {
+    *out = a.wrapping_mul(*b);
 }
 
 /// The comparison of `len` bytes at `a` and `b` that a single fault cannot turn into a pass: the
@@ -75,7 +162,12 @@ pub extern "C" fn leak_mask_to_boolean_u32_2(a: &[u32; 2], r: &[u32; WORDS], out
 #[unsafe(no_mangle)]
 pub extern "C" fn fault_eq_hardened(a: *const u8, b: *const u8, len: usize) -> u32 {
     // SAFETY: the simulation passes `len` readable bytes at each pointer.
-    let (a, b) = unsafe { (core::slice::from_raw_parts(a, len), core::slice::from_raw_parts(b, len)) };
+    let (a, b) = unsafe {
+        (
+            core::slice::from_raw_parts(a, len),
+            core::slice::from_raw_parts(b, len),
+        )
+    };
     fault::eq_slices(a, b).code()
 }
 
@@ -83,7 +175,12 @@ pub extern "C" fn fault_eq_hardened(a: *const u8, b: *const u8, len: usize) -> u
 #[unsafe(no_mangle)]
 pub extern "C" fn fault_eq_plain(a: *const u8, b: *const u8, len: usize) -> u32 {
     // SAFETY: as above.
-    let (a, b) = unsafe { (core::slice::from_raw_parts(a, len), core::slice::from_raw_parts(b, len)) };
+    let (a, b) = unsafe {
+        (
+            core::slice::from_raw_parts(a, len),
+            core::slice::from_raw_parts(b, len),
+        )
+    };
     u32::from(Mask::eq_slices(a, b).declassify())
 }
 

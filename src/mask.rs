@@ -2,8 +2,9 @@
 //! alone.
 //!
 //! A [`Boolean`] masking holds `N` shares whose XOR is the secret, an [`Arithmetic`] one `N`
-//! shares whose sum modulo 2 to the number of bits is the secret. Any `N - 1` of the shares are
-//! uniformly random whatever the secret, so a masking with `N` shares has order `N - 1`: an
+//! shares whose sum modulo 2 to the number of bits is the secret, and a [`Modular`] one `N` shares
+//! in `0..Q` whose sum modulo `Q` is the secret, as lattice schemes compute. Any `N - 1` of the
+//! shares are uniformly random whatever the secret, so a masking with `N` shares has order `N - 1`: an
 //! attacker who sees `N - 1` intermediate values of the computation, by probing or in the power
 //! or the electromagnetic field of the processor, learns nothing about the secret. What breaks
 //! it is a combination of all the shares.
@@ -46,6 +47,10 @@
 //! | addition of Boolean maskings | [`Boolean::add`] | `(bits - 1) N (N - 1) / 2` |
 //! | arithmetic to Boolean | [`Arithmetic::to_boolean`] | `N` refreshes and `N - 1` additions |
 //! | Boolean to arithmetic | [`Boolean::to_arithmetic`] | `N - 1` words, `N` refreshes and `N - 1` additions |
+//! | product modulo `Q` | [`Modular::mul`] | `N (N - 1) / 2` values modulo `Q` |
+//! | new shares modulo `Q` | [`Modular::refresh`] | `N (N - 1) / 2` values modulo `Q` |
+//! | modulo `Q` to Boolean | [`Modular::to_boolean`] | `N` refreshes and `N - 1` additions modulo `Q` on `u32` |
+//! | Boolean to modulo `Q` | [`Boolean::to_modular`] | `(N - 1) N (N + 1) / 6` values modulo `Q` for each bit of the word |
 //!
 //! AND is the multiplication of Ishai, Sahai and Wagner (CRYPTO 2003), and refresh the one with a
 //! random word for each pair of shares, which Barthe et al. (CCS 2016) show strongly
@@ -85,16 +90,83 @@
 //! masked computation with `leakage`. Nothing here says anything yet about glitches or other
 //! effects of real hardware.
 //!
+//! # Masking modulo `Q`
+//!
+//! [`Modular`] takes a modulus `Q` from 2 up to 2^30 as a constant: ML-KEM's 3329, ML-DSA's
+//! 8380417, Falcon's 12289, any prime below 2^25 of ntru-trapdoor. A larger one, such as the
+//! moduli near 2^40 of Jali, would need a type on 64-bit words. Secrets, shares from elsewhere and
+//! public values are taken modulo `Q`, and every share stays in `0..Q`.
+//!
+//! ```
+//! use side_channel_toolkit::mask::{Boolean, Modular};
+//!
+//! let mut state = 0x9e37_79b9_7f4a_7c15u64;
+//! let mut rng = || {
+//!     state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+//!     state
+//! };
+//!
+//! // Two secrets modulo ML-KEM's q in two shares each.
+//! let a = Modular::<3329, 2>::mask(1234, &mut rng);
+//! let b = Modular::<3329, 2>::mask(2000, &mut rng);
+//! let c = a.mul(&b, &mut rng).add_public(1);
+//! assert_eq!(c.unmask(), (1234 * 2000 + 1) % 3329);
+//!
+//! // To Boolean shares and back, and a Boolean masking of a small value to shares modulo q.
+//! assert_eq!(c.to_boolean(&mut rng).to_modular::<3329>(&mut rng).unmask(), c.unmask());
+//! let small = Boolean::<u16, 2>::mask(4000, &mut rng);
+//! assert_eq!(small.to_modular::<3329>(&mut rng).unmask(), 4000 % 3329);
+//! ```
+//!
+//! The reduction modulo `Q` is the one of Barrett (CRYPTO 1986), with products of 32-bit words
+//! and no division, and a random value modulo `Q` is `floor(w Q / 2^64)` for a random 64-bit word
+//! `w`, at most `Q / 2^66` from uniform in statistical distance: 2^-54 for 3329, 2^-43 for
+//! 8380417. Sums, differences and products with public values act on each share alone. The
+//! product of two maskings is the multiplication of Ishai, Sahai and Wagner over the integers
+//! modulo `Q`. The conversion from Boolean shares takes each bit of the word on its own, its
+//! shares combined one at a time by `B ^ b = b + (1 - 2 b) B` with a refresh before each step, and
+//! adds the bits with their weights, so each bit costs its own random values: a `u16` converts at
+//! half the cost of a `u32`. The conversion to Boolean shares adds the shares as Boolean maskings
+//! of `u32`, two at a time: the sum `s`, then `t = s - Q`, and `s` where `t` is negative, else `t`,
+//! chosen by an AND with the sign of `t` spread over the word and refreshed. It costs 66 random
+//! words with two shares, the other conversion of a `u16` 16.
+//!
+//! The probing check runs the same gadgets with moduli from 2 to 13, at orders 1 and 2, on every
+//! value of their randomness, but for the conversion to Boolean shares, and at order 2 for the
+//! conversion from Boolean shares modulo 5, whose randomness it samples.
+//! Each operation modulo `Q` records its sum, difference or product before the reduction as well
+//! as its result: every value that the reduction computes is a function of the one before it. The
+//! check finds planted flaws: a product whose cross terms meet before their random value, one
+//! random value for every pair, a conversion of a bit without its refreshes, and a conversion to
+//! Boolean shares without its. That the gadgets are secure for a large modulus rests on their doing
+//! the same for every modulus, not on a check.
+//!
+//! On 32-bit Arm the product and both conversions of two shares, and for any number of shares the
+//! products with public values, the sums and differences, the refresh and the reduction in
+//! [`Modular::from_shares`], run in assembly, with the registers chosen by hand and the shares
+//! read and written where they are. In Rust, the simulation of their compiled code on the
+//! Cortex-M0 found the bits of a secret flipped in a register that took one share after the other
+//! (|t| up to 319 at 50,000 runs a class, and 12 at 200,000 in the conversion from Boolean shares,
+//! which showed only when the secrets reached the top bit of the word), and in the stack frame of
+//! `__aeabi_lmul`, through which the compiler multiplies into 64 bits there (|t| up to 100). The
+//! functions that build a masking stay out of line on 32-bit Arm, so that the masking goes where
+//! the caller wants it: the compiler moved one from its own place through one register otherwise
+//! (|t| 159). In assembly, no operation leaks values or transitions in the simulation, at 200,000
+//! runs a class. As with Boolean masking, that covers these functions, not the code that calls
+//! them.
+//!
 //! The shares are wiped when a masking is dropped, with the feature `zeroize`
 //! ([`wipe::ENABLED`](crate::wipe::ENABLED)).
 
 mod arm;
 pub(crate) mod gadget;
+mod modular;
 
 #[cfg(test)]
 mod check;
 
 use gadget::Ring;
+pub use modular::Modular;
 
 /// The unsigned integer types that a masking takes: `u8`, `u16`, `u32`, `u64`, `u128` and
 /// `usize`. Sealed: it cannot be implemented outside this crate.
@@ -204,6 +276,11 @@ macro_rules! word {
             fn mask_random(rng: &mut impl FnMut() -> u64) -> Self {
                 let draw: fn(&mut dyn FnMut() -> u64) -> $t = $draw;
                 draw(rng)
+            }
+
+            #[inline(always)]
+            fn mask_to_u64(self) -> u64 {
+                self as u64
             }
 
             $(fast!($fast);)?
