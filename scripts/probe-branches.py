@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Reads the assembly of the probes in embedded/probes and fails if a probe has a conditional
 branch, or a block of conditional execution (Thumb-2's `it`), outside the loops over public
-lengths of the slice and table probes. On RISC-V it also fails on an instruction outside the list
-of Zkt, apart from loads and stores (at the public addresses of the arguments) and those loops.
+lengths of the slice and table probes and over the shares, bits and random words of the masking
+gadgets and the shuffle. On RISC-V it also fails on an instruction outside the list
+of Zkt, apart from loads and stores (at the public addresses of the arguments), those loops, and
+calls of `memset`, `memcpy` and `memmove`, whose time depends on a public length.
 
     probe-branches.py LABEL FILE.s
 """
@@ -28,6 +30,9 @@ ZKT = set(
 )
 MEMORY = set("lb lbu lh lhu lw lwu ld sb sh sw sd".split())
 CONTROL = set("ret j jr".split())
+# Calls of the fills and copies of the runtime, whose time depends on their length alone, public
+# in the probes: ct-asmcheck checks that their addresses and lengths are.
+HELPERS = set("memset memcpy memmove".split())
 
 
 def main():
@@ -50,13 +55,18 @@ def main():
         return 2
     failed = 0
     for name, lines in sorted(probes.items()):
+        # The slice and table probes loop over public lengths, and the masking gadgets and the
+        # shuffle over their shares, the bits of a word and their random words, all public counts.
         loop = "slices" in name or "lookup" in name
+        loop |= name.startswith(("p_mod_", "p_mask_", "p_shuffle_"))
         bad = []
         for text in lines:
             op = text.split()[0]
             if COND.match("\t" + text):
                 if not (loop and not op.startswith("it")):
                     bad.append(text)
+            elif op == "call" and text.split()[-1] in HELPERS:
+                continue
             elif riscv and op not in ZKT and op not in MEMORY and op not in CONTROL:
                 bad.append(text)
         if bad:

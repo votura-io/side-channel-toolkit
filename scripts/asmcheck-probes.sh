@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds the probes of embedded/probes into an object file for each target and runs ct-asmcheck
 # on it: none of the probes (`p_`) may have a finding, and each leaky twin (`l_`) must have one.
-# An object file is enough, since the probes call nothing. It needs only the Rust targets, no
-# linker.
+# An object file is enough, since the probes call nothing but the helpers of the runtime (the
+# products, divisions, fills and copies of compiler-builtins), which the checker knows by name. It
+# needs only the Rust targets, no linker.
 #
 #     scripts/asmcheck-probes.sh [TARGET...]
 
@@ -22,7 +23,16 @@ for target in "${targets[@]}"; do
     CARGO_TARGET_DIR="$dir" cargo rustc --quiet --release --target "$target" --lib \
         --manifest-path embedded/probes/Cargo.toml -- --emit obj || { status=1; continue; }
     object="$(find "$dir/$target/release" -name 'side_channel_toolkit_probes*.o' | head -1)"
-    if output="$(target/release/ct-asmcheck "$object" --clean p_ --leaky l_)"; then
+    # On 32-bit Arm the functions that build a masking modulo q stay out of line: read them
+    # themselves, as the users in embedded/probes instantiate them.
+    extra=()
+    case "$target" in
+    thumb* | arm*)
+        extra=(--clean "<side_channel_toolkit::mask::modular::Modular<"
+            --clean "<side_channel_toolkit::mask::Boolean<u16, 2>>::to_modular")
+        ;;
+    esac
+    if output="$(target/release/ct-asmcheck "$object" --clean p_ --leaky l_ ${extra[@]+"${extra[@]}"})"; then
         echo "ok: $target: $(printf '%s\n' "$output" | tail -1)"
     else
         echo "FAIL: $target"

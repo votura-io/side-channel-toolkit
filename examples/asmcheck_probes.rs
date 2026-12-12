@@ -332,6 +332,71 @@ mask_probes! {
     mask_u64_3: u64, 3,
 }
 
+/// The gadgets modulo `Q` of `mask`, likewise, and the conversion of a Boolean masking of `u32`
+/// to one modulo `Q`. Exported as `ct_probe_mask_mod_<gadget>_<modulus>_<shares>`.
+macro_rules! modular_probes {
+    ($($m:ident: $q:literal, $n:literal),* $(,)?) => {$(
+        mod $m {
+            use side_channel_toolkit::mask::{Boolean, Modular};
+            const Q: u32 = $q;
+            const N: usize = $n;
+
+            /// Random words from `r`, in turn, then again from the first.
+            fn words(r: &[u64; 64]) -> impl FnMut() -> u64 + '_ {
+                let mut i = 0;
+                move || {
+                    let word = r[i % 64];
+                    i += 1;
+                    word
+                }
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_mask_mod_mul_", $q, "_", $n))]
+            pub extern "C" fn mul(a: &[u32; N], b: &[u32; N], r: &[u64; 64], o: &mut [u32; N]) {
+                let (a, b) = (Modular::<Q, N>::from_shares(*a), Modular::<Q, N>::from_shares(*b));
+                *o = *a.mul(&b, &mut words(r)).shares();
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_mask_mod_linear_", $q, "_", $n))]
+            pub extern "C" fn linear(a: &[u32; N], b: &[u32; N], c: &u32, o: &mut [u32; N]) {
+                let (a, b) = (Modular::<Q, N>::from_shares(*a), Modular::<Q, N>::from_shares(*b));
+                *o = *a.add(&b).sub(&b).neg().add_public(*c).mul_public(*c).shares();
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_mask_mod_refresh_", $q, "_", $n))]
+            pub extern "C" fn refresh(a: &[u32; N], r: &[u64; 64], o: &mut [u32; N]) {
+                *o = *Modular::<Q, N>::from_shares(*a).refresh(&mut words(r)).shares();
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_mask_mod_to_boolean_", $q, "_", $n))]
+            pub extern "C" fn to_boolean(a: &[u32; N], r: &[u64; 64], o: &mut [u32; N]) {
+                *o = *Modular::<Q, N>::from_shares(*a).to_boolean(&mut words(r)).shares();
+            }
+
+            #[unsafe(export_name = concat!("ct_probe_mask_mod_from_boolean_", $q, "_", $n))]
+            pub extern "C" fn from_boolean(a: &[u32; N], r: &[u64; 64], o: &mut [u32; N]) {
+                let b = Boolean::<u32, N>::from_shares(*a);
+                *o = *b.to_modular::<Q>(&mut words(r)).shares();
+            }
+        }
+    )*};
+}
+
+modular_probes! {
+    mask_mod_3329_2: 3329, 2,
+    mask_mod_3329_3: 3329, 3,
+    mask_mod_8380417_2: 8380417, 2,
+    mask_mod_8380417_3: 8380417, 3,
+}
+
+/// A product of shares modulo an odd modulus read at run time, by the remainder operator, which compiles
+/// to a division: the checker must report it. A constant modulus would not do, since the compiler
+/// turns the remainder by a constant into multiplications on x86-64 and AArch64.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_mask_mod_remainder(a: &[u32; 2], q: &u32, o: &mut u32) {
+    *o = (u64::from(a[0]) * u64::from(a[1]) % u64::from(*q | 1)) as u32;
+}
+
 /// A branch on one share, which the checker must report.
 #[unsafe(no_mangle)]
 pub extern "C" fn ct_leaky_mask_branch_on_share(a: &[u64; 2], o: &mut u64) {

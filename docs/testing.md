@@ -16,11 +16,13 @@ pass.
   builds on x86-64 and arm64 Linux and on macOS, with both back ends. Probes with a planted leak
   of each kind must be reported. On Thumb-1, Thumb-2 (with and without NEON), A32, RV32 and RV64 it
   reads the probes of `embedded/probes` as object files, on Rust 1.85 and stable with both back
-  ends: none of the 42 probes may have a finding, and each of the 5 leaky twins (a branch, a loop,
-  an early exit, a secret index, a division) must have one (`scripts/asmcheck-probes.sh`). Its
-  decoding of RISC-V matched llvm-objdump on 143 instructions of every kind it reads, and its
-  tests run machine code that LLVM assembled for each case: conditional execution in an `IT` block
-  and in A32, the stack, loops, table branches, and the vector unit.
+  ends: none of the 67 to 74 probes may have a finding, the masking, the masking modulo q and the
+  shuffle's drawing among them, and each of the 8 leaky twins (a branch, a loop, an early exit, a
+  secret index, a division, a remainder modulo q, a branch on a share, a shuffle that swaps at a
+  random index) must have one (`scripts/asmcheck-probes.sh`). Its decoding of RISC-V matched
+  llvm-objdump on 143 instructions of every kind it reads, and its tests run machine code that
+  LLVM assembled for each case: conditional execution in an `IT` block and in A32, the stack,
+  loops, table branches, and the vector unit.
 - **Microcontrollers.** A bare-metal test runs every primitive on every integer type against
   plain Rust under qemu-system on a Cortex-M0, M3, M4 and M33 and on RV32, with both back ends
   (`scripts/qemu-system-test.sh`). On RV32 it also counts the instructions each primitive retires
@@ -93,9 +95,29 @@ guarantees from Apple.
   report nothing, while a branch on a share must be reported. It runs every gadget modulo 3329
   and 8380417 with two and three shares and modulo 12289 with two too, and two twins modulo 3329,
   a reduction that branches on a share and a load at an address made from one, must each be
-  reported, counted apart as the twins of the primitives are. The assembly checker reads AND,
-  addition, refresh and both conversions on `u32` and `u64` with two and three shares, and must
-  flag a branch on a share.
+  reported, counted apart as the twins of the primitives are. The assembly checker reads
+  AND, addition, refresh and both conversions on `u32` and `u64` with two and three shares, and
+  the product, the operations on each share, the refresh and both conversions modulo 3329 and
+  8380417 with two and three shares, and must flag a branch on a share and a remainder by a
+  modulus read at run time, which compiles to a division. On 32-bit Arm (the Cortex-M0, M3, M4,
+  M33, and A32 and Thumb-2 on Linux) and on RISC-V 32 and 64 it reads AND, the addition, the
+  refresh and both conversions of the Boolean and arithmetic masking with two and three shares of
+  `u32` and `u64` in `embedded/probes`, the assembly of the Cortex-M0 among them, with a branch on a
+  share as the twin, and the gadgets modulo q too: on 32-bit Arm, where the functions that build a
+  masking modulo q stay out of line, it reads those functions by their names, their assembly in
+  them, and the product and the conversion to Boolean shares, which are inlined, in probes that
+  get their maskings by reference.
+
+  Adding the Boolean probes found that the checker itself missed leaks, from 0.1.3 on: its model
+  of the stack recorded a store only through the stack or the frame pointer, so a secret stored
+  through another register that held an address on the stack and loaded back through the stack
+  pointer counted as public. The fix follows every register and spilled word that holds an address
+  on the stack, and the values of loop counters and indices narrowed at the branches that test
+  them, so that loops over arrays on the stack keep exact places. To bound the nested loops of the
+  shuffle's drawing, whose inner loop steps a pointer to an end that changes with each pass of the
+  outer one, the checker keeps the passes of a loop apart by their exact addresses, compares two
+  exact addresses as their offsets, and keeps a comparison in the flags after its register
+  changes. The drawing then passes on every target.
 
 - **The compiled code, simulated.** AND, the addition and both conversions on `u32` with two
   shares, compiled for the Cortex-M0 (`embedded/leakage`), run on the interpreter of `leakage`,

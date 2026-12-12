@@ -17,7 +17,7 @@ of the maintainer's local time zone.
   uniform. The probing check covers the gadgets with moduli from 2 to 13 at orders 1 and 2, with
   five planted flaws it must find, the Valgrind self-test runs them on secret shares and must
   report two leaky twins, a reduction that branches on a share and a load at an address made from
-  one.
+  one, and the assembly checker reads them on x86-64, AArch64, 32-bit Arm and RISC-V.
 - On 32-bit Arm, the product and both conversions modulo `Q` with two shares, and for any number
   of shares the operations on each share, the refresh and the reduction of the shares in
   `Modular::from_shares`, run in assembly with every register chosen by hand. The simulation of
@@ -34,6 +34,9 @@ of the maintainer's local time zone.
   4.43 at 5,000 runs a class). In Rust those five gadgets wrote one share of a secret into a
   register that held another (|t| up to 407 in the model of the bits that each instruction flips),
   which gave first-order security only (docs/testing.md).
+- The assembly checker reads the Boolean and arithmetic masking and the masking modulo q on 32-bit
+  Arm and RISC-V, their assembly on the Cortex-M0 too, from new probes in `embedded/probes`, with a
+  leaky twin. On 32-bit Arm it reads the functions that build a masking modulo q by their names.
 
 ### Fixed
 
@@ -71,7 +74,7 @@ of the maintainer's local time zone.
   as the sum that the compiler makes of it, the size of NEON structure loads and stores and the
   register that moves their base after the access, and on x86-64 the value of an immediate stored
   to the stack. The masked drawing of `shuffle`, which runs nested loops over arrays on the stack,
-  passes it in the libraries of probes.
+  passes it in the libraries of probes and, from `embedded/probes`, on every target.
 - The assembly of the Boolean masking on 32-bit Arm (AND, the addition and both conversions) is
   always inlined. rustc kept the addition out of line where a function used it twice, and an
   object file leaves such a call to the linker, which the assembly checker reports.
