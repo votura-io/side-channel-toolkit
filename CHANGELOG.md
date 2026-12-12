@@ -4,6 +4,46 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
+## [Unreleased]
+
+### Fixed
+
+- **`asmcheck` and `ct-asmcheck` missed leaks from 0.1.3 to 0.1.10, on every architecture.** The
+  model of the stack recorded a store only through the stack or the frame pointer: a secret stored
+  through another register that held an address on the stack, as `add r1, sp, #8` or `lea rsi,
+  [rsp + 8]` or an address spilled and loaded back makes, and loaded back through the stack
+  pointer, counted as public, and a branch or an address that depended on it was no finding. On
+  RISC-V the frame pointer also kept its place after a move into it, and the stack pointer after a
+  move. The checker now follows every register and spilled word that holds an address on the stack,
+  with its exact place, the few places that an index of known values gives, or the part of the
+  stack that it may reach, and takes a store at an unknown place as one that may put a secret
+  anywhere on the stack. Eight new tests, from code that LLVM assembled for x86-64, AArch64, Thumb
+  and RV64, fail with 0.1.10 and pass now.
+- `asmcheck` and `ct-asmcheck` took the target of the 16-bit Thumb `b` without a condition
+  (encoding T2) 2 bytes short in 0.1.10, from yaxpeax-arm's offset of that one encoding, so the
+  analysis went on from the wrong place: it could run an instruction that the branch skips, or the
+  second half of one, and miss a finding after the branch, as a new test shows, or report one that
+  is not there. The targets of A32 `blx` to Thumb code and of Thumb `blx` at an address 2 past a
+  word were wrong too, which at worst left a call unfollowed, itself a finding. The tests now check
+  every branch and call encoding of A32, Thumb and RISC-V against llvm-objdump.
+
+### Changed
+
+- The assembly checker follows small sets of the values of registers and of words spilled to the
+  stack, the counters and indices of loops with constant bounds among them, narrowed at the
+  conditional branches that test them, also after the register compared changes, so that an
+  address on the stack plus or minus such an index takes a few exact places. On every architecture
+  it keeps the passes of a loop apart, with its states at the heads of blocks only, up to 256 at a
+  head and 16,384 in a function, and two exact addresses on the stack compare as their offsets do,
+  so that a loop that steps a pointer to the end of its array stops there. In an object file it
+  knows the helpers of the runtime that a call names (products, shifts, divisions, fills, copies)
+  rather than reporting every call to them, reads the `bl` that ARMv6-M uses for a far branch
+  within a function as a branch, an address on the stack ORed with a constant below 8 on 32-bit Arm
+  as the sum that the compiler makes of it, the size of NEON structure loads and stores and the
+  register that moves their base after the access, and on x86-64 the value of an immediate stored
+  to the stack. The masked drawing of `shuffle`, which runs nested loops over arrays on the stack,
+  passes it in the libraries of probes.
+
 ## [0.1.10] - 2026-12-12
 
 ### Added

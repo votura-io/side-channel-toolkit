@@ -7,11 +7,14 @@ use std::vec;
 use std::vec::Vec;
 
 use iced_x86::{
-    Decoder, DecoderOptions, EncodingKind, FlowControl, Formatter, Instruction,
+    ConditionCode, Decoder, DecoderOptions, EncodingKind, FlowControl, Formatter, Instruction,
     InstructionInfoFactory, IntelFormatter, Mnemonic, OpAccess, OpKind, Register, RflagsBits,
 };
 
-use super::{Callee, Finding, Kind, Summary};
+use super::blocks::{Analysis, Key, Next};
+use super::stack::{Place, Stack, join_places};
+use super::values::{self, Comparison, Cond, Values, join_values, truncate};
+use super::{Callee, Finding, Helper, Helpers, Kind, Summary};
 
 /// The registers that carry arguments in the System V ABI, and those that carry results.
 const ARGUMENTS: [Register; 14] = [
@@ -56,6 +59,25 @@ const CLOBBERED: [Register; 21] = [
     Register::XMM15,
 ];
 
+/// The registers that a function must restore before it returns.
+const SAVED: [Register; 6] = [
+    Register::RBX,
+    Register::RBP,
+    Register::R12,
+    Register::R13,
+    Register::R14,
+    Register::R15,
+];
+
+/// A register or a word of the stack that a comparison compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compared {
+    Reg(Register),
+    Slot(i64),
+    /// A register or word that changed since: its values then, in `State::kept`.
+    Kept,
+}
+
 /// The flags that arithmetic sets, each tracked on its own.
 const FLAGS: u32 = RflagsBits::CF
     | RflagsBits::PF
@@ -74,27 +96,42 @@ struct State {
     clean_low: BTreeMap<Register, usize>,
     /// The flags that hold a secret, as `RflagsBits`.
     flags: u32,
-    /// The stack pointer and the frame pointer relative to the stack pointer at entry, while known.
+    /// The stack pointer relative to the stack pointer at entry, while known.
     rsp: Option<i64>,
-    rbp: Option<i64>,
-    /// The bytes of the stack that hold a secret, by their offset from the stack pointer at entry.
-    stack: BTreeSet<i64>,
+    /// The full registers other than the stack pointer that may hold an address on the stack,
+    /// the frame pointer among them, and where it points.
+    places: BTreeMap<Register, Place>,
+    /// The bytes of the stack that may hold a secret, and the addresses spilled there. The
+    /// caller's part starts at 8, past the return address.
+    stack: Stack,
+    /// The registers that the function must restore and that still hold their value from entry:
+    /// a store of one of them to the stack saves it.
+    unchanged: BTreeSet<Register>,
     /// The registers that hold an address of constant data, from `lea` relative to `rip`.
     constant: BTreeSet<Register>,
-    /// Whether an address on the stack went into another register, where a callee may write
-    /// through it.
-    escaped: bool,
-    /// Whether the whole stack counts as secret, after a call that may have written to it.
-    stack_secret: bool,
-    /// Whether what lies above the stack pointer at entry, the caller's frame and the arguments
-    /// that it passed on the stack, counts as secret.
-    incoming_secret: bool,
+    /// The values that general registers may hold, where the analysis knows a few: constants,
+    /// and the counters of loops with constant bounds. They make an address with an index a few
+    /// exact places on the stack. By the full register, or by the low part that an instruction
+    /// wrote, as `dl`.
+    values: BTreeMap<Register, BTreeSet<i64>>,
+    /// The values of words spilled to the stack, by offset, with their size.
+    slot_values: BTreeMap<i64, (i64, BTreeSet<i64>)>,
+    /// What the flags hold the comparison of with a constant, while they do: the register or
+    /// word, the constant, the size of the comparison in bytes, and whether it is a `test` of
+    /// the bits of the constant rather than a `cmp`.
+    compared: Option<Comparison<Compared>>,
+    /// The values that the flags compared, once the register or word that held them changed.
+    kept: Option<Values>,
+    /// The offsets of two exact addresses on the stack, while the flags hold their comparison.
+    addresses: Option<(i64, i64)>,
 }
 
 impl State {
-    fn entry() -> Self {
+    fn entry(incoming_secret: bool) -> Self {
         State {
             rsp: Some(0),
+            stack: Stack::entry(incoming_secret, 8),
+            unchanged: SAVED.iter().copied().collect(),
             ..State::default()
         }
     }
@@ -123,18 +160,42 @@ impl State {
         if self.rsp != other.rsp {
             self.rsp = None;
         }
-        if self.rbp != other.rbp {
-            self.rbp = None;
-        }
-        self.stack.extend(other.stack.iter().copied());
+        join_places(&mut self.places, &other.places);
+        self.stack.join(&other.stack);
+        self.unchanged = self
+            .unchanged
+            .intersection(&other.unchanged)
+            .copied()
+            .collect();
         self.constant = self
             .constant
             .intersection(&other.constant)
             .copied()
             .collect();
-        self.escaped |= other.escaped;
-        self.stack_secret |= other.stack_secret;
-        self.incoming_secret |= other.incoming_secret;
+        self.values = self
+            .values
+            .iter()
+            .filter_map(|(r, v)| Some((*r, join_values(v, other.values.get(r)?)?)))
+            .collect();
+        self.slot_values = self
+            .slot_values
+            .iter()
+            .filter_map(|(o, (size, v))| {
+                let (other_size, w) = other.slot_values.get(o)?;
+                (size == other_size).then_some(())?;
+                Some((*o, (*size, join_values(v, w)?)))
+            })
+            .collect();
+        if self.compared != other.compared {
+            self.compared = None;
+        }
+        self.kept = match (&self.kept, &other.kept) {
+            (Some(a), Some(b)) if self.compared.is_some() => join_values(a, b),
+            _ => None,
+        };
+        if self.addresses != other.addresses {
+            self.addresses = None;
+        }
         *self != before
     }
 
@@ -145,16 +206,117 @@ impl State {
             && !(low_part(r) && self.clean_low.get(&full).is_some_and(|&n| r.size() <= n))
     }
 
-    /// The offset of a memory operand from the stack pointer at entry, when it is on the stack.
-    fn stack_offset(&self, base: Register, index: Register, displacement: u64) -> Option<i64> {
-        if index != Register::None {
+    /// Where the full register `r` points on the stack, if it may hold an address on it.
+    fn place(&self, r: Register) -> Option<Place> {
+        match r.full_register() {
+            Register::None | Register::RIP => None,
+            Register::RSP => Some(self.rsp.map_or(Place::Anywhere, Place::At)),
+            full => self.places.get(&full).copied(),
+        }
+    }
+
+    /// Records where the full register `r` points on the stack.
+    fn set_place(&mut self, r: Register, place: Option<Place>) {
+        match r.full_register() {
+            Register::RSP => {
+                self.rsp = match place {
+                    Some(Place::At(s)) => Some(s),
+                    _ => None,
+                }
+            }
+            Register::None | Register::RIP => {}
+            full => {
+                match place {
+                    Some(p) => self.places.insert(full, p),
+                    None => self.places.remove(&full),
+                };
+            }
+        }
+    }
+
+    /// What the state knows exactly, by which the analysis keeps states apart: the stack pointer,
+    /// the registers and spilled words of one value, and the addresses at an exact place.
+    fn key(&self) -> Key {
+        let one = |v: &Values| (v.len() == 1).then(|| v.first().copied()).flatten();
+        let mut places = vec![(0, 0, self.rsp.unwrap_or(i64::MIN))];
+        places.extend(self.places.iter().filter_map(|(&r, p)| match p {
+            Place::At(k) => Some((3, r as i64, *k)),
+            _ => None,
+        }));
+        places.extend(self.stack.exact_pointers().map(|(slot, k)| (4, slot, k)));
+        let mut values: Vec<(u8, i64, i64)> = self
+            .values
+            .iter()
+            .filter_map(|(&r, v)| Some((1, r as i64, one(v)?)))
+            .collect();
+        values.extend(
+            self.slot_values
+                .iter()
+                .filter_map(|(&o, (_, v))| Some((2, o, one(v)?))),
+        );
+        values.extend(self.kept.as_ref().and_then(one).map(|v| (5, 0, v)));
+        Key { places, values }
+    }
+
+    /// The values of `r`, where the analysis knows them: of the register itself, or the low bytes
+    /// of the full register's.
+    fn value_of(&self, r: Register) -> Option<BTreeSet<i64>> {
+        if let Some(v) = self.values.get(&r) {
+            return Some(v.clone());
+        }
+        if matches!(r, Register::AH | Register::BH | Register::CH | Register::DH) {
             return None;
         }
+        self.values
+            .get(&r.full_register())
+            .map(|v| v.iter().map(|&x| truncate(x, r.size())).collect())
+    }
+
+    /// Records the values of `r`, written by an instruction, and forgets those of the other parts
+    /// of its full register.
+    fn set_values(&mut self, r: Register, values: Option<BTreeSet<i64>>) {
+        let full = r.full_register();
+        let key = if r.size() >= 4 { full } else { r };
+        self.values.retain(|k, _| k.full_register() != full);
+        if let Some(v) = values {
+            self.values.insert(key, v);
+        }
+    }
+
+    /// Where `base + index * scale + displacement` points on the stack, if it may point there: an
+    /// index whose values the analysis knows makes a few exact places, and one whose value it does
+    /// not know may make it point anywhere.
+    fn address(
+        &self,
+        base: Register,
+        index: Register,
+        scale: u32,
+        displacement: u64,
+    ) -> Option<Place> {
         let d = displacement as i64;
-        match base {
-            Register::RSP => self.rsp.map(|s| s + d),
-            Register::RBP => self.rbp.map(|s| s + d),
-            _ => None,
+        let indexed = index != Register::None;
+        let index_values = || {
+            self.value_of(index).map(|v| {
+                v.iter()
+                    .map(|&x| truncate(x, index.size()))
+                    .collect::<Values>()
+            })
+        };
+        match (
+            self.place(base),
+            indexed.then(|| self.place(index)).flatten(),
+        ) {
+            (Some(p), None) if indexed => Some(match index_values() {
+                Some(v) => p.offset(d).plus_values(&v, i64::from(scale)),
+                None => p.offset(d).plus_index(),
+            }),
+            (Some(p), None) => Some(p.offset(d)),
+            (None, Some(q)) if scale == 1 => Some(match self.value_of(base) {
+                Some(v) => q.offset(d).plus_values(&v, 1),
+                None => q.offset(d).plus_index(),
+            }),
+            (None, None) => None,
+            _ => Some(Place::Anywhere),
         }
     }
 }
@@ -233,7 +395,12 @@ fn step(
 
     // Memory: addresses, values loaded, stack written.
     let mut loaded = false;
-    let mut stack_writes: Vec<(i64, i64)> = Vec::new();
+    let mut stack_writes: Vec<(Option<Place>, i64)> = Vec::new();
+    let mut loaded_pointer: Option<Place> = None;
+    let mut loaded_values: Option<BTreeSet<i64>> = None;
+    // A string instruction with a repeat prefix moves as many elements as `rcx` says, from its
+    // address up or down.
+    let repeated = instr.has_rep_prefix() || instr.has_repne_prefix();
     for m in info.used_memory() {
         if m.access() == OpAccess::NoMemAccess {
             continue;
@@ -242,26 +409,34 @@ fn step(
             found.push(Kind::Address);
         }
         let size = m.memory_size().size().max(1) as i64;
-        let offset = st.stack_offset(m.base(), m.index(), m.displacement());
+        let place = st
+            .address(m.base(), m.index(), m.scale(), m.displacement())
+            .map(|p| {
+                if repeated {
+                    Place::Anywhere.join_with(Some(p))
+                } else {
+                    p
+                }
+            });
         // iced gives a `rip`-relative operand as its absolute address, without base or index:
         // constant data at a fixed address.
         let fixed = m.base() == Register::None && m.index() == Register::None;
         if reads(m.access()) {
-            loaded |= match offset {
-                _ if fixed => false,
-                _ if st.constant.contains(&m.base()) && !st.secret(m.index()) => false,
-                Some(o) => {
-                    st.stack_secret
-                        || (st.incoming_secret && o + size > 8)
-                        || (o..o + size).any(|b| st.stack.contains(&b))
-                }
-                None => true,
+            let constant = fixed || (st.constant.contains(&m.base()) && !st.secret(m.index()));
+            let (value, pointer) = st.stack.load(place, size, 8, constant);
+            loaded |= value;
+            loaded_pointer = pointer;
+            loaded_values = match place {
+                Some(Place::At(o)) => st
+                    .slot_values
+                    .get(&o)
+                    .filter(|(s, _)| *s == size)
+                    .map(|(_, v)| v.clone()),
+                _ => None,
             };
         }
         if writes(m.access()) {
-            if let Some(o) = offset {
-                stack_writes.push((o, size));
-            }
+            stack_writes.push((place, size));
         }
     }
 
@@ -311,8 +486,15 @@ fn step(
         },
         _ => {}
     }
+    // The addresses on the stack that a callee gets in its argument registers.
+    let passed: Vec<Place> = ARGUMENTS.iter().filter_map(|&r| st.place(r)).collect();
     let mut returns_secret = true;
-    if let Some(target) = call {
+    let helper = call
+        .and_then(|target| (calls.helper)(instr.ip(), target))
+        .flatten();
+    if let Some(h) = helper {
+        found.extend(h.findings(&|i| st.secret(ARGUMENTS[i])));
+    } else if let Some(target) = call {
         let entry = Entry {
             regs: ARGUMENTS
                 .iter()
@@ -320,7 +502,7 @@ fn step(
                 .filter(|&r| st.secret(r))
                 .map(|r| r.full_register())
                 .collect(),
-            incoming_secret: st.stack_secret || st.incoming_secret || !st.stack.is_empty(),
+            incoming_secret: st.stack.any_secret(),
         };
         match calls.follow(target, entry) {
             Some(summary) => {
@@ -334,12 +516,76 @@ fn step(
         found.push(Kind::Division);
     }
 
+    // Where the registers written point on the stack, and the values that they hold, from the
+    // state before the instruction.
+    let computed = computed_place(instr, st, loaded_pointer);
+    let computed_values = computed_values(instr, st, loaded_values);
+    let frame = st.place(Register::RBP);
+    // The value that a store writes, for the address on the stack that it may be and for a
+    // register saved.
+    let stored = match instr.mnemonic() {
+        Mnemonic::Push if instr.op_kind(0) == OpKind::Register => instr.op0_register(),
+        Mnemonic::Mov
+            if instr.op_kind(0) == OpKind::Memory && instr.op_kind(1) == OpKind::Register =>
+        {
+            instr.op1_register()
+        }
+        _ => Register::None,
+    };
+    let stored_pointer = st.place(stored);
+    let saves = stored.size() == 8 && st.unchanged.contains(&stored.full_register());
+    // The values stored: of the register, or of an immediate, at the size of the write.
+    let stored_values = match instr.mnemonic() {
+        _ if stored != Register::None => st.value_of(stored),
+        Mnemonic::Mov if instr.op_kind(0) == OpKind::Memory => {
+            immediate(instr, 1).map(|i| BTreeSet::from([truncate(i, instr.memory_size().size())]))
+        }
+        Mnemonic::Push => immediate(instr, 0).map(|i| BTreeSet::from([i])),
+        _ => None,
+    };
+
     // Registers and flags written.
     for r in info.used_registers() {
         let reg = r.register();
         let full = reg.full_register();
         if matches!(full, Register::RSP | Register::RIP) || !writes(r.access()) {
             continue;
+        }
+        st.unchanged.remove(&full);
+        if let Some(Comparison {
+            loc: Compared::Reg(c),
+            ..
+        }) = st
+            .compared
+            .filter(|c| matches!(c.loc, Compared::Reg(r) if r.full_register() == full))
+        {
+            // The flags still hold the comparison of the values before.
+            keep_compared(st, st.value_of(c));
+        }
+        // The destination operand, as the instruction writes it: iced may give the full
+        // register of a 32-bit write, which clears its top half.
+        let own =
+            instr.op_kind(0) == OpKind::Register && instr.op0_register().full_register() == full;
+        let written = if own { instr.op0_register() } else { reg };
+        let new_values = if own { computed_values.clone() } else { None };
+        let new_values = match (r.access(), new_values) {
+            (OpAccess::CondWrite, Some(v)) => {
+                st.value_of(written).and_then(|old| join_values(&old, &v))
+            }
+            (OpAccess::CondWrite, None) => None,
+            (_, v) => v,
+        };
+        st.set_values(written, new_values);
+        if r.access() == OpAccess::CondWrite {
+            let old = st.place(full);
+            let new = match (old, computed) {
+                (Some(o), c) => Some(o.join_with(c)),
+                (None, Some(c)) => Some(c.join_with(None)),
+                (None, None) => None,
+            };
+            st.set_place(full, new);
+        } else {
+            st.set_place(full, computed);
         }
         st.constant.remove(&full);
         let replaces = match r.access() {
@@ -362,7 +608,9 @@ fn step(
             *n = (*n).max(reg.size());
         }
     }
-    if call.is_some() || instr.flow_control() == FlowControl::IndirectCall {
+    if let Some(h) = helper {
+        call_helper(st, h);
+    } else if call.is_some() || instr.flow_control() == FlowControl::IndirectCall {
         // The results are secret if the callee may return a secret, or if it was not followed.
         // The registers that it may change hold what it left there.
         for r in RESULTS {
@@ -376,10 +624,25 @@ fn step(
         for r in CLOBBERED {
             st.clean_low.remove(&r.full_register());
             st.regs.insert(r.full_register());
+            st.unchanged.remove(&r.full_register());
+            st.set_values(r, None);
+            st.set_place(r, None);
         }
-        if st.escaped {
-            st.stack_secret = true;
+        for r in RESULTS {
+            st.set_values(r, None);
         }
+        // A callee that gets an address on the stack may change the words there.
+        if !passed.is_empty() {
+            st.slot_values.clear();
+        }
+        forget_flags(st);
+        // The callee may leave an address on the stack that it got in its results.
+        let result = (!passed.is_empty()).then_some(Place::Anywhere);
+        for r in RESULTS {
+            st.unchanged.remove(&r.full_register());
+            st.set_place(r, result);
+        }
+        st.stack.call(&passed, 8);
     }
     let written = instr.rflags_written() & FLAGS;
     let undefined = instr.rflags_undefined() & FLAGS;
@@ -389,17 +652,62 @@ fn step(
         st.flags &= !(written | undefined);
     }
     st.flags &= !((instr.rflags_cleared() | instr.rflags_set()) & FLAGS);
-    for (o, size) in stack_writes {
-        for b in o..o + size {
-            if secret {
-                st.stack.insert(b);
-            } else {
-                st.stack.remove(&b);
+    for (place, size) in stack_writes {
+        let pointer = if size == 8 { stored_pointer } else { None };
+        // The values spilled: those of the register stored, or those of a word added to.
+        let updated = match (place, instr.mnemonic()) {
+            (Some(Place::At(_)), Mnemonic::Mov | Mnemonic::Push) => stored_values
+                .clone()
+                .filter(|_| stored == Register::None || stored.size() as i64 == size),
+            (Some(Place::At(o)), Mnemonic::Add | Mnemonic::Sub | Mnemonic::Inc | Mnemonic::Dec) => {
+                st.slot_values
+                    .get(&o)
+                    .filter(|(s, _)| *s == size)
+                    .and_then(|(_, v)| arithmetic(instr, v, size as usize))
             }
+            _ => None,
+        };
+        let reach: Option<(i64, i64)> = match place {
+            Some(Place::At(o)) => Some((o, o + size)),
+            Some(Place::Range { lo, hi, .. }) => Some((lo, hi + size)),
+            Some(Place::From(k)) => Some((k, i64::MAX)),
+            Some(Place::Anywhere) => Some((i64::MIN, i64::MAX)),
+            None => None,
+        };
+        if let Some((lo, hi)) = reach {
+            if let Some(Comparison {
+                loc: Compared::Slot(o),
+                ..
+            }) = st
+                .compared
+                .filter(|c| matches!(c.loc, Compared::Slot(o) if o + c.size as i64 > lo && o < hi))
+            {
+                let before = st.slot_values.get(&o).map(|(_, v)| v.clone());
+                keep_compared(st, before);
+            }
+            st.slot_values.retain(|&o, (s, _)| o + *s <= lo || o >= hi);
         }
+        if let (Some(Place::At(o)), Some(v)) = (place, updated) {
+            st.slot_values.insert(o, (size, v));
+        }
+        st.stack
+            .store(place, size, secret, pointer, 8, saves, false);
     }
 
-    // Constant addresses, the stack pointer and the frame pointer.
+    // The comparison that the flags now hold, if one with a constant or of two exact addresses
+    // on the stack.
+    let now = compared(instr, st);
+    let addresses = match instr.mnemonic() {
+        Mnemonic::Cmp => address_operand(instr, st, 0).zip(address_operand(instr, st, 1)),
+        _ => None,
+    };
+    if now.is_some() || addresses.is_some() || instr.rflags_modified() != 0 {
+        forget_flags(st);
+        st.compared = now;
+        st.addresses = addresses;
+    }
+
+    // Constant addresses and the stack pointer.
     let rip_relative = instr.op_count() == 2
         && instr.op_kind(1) == OpKind::Memory
         && instr.memory_base() == Register::RIP;
@@ -414,24 +722,9 @@ fn step(
         _ => None,
     };
     let op0 = instr.op0_register();
-    let stack_base = matches!(instr.memory_base(), Register::RSP | Register::RBP);
-    let into_other = !matches!(op0.full_register(), Register::RSP | Register::RBP);
-    if into_other
-        && ((instr.mnemonic() == Mnemonic::Lea && stack_base)
-            || (instr.mnemonic() == Mnemonic::Mov && instr.op1_register() == Register::RSP))
-    {
-        st.escaped = true;
-    }
     match instr.mnemonic() {
         Mnemonic::Lea if rip_relative => {
             st.constant.insert(op0.full_register());
-        }
-        Mnemonic::Lea if op0 == Register::RSP => {
-            st.rsp = st.stack_offset(
-                instr.memory_base(),
-                instr.memory_index(),
-                instr.memory_displacement64(),
-            );
         }
         Mnemonic::Push => {
             st.rsp = st
@@ -442,9 +735,13 @@ fn step(
             st.rsp = st
                 .rsp
                 .map(|s| s + i64::from(instr.stack_pointer_increment().unsigned_abs()));
-            if op0 == Register::RBP {
-                st.rbp = None;
-            }
+        }
+        Mnemonic::Leave => {
+            // `mov rsp, rbp` and `pop rbp`: the stack pointer from the frame pointer before.
+            st.rsp = match frame {
+                Some(Place::At(s)) => Some(s + 8),
+                _ => None,
+            };
         }
         Mnemonic::Sub | Mnemonic::Add if op0 == Register::RSP => {
             st.rsp = match (st.rsp, immediate(1)) {
@@ -452,16 +749,6 @@ fn step(
                 (Some(s), Some(i)) => Some(s + i),
                 _ => None,
             };
-        }
-        Mnemonic::Mov if op0 == Register::RBP && instr.op1_register() == Register::RSP => {
-            st.rbp = st.rsp
-        }
-        Mnemonic::Mov if op0 == Register::RSP && instr.op1_register() == Register::RBP => {
-            st.rsp = st.rbp
-        }
-        Mnemonic::Leave => {
-            st.rsp = st.rbp.map(|s| s + 8);
-            st.rbp = None;
         }
         _ => {
             let written = |target: Register| {
@@ -474,14 +761,371 @@ fn step(
                 FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
             ) && written(Register::RSP)
             {
-                st.rsp = None;
-            }
-            if written(Register::RBP) {
-                st.rbp = None;
+                st.rsp = match computed {
+                    Some(Place::At(s)) if op0 == Register::RSP => Some(s),
+                    _ => None,
+                };
             }
         }
     }
     (found, inherited)
+}
+
+/// The values after `instr` adds to or subtracts from a register or word that holds `values`,
+/// `size` bytes, where the analysis knows what it adds.
+fn arithmetic(instr: &Instruction, values: &BTreeSet<i64>, size: usize) -> Option<BTreeSet<i64>> {
+    let delta = match instr.mnemonic() {
+        Mnemonic::Inc => 1,
+        Mnemonic::Dec => -1,
+        Mnemonic::Add | Mnemonic::Sub => {
+            let i = immediate(instr, 1)?;
+            if instr.mnemonic() == Mnemonic::Sub {
+                -i
+            } else {
+                i
+            }
+        }
+        _ => return None,
+    };
+    Some(
+        values
+            .iter()
+            .map(|&v| truncate(v.wrapping_add(delta), size))
+            .collect(),
+    )
+}
+
+/// The immediate operand `i` of `instr`, sign-extended as the instruction extends it.
+fn immediate(instr: &Instruction, i: u32) -> Option<i64> {
+    match instr.op_kind(i) {
+        OpKind::Immediate8
+        | OpKind::Immediate16
+        | OpKind::Immediate32
+        | OpKind::Immediate64
+        | OpKind::Immediate8to16
+        | OpKind::Immediate8to32
+        | OpKind::Immediate8to64
+        | OpKind::Immediate32to64 => Some(instr.immediate(i) as i64),
+        _ => None,
+    }
+}
+
+/// The values that the destination register of `instr` holds after it, where the analysis knows
+/// them: from constants, moves, `lea`, additions, shifts and masks of known values, and values
+/// spilled and loaded back, `loaded`.
+fn computed_values(
+    instr: &Instruction,
+    st: &State,
+    loaded: Option<BTreeSet<i64>>,
+) -> Option<BTreeSet<i64>> {
+    if instr.op_kind(0) != OpKind::Register {
+        return None;
+    }
+    let size = instr.op0_register().size();
+    let of = |r: Register| st.value_of(r);
+    let fit = |set: Values| values::fit(set.into_iter().map(|v| truncate(v, size)).collect());
+    let pairs =
+        |a: &Values, b: &Values, f: &dyn Fn(i64, i64) -> i64| values::pairs(a, b, f).and_then(fit);
+    let op1 = || match instr.op_kind(1) {
+        OpKind::Register => of(instr.op1_register()),
+        _ => immediate(instr, 1).map(|i| BTreeSet::from([i])),
+    };
+    match instr.mnemonic() {
+        _ if zeroes(instr) => Some(BTreeSet::from([0])),
+        Mnemonic::Mov if instr.op_kind(1) == OpKind::Memory => loaded.and_then(fit),
+        Mnemonic::Pop => loaded.and_then(fit),
+        Mnemonic::Mov | Mnemonic::Movzx => op1().and_then(fit),
+        Mnemonic::Lea => {
+            if st.place(instr.memory_base()).is_some() || st.place(instr.memory_index()).is_some() {
+                return None;
+            }
+            let base = match instr.memory_base() {
+                Register::None => BTreeSet::from([0]),
+                b => of(b)?,
+            };
+            let index = match instr.memory_index() {
+                Register::None => BTreeSet::from([0]),
+                x => of(x)?,
+            };
+            let scale = i64::from(instr.memory_index_scale());
+            let d = instr.memory_displacement64() as i64;
+            pairs(&base, &index, &|b, x| {
+                b.wrapping_add(x.wrapping_mul(scale)).wrapping_add(d)
+            })
+        }
+        Mnemonic::Add | Mnemonic::Sub => {
+            let a = of(instr.op0_register())?;
+            let b = op1()?;
+            if instr.mnemonic() == Mnemonic::Sub {
+                pairs(&a, &b, &|x, y| x.wrapping_sub(y))
+            } else {
+                pairs(&a, &b, &|x, y| x.wrapping_add(y))
+            }
+        }
+        Mnemonic::Inc | Mnemonic::Dec => arithmetic(instr, &of(instr.op0_register())?, size),
+        Mnemonic::Shl => {
+            let n = immediate(instr, 1)?;
+            fit(of(instr.op0_register())?
+                .iter()
+                .map(|&v| v.wrapping_shl(n as u32))
+                .collect())
+        }
+        Mnemonic::Shr => {
+            let n = immediate(instr, 1)?;
+            fit(of(instr.op0_register())?
+                .iter()
+                .map(|&v| (truncate(v, size) as u64 >> n) as i64)
+                .collect())
+        }
+        Mnemonic::And => {
+            let a = of(instr.op0_register())?;
+            let b = op1()?;
+            pairs(&a, &b, &|x, y| x & y)
+        }
+        _ => None,
+    }
+}
+
+/// The comparison of a register or a word of the stack with a constant that `instr` makes, if it
+/// makes one: `cmp` with an immediate or a register of one known value, `test` of a register with
+/// itself, which compares it with 0, and `test` with an immediate, a test of its bits.
+fn compared(instr: &Instruction, st: &State) -> Option<Comparison<Compared>> {
+    let what = |i: u32| match instr.op_kind(i) {
+        OpKind::Register => Some((
+            Compared::Reg(instr.op_register(i)),
+            instr.op_register(i).size(),
+        )),
+        OpKind::Memory => match st.address(
+            instr.memory_base(),
+            instr.memory_index(),
+            instr.memory_index_scale(),
+            instr.memory_displacement64(),
+        ) {
+            Some(Place::At(o)) => Some((Compared::Slot(o), instr.memory_size().size())),
+            _ => None,
+        },
+        _ => None,
+    };
+    match instr.mnemonic() {
+        Mnemonic::Cmp => {
+            let (target, size) = what(0)?;
+            let constant = match instr.op_kind(1) {
+                OpKind::Register => {
+                    let v = st.value_of(instr.op1_register())?;
+                    (v.len() == 1).then(|| *v.iter().next().unwrap_or(&0))?
+                }
+                _ => immediate(instr, 1)?,
+            };
+            Some(Comparison::with(target, constant, size))
+        }
+        Mnemonic::Test if same_registers(instr, 0, 1) => {
+            let (target, size) = what(0)?;
+            Some(Comparison::with(target, 0, size))
+        }
+        Mnemonic::Test => {
+            let (target, size) = what(0)?;
+            Some(Comparison {
+                test: true,
+                ..Comparison::with(target, immediate(instr, 1)?, size)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The condition of a conditional branch of x86-64, as the analysis narrows values by it.
+fn condition(cc: ConditionCode) -> Option<Cond> {
+    Some(match cc {
+        ConditionCode::e => Cond::Eq,
+        ConditionCode::ne => Cond::Ne,
+        ConditionCode::b => Cond::Ult,
+        ConditionCode::ae => Cond::Uge,
+        ConditionCode::a => Cond::Ugt,
+        ConditionCode::be => Cond::Ule,
+        ConditionCode::l => Cond::Slt,
+        ConditionCode::ge => Cond::Sge,
+        ConditionCode::g => Cond::Sgt,
+        ConditionCode::le => Cond::Sle,
+        ConditionCode::s => Cond::Neg,
+        ConditionCode::ns => Cond::NonNeg,
+        _ => return None,
+    })
+}
+
+/// The state on the edge of a conditional branch `instr` that is `taken` or not: the values of
+/// what the flags compared, kept where they let the branch go that way. `None` if none does,
+/// an edge that the code never takes.
+fn refine(st: &State, instr: &Instruction, taken: bool) -> Option<State> {
+    let cond = condition(instr.condition_code());
+    if let Some(holds) = st
+        .addresses
+        .zip(cond)
+        .and_then(|((x, y), cond)| values::addresses_hold(cond, x, y))
+    {
+        return (holds == taken).then(|| st.clone());
+    }
+    let (Some(cmp), Some(cond)) = (st.compared, cond) else {
+        return Some(st.clone());
+    };
+    let values = match cmp.loc {
+        Compared::Reg(r) => st.value_of(r),
+        Compared::Slot(o) => st.slot_values.get(&o).map(|(_, v)| v.clone()),
+        Compared::Kept => st.kept.clone(),
+    };
+    let Some(values) = values else {
+        return Some(st.clone());
+    };
+    let kept = cmp.narrow(&values, cond, taken)?;
+    let mut out = st.clone();
+    match cmp.loc {
+        Compared::Reg(r) => {
+            // The register compared keeps the values that pass, its full register those whose
+            // low part does.
+            let full = r.full_register();
+            if r != full {
+                if let Some(v) = out.values.get(&full).cloned() {
+                    let passing: Values = v
+                        .into_iter()
+                        .filter(|&x| kept.contains(&truncate(x, r.size())))
+                        .collect();
+                    out.values.insert(full, passing);
+                }
+            }
+            out.values.insert(r, kept);
+        }
+        Compared::Slot(o) => {
+            if let Some(entry) = out.slot_values.get_mut(&o) {
+                entry.1 = kept;
+            }
+        }
+        Compared::Kept => out.kept = Some(kept),
+    }
+    Some(out)
+}
+
+/// Before the register or word that the flags compared changes: its values `before` move to
+/// [`State::kept`], which the comparison then names, so that a branch on the flags still goes
+/// the one way that they allow.
+fn keep_compared(st: &mut State, before: Option<Values>) {
+    match (before, st.compared.as_mut()) {
+        (Some(v), Some(c)) => {
+            c.loc = Compared::Kept;
+            st.kept = Some(v);
+        }
+        _ => {
+            st.compared = None;
+            st.kept = None;
+        }
+    }
+}
+
+/// Forgets what the flags held, as they change.
+fn forget_flags(st: &mut State) {
+    st.compared = None;
+    st.kept = None;
+    st.addresses = None;
+}
+
+/// The offset of the exact address on the stack that operand `i` of `instr` holds: a register,
+/// or a word spilled to the stack.
+fn address_operand(instr: &Instruction, st: &State, i: u32) -> Option<i64> {
+    let place = match instr.op_kind(i) {
+        OpKind::Register if instr.op_register(i).size() == 8 => st.place(instr.op_register(i)),
+        OpKind::Memory if instr.memory_size().size() == 8 => {
+            let slot = st.address(
+                instr.memory_base(),
+                instr.memory_index(),
+                instr.memory_index_scale(),
+                instr.memory_displacement64(),
+            )?;
+            match slot {
+                Place::At(_) => st.stack.load(Some(slot), 8, 8, false).1,
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    match place {
+        Some(Place::At(x)) => Some(x),
+        _ => None,
+    }
+}
+
+/// Where the general registers that `instr` writes point on the stack, from the state before it:
+/// a move, a `lea` or an addition of an immediate keeps the place of its source, an addition of an
+/// index to an address points from that address up, a load gives the address spilled where it
+/// loads, `loaded`, and anything else computed from an address on the stack may point anywhere.
+fn computed_place(instr: &Instruction, st: &State, loaded: Option<Place>) -> Option<Place> {
+    let reg = |i: u32| (instr.op_kind(i) == OpKind::Register).then(|| instr.op_register(i));
+    let immediate = |i: u32| match instr.op_kind(i) {
+        OpKind::Immediate8
+        | OpKind::Immediate16
+        | OpKind::Immediate32
+        | OpKind::Immediate8to16
+        | OpKind::Immediate8to32
+        | OpKind::Immediate8to64
+        | OpKind::Immediate32to64 => Some(instr.immediate(i) as i64),
+        _ => None,
+    };
+    let anywhere = || {
+        (0..instr.op_count())
+            .filter_map(reg)
+            .any(|r| st.place(r).is_some())
+            .then_some(Place::Anywhere)
+    };
+    let wide = |r: Register| r.size() == 8;
+    match instr.mnemonic() {
+        _ if zeroes(instr) => None,
+        Mnemonic::Lea => st.address(
+            instr.memory_base(),
+            instr.memory_index(),
+            instr.memory_index_scale(),
+            instr.memory_displacement64(),
+        ),
+        Mnemonic::Pop | Mnemonic::Leave => loaded,
+        Mnemonic::Mov if instr.op_kind(1) == OpKind::Memory => loaded,
+        Mnemonic::Mov => match reg(1) {
+            Some(r) if wide(r) => st.place(r),
+            Some(r) => st.place(r).map(|_| Place::Anywhere),
+            None => None,
+        },
+        Mnemonic::Add | Mnemonic::Sub => match (reg(0), immediate(1), reg(1)) {
+            (Some(d), Some(i), _) => {
+                let i = if instr.mnemonic() == Mnemonic::Sub {
+                    -i
+                } else {
+                    i
+                };
+                st.place(d).map(|p| {
+                    if wide(d) {
+                        p.offset(i)
+                    } else {
+                        Place::Anywhere
+                    }
+                })
+            }
+            (Some(d), None, Some(x)) if instr.mnemonic() == Mnemonic::Add && wide(d) => {
+                match (st.place(d), st.place(x)) {
+                    (None, None) => None,
+                    (Some(p), None) | (None, Some(p)) => Some(p.plus_index()),
+                    _ => Some(Place::Anywhere),
+                }
+            }
+            _ => anywhere(),
+        },
+        Mnemonic::Inc | Mnemonic::Dec => match reg(0) {
+            Some(d) if wide(d) => {
+                let i = if instr.mnemonic() == Mnemonic::Dec {
+                    -1
+                } else {
+                    1
+                };
+                st.place(d).map(|p| p.offset(i))
+            }
+            _ => anywhere(),
+        },
+        _ => anywhere(),
+    }
 }
 
 /// The target of a call or jump through a pointer at a fixed address, `call [rip + slot]`, when the
@@ -496,9 +1140,48 @@ fn pointer_target(instr: &Instruction, calls: &Calls<'_, '_>) -> Option<u64> {
         .flatten()
 }
 
+/// A call of a helper of the runtime: its effect on memory and on the registers, by what it does.
+fn call_helper(st: &mut State, h: Helper) {
+    let arg = |i: usize| ARGUMENTS[i];
+    forget_flags(st);
+    let inputs = (0..4).any(|i| st.secret(arg(i)));
+    // The secret that the helper may leave in its results and scratch registers.
+    let data = match h {
+        Helper::Fill { dst, fill, .. } => {
+            let value = fill.is_some_and(|f| st.secret(arg(f)));
+            let place = st.place(arg(dst)).map(Place::indexed);
+            st.stack.store(place, 8, value, None, 8, false, false);
+            value
+        }
+        Helper::Copy { dst, src, .. } => {
+            let from = st.place(arg(src)).map(Place::indexed);
+            let (value, pointer) = st.stack.load(from, 8, 8, false);
+            let place = st.place(arg(dst)).map(Place::indexed);
+            st.stack.store(place, 8, value, pointer, 8, false, false);
+            value
+        }
+        _ => inputs,
+    };
+    // A fill or a copy returns its destination in the first argument register.
+    let fills = matches!(h, Helper::Fill { .. } | Helper::Copy { .. });
+    let results = RESULTS.into_iter().filter(|&r| !(fills && r == arg(0)));
+    for r in CLOBBERED.into_iter().chain(results) {
+        st.clean_low.remove(&r.full_register());
+        if data {
+            st.regs.insert(r.full_register());
+        } else {
+            st.regs.remove(&r.full_register());
+        }
+        st.set_values(r, None);
+        st.unchanged.remove(&r.full_register());
+        st.set_place(r, None);
+    }
+}
+
 /// The calls that an analysis follows, and the summaries of the functions already analyzed.
 pub(super) struct Calls<'r, 'a> {
     resolve: &'r dyn Fn(u64) -> Option<Callee<'a>>,
+    helper: &'r Helpers<'r>,
     /// The value of a pointer at an address in the file, where the file gives it.
     pointer: &'r dyn Fn(u64) -> Option<u64>,
     done: BTreeMap<(u64, Entry), Summary>,
@@ -517,10 +1200,12 @@ impl<'r, 'a> Calls<'r, 'a> {
     pub(super) fn new(
         resolve: &'r dyn Fn(u64) -> Option<Callee<'a>>,
         pointer: &'r dyn Fn(u64) -> Option<u64>,
+        helper: &'r Helpers<'r>,
     ) -> Self {
         Calls {
             resolve,
             pointer,
+            helper,
             done: BTreeMap::new(),
             active: Vec::new(),
         }
@@ -586,37 +1271,44 @@ pub(super) fn analyze(
     };
 
     let mut infos = InstructionInfoFactory::new();
-    let mut states: Vec<Option<State>> = vec![None; instrs.len()];
-    let mut start = State::entry();
+    let mut start = State::entry(entry.incoming_secret);
     start.regs.extend(entry.regs.iter().copied());
-    start.incoming_secret = entry.incoming_secret;
-    states[0] = Some(start);
-    let mut work = vec![0];
-    while let Some(i) = work.pop() {
-        let Some(mut st) = states[i].clone() else {
-            continue;
+    // Steps the instruction at index `i`, with what it finds there, and says what follows it: a
+    // conditional branch narrows the values that the flags compared, on each edge.
+    let mut advance = |i: u64, st: &mut State| -> (Next<State>, Vec<Kind>, Vec<Finding>) {
+        let i = i as usize;
+        let x = &instrs[i];
+        if x.is_invalid() {
+            return (Next::Edges(Vec::new()), vec![Kind::Undecodable], Vec::new());
+        }
+        let (kinds, inherited) = step(x, st, &mut infos, calls, bounds);
+        let branch = x.flow_control() == FlowControl::ConditionalBranch;
+        let target = at.get(&x.near_branch_target()).copied();
+        let after = successors(i);
+        let next = match after.as_slice() {
+            [s] if !branch => Next::One(*s as u64),
+            _ => Next::Edges(
+                after
+                    .iter()
+                    .filter_map(|&s| {
+                        let edge = if branch && target != Some(i + 1) {
+                            refine(st, x, Some(s) == target)
+                        } else {
+                            Some(st.clone())
+                        };
+                        Some((s as u64, edge?))
+                    })
+                    .collect(),
+            ),
         };
-        if !instrs[i].is_invalid() {
-            step(&instrs[i], &mut st, &mut infos, calls, bounds);
-        }
-        for s in successors(i) {
-            let changed = match &mut states[s] {
-                Some(old) => old.join(&st),
-                empty => {
-                    *empty = Some(st.clone());
-                    true
-                }
-            };
-            if changed {
-                work.push(s);
-            }
-        }
-    }
+        (next, kinds, inherited)
+    };
+    let analysis = Analysis::run(start, State::key, State::join, |i, st| advance(i, st).0);
 
     let mut formatter = IntelFormatter::new();
     let mut summary = Summary::default();
-    for (x, st) in instrs.iter().zip(&states) {
-        let Some(st) = st else { continue };
+    analysis.replay(|i, st| {
+        let x = &instrs[i as usize];
         if x.flow_control() == FlowControl::Return {
             summary.returns_secret |= RESULTS.iter().any(|&r| st.secret(r));
         }
@@ -626,11 +1318,7 @@ pub(super) fn analyze(
         {
             summary.returns_secret = true;
         }
-        let (kinds, inherited) = if x.is_invalid() {
-            (vec![Kind::Undecodable], Vec::new())
-        } else {
-            step(x, &mut st.clone(), &mut infos, calls, bounds)
-        };
+        let (next, kinds, inherited) = advance(i, st);
         for kind in kinds {
             let mut instruction = String::new();
             formatter.format(x, &mut instruction);
@@ -641,6 +1329,7 @@ pub(super) fn analyze(
             });
         }
         summary.findings.extend(inherited);
-    }
+        next
+    });
     summary
 }

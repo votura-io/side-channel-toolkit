@@ -399,6 +399,21 @@ fn rv32(code: &[u8]) -> Vec<(u64, Kind)> {
     findings(Arch::Riscv32, code)
 }
 
+/// Thumb: the 16-bit `b` without a condition jumps over an instruction that would make the
+/// secret public, to a load at the secret address. ct-asmcheck 0.1.10 took its target 2 bytes
+/// short, ran the skipped instruction, and missed the load.
+#[test]
+fn thumb_short_branch_lands_on_its_target() {
+    let code = [
+        0x00, 0x68, // 0: ldr r0, [r0]
+        0x00, 0xe0, // 2: b 0x6
+        0x00, 0x20, // 4: movs r0, #0
+        0x09, 0x58, // 6: ldr r1, [r1, r0]
+        0x70, 0x47, // 8: bx lr
+    ];
+    assert_eq!(thumb(&code), [(0x6, Kind::Address)]);
+}
+
 /// Thumb: a branch, an address and a divisor that depend on a secret.
 #[test]
 fn thumb_branch_address_and_division() {
@@ -651,4 +666,494 @@ fn riscv_what_stays_public() {
         0x82, 0x80, // 8: ret
     ];
     assert_eq!(rv64(&select), vec![]);
+}
+
+// A secret stored through another register that holds an address on the stack, then loaded
+// through the stack pointer and branched on. ct-asmcheck 0.1.10 and earlier did not record such a
+// store and took the value loaded back as public, on every architecture.
+
+#[test]
+fn x86_a_store_through_an_address_of_the_stack() {
+    let code = [
+        0x48, 0x83, 0xec, 0x10, // 0: sub rsp, 0x10
+        0x48, 0x8d, 0x74, 0x24, 0x08, // 4: lea rsi, [rsp + 0x8]
+        0x48, 0x8b, 0x07, // 9: mov rax, [rdi]
+        0x48, 0x89, 0x06, // c: mov [rsi], rax
+        0x48, 0x8b, 0x54, 0x24, 0x08, // f: mov rdx, [rsp + 0x8]
+        0x48, 0x85, 0xd2, // 14: test rdx, rdx
+        0x74, 0x05, // 17: je 0x1e
+        0xb9, 0x01, 0x00, 0x00, 0x00, // 19: mov ecx, 0x1
+        0x48, 0x83, 0xc4, 0x10, // 1e: add rsp, 0x10
+        0xc3, // 22: ret
+    ];
+    assert_eq!(x86(&code), [(0x17, Kind::Branch)]);
+}
+
+#[test]
+fn a64_a_store_through_an_address_of_the_stack() {
+    let code = [
+        0xd10043ff, // 0: sub sp, sp, #0x10
+        0x910023e1, // 4: add x1, sp, #0x8
+        0xf9400000, // 8: ldr x0, [x0]
+        0xf9000020, // c: str x0, [x1]
+        0xf94007e2, // 10: ldr x2, [sp, #0x8]
+        0xb4000042, // 14: cbz x2, 0x1c
+        0xd2800023, // 18: mov x3, #0x1
+        0x910043ff, // 1c: add sp, sp, #0x10
+        0xd65f03c0, // 20: ret
+    ];
+    assert_eq!(a64(&code), [(0x14, Kind::Branch)]);
+}
+
+#[test]
+fn thumb_a_store_through_an_address_of_the_stack() {
+    let code = [
+        0x84, 0xb0, // 0: sub sp, #0x10
+        0x02, 0xa9, // 2: add r1, sp, #0x8
+        0x00, 0x68, // 4: ldr r0, [r0]
+        0x08, 0x60, // 6: str r0, [r1]
+        0x02, 0x9a, // 8: ldr r2, [sp, #0x8]
+        0x00, 0x2a, // a: cmp r2, #0x0
+        0x00, 0xd0, // c: beq 0x10
+        0x01, 0x23, // e: movs r3, #0x1
+        0x04, 0xb0, // 10: add sp, #0x10
+        0x70, 0x47, // 12: bx lr
+    ];
+    assert_eq!(thumb(&code), [(0xc, Kind::Branch)]);
+}
+
+#[test]
+fn rv64_a_store_through_an_address_of_the_stack() {
+    let code = [
+        0x41, 0x11, // 0: addi sp, sp, -0x10
+        0x2c, 0x00, // 2: addi a1, sp, 0x8
+        0x08, 0x61, // 4: ld a0, 0x0(a0)
+        0x88, 0xe1, // 6: sd a0, 0x0(a1)
+        0x22, 0x66, // 8: ld a2, 0x8(sp)
+        0x11, 0xc2, // a: beqz a2, 0xe
+        0x85, 0x46, // c: li a3, 0x1
+        0x41, 0x01, // e: addi sp, sp, 0x10
+        0x82, 0x80, // 10: ret
+    ];
+    assert_eq!(rv64(&code), [(0xa, Kind::Branch)]);
+}
+
+/// An address on the stack spilled and loaded back is still one: a secret stored through it
+/// reaches the stack.
+#[test]
+fn rv64_an_address_of_the_stack_spilled_and_loaded_back() {
+    let code = [
+        0x01, 0x11, // 0: addi sp, sp, -0x20
+        0x0c, 0x08, // 2: addi a1, sp, 0x10
+        0x2e, 0xe0, // 4: sd a1, 0x0(sp)
+        0x02, 0x66, // 6: ld a2, 0x0(sp)
+        0x08, 0x61, // 8: ld a0, 0x0(a0)
+        0x08, 0xe2, // a: sd a0, 0x0(a2)
+        0xc2, 0x66, // c: ld a3, 0x10(sp)
+        0x91, 0xc2, // e: beqz a3, 0x12
+        0x05, 0x47, // 10: li a4, 0x1
+        0x05, 0x61, // 12: addi sp, sp, 0x20
+        0x82, 0x80, // 14: ret
+    ];
+    assert_eq!(rv64(&code), [(0xe, Kind::Branch)]);
+}
+
+/// A secret stored at an index that the analysis does not know may land anywhere on the stack,
+/// below the address it is added to too, since a compiler may index an array from its end: the
+/// public word stored at the bottom of the frame may then hold it.
+#[test]
+fn thumb_a_store_at_an_unknown_index_may_land_anywhere() {
+    let code = [
+        0x88, 0xb0, // 0: sub sp, #0x20
+        0x00, 0x23, // 2: movs r3, #0x0
+        0x00, 0x93, // 4: str r3, [sp]
+        0x04, 0xa9, // 6: add r1, sp, #0x10
+        0x00, 0x68, // 8: ldr r0, [r0]
+        0x88, 0x50, // a: str r0, [r1, r2]
+        0x00, 0x9b, // c: ldr r3, [sp]
+        0x00, 0x2b, // e: cmp r3, #0x0
+        0x00, 0xd0, // 10: beq 0x14
+        0x01, 0x23, // 12: movs r3, #0x1
+        0x08, 0xb0, // 14: add sp, #0x20
+        0x70, 0x47, // 16: bx lr
+    ];
+    assert_eq!(thumb(&code), [(0x10, Kind::Branch)]);
+}
+
+/// A loop that stores a secret at the indices 0 and 1 of an array on the stack, by a counter
+/// compared with 2: the analysis knows the indices, so a public pointer spilled above the array
+/// stays public when it is loaded back and used as an address.
+#[test]
+fn x86_a_loop_with_known_indices_into_the_stack() {
+    let code = [
+        0x48, 0x83, 0xec, 0x28, // 0: sub rsp, 0x28
+        0x48, 0x89, 0x74, 0x24, 0x20, // 4: mov [rsp + 0x20], rsi
+        0x8b, 0x07, // 9: mov eax, [rdi]
+        0x31, 0xc9, // b: xor ecx, ecx
+        0x89, 0x44, 0x8c, 0x08, // d: mov [rsp + 4*rcx + 0x8], eax
+        0x48, 0x83, 0xc1, 0x01, // 11: add rcx, 0x1
+        0x48, 0x83, 0xf9, 0x02, // 15: cmp rcx, 0x2
+        0x75, 0xf2, // 19: jne 0xd
+        0x48, 0x8b, 0x54, 0x24, 0x20, // 1b: mov rdx, [rsp + 0x20]
+        0x8b, 0x12, // 20: mov edx, [rdx]
+        0x48, 0x83, 0xc4, 0x28, // 22: add rsp, 0x28
+        0xc3, // 26: ret
+    ];
+    assert_eq!(x86(&code), []);
+}
+
+/// ARMv6-M branches far within a function with `bl`, which does not return: the analysis goes on
+/// at its target, past the `movs` that would make the index public, and reports no call.
+#[test]
+fn thumb_a_far_branch_by_bl_is_no_call() {
+    let code = [
+        0x80, 0xb5, // 0: push {r7, lr}
+        0x00, 0x68, // 2: ldr r0, [r0]
+        0x00, 0xf0, 0x01, 0xf8, // 4: bl 0xa
+        0x00, 0x20, // 8: movs r0, #0x0
+        0x09, 0x58, // a: ldr r1, [r1, r0]
+        0x80, 0xbd, // c: pop {r7, pc}
+    ];
+    assert_eq!(thumb(&code), [(0xa, Kind::Address)]);
+}
+
+/// A counted loop that stores a secret at the indices 0 to 3 of an array on the stack, below a
+/// public pointer spilled above it, which is loaded back and followed: the checker knows the
+/// indices, from the counter and the branch that tests it, so the pointer stays public.
+#[test]
+fn thumb_a_counted_loop_keeps_the_stack_above_its_array() {
+    let code = [
+        0x88, 0xb0, // 0: sub sp, #0x20
+        0x07, 0x91, // 2: str r1, [sp, #0x1c]
+        0x00, 0x68, // 4: ldr r0, [r0]
+        0x00, 0x22, // 6: movs r2, #0x0
+        0x93, 0x00, // 8: lsls r3, r2, #0x2
+        0x6b, 0x44, // a: add r3, sp, r3
+        0x18, 0x60, // c: str r0, [r3]
+        0x01, 0x32, // e: adds r2, #0x1
+        0x04, 0x2a, // 10: cmp r2, #0x4
+        0xf9, 0xd1, // 12: bne 0x8
+        0x07, 0x99, // 14: ldr r1, [sp, #0x1c]
+        0x09, 0x68, // 16: ldr r1, [r1]
+        0x08, 0xb0, // 18: add sp, #0x20
+        0x70, 0x47, // 1a: bx lr
+    ];
+    assert_eq!(thumb(&code), []);
+}
+
+/// A pointer that steps through an array on the stack until it meets the address of its end,
+/// storing a secret, below a public pointer spilled above the array: two addresses on the stack
+/// compare as their offsets do, so the loop stops at the end and the spilled pointer stays public.
+#[test]
+fn thumb_a_pointer_loop_stops_at_the_end_of_its_array() {
+    let code = [
+        0x88, 0xb0, // 0: sub sp, #0x20
+        0x07, 0x91, // 2: str r1, [sp, #0x1c]
+        0x00, 0x68, // 4: ldr r0, [r0]
+        0x69, 0x46, // 6: mov r1, sp
+        0x04, 0xaa, // 8: add r2, sp, #0x10
+        0x08, 0x60, // a: str r0, [r1]
+        0x04, 0x31, // c: adds r1, #0x4
+        0x91, 0x42, // e: cmp r1, r2
+        0xfb, 0xd1, // 10: bne 0xa
+        0x07, 0x99, // 12: ldr r1, [sp, #0x1c]
+        0x09, 0x68, // 14: ldr r1, [r1]
+        0x08, 0xb0, // 16: add sp, #0x20
+        0x70, 0x47, // 18: bx lr
+    ];
+    assert_eq!(thumb(&code), []);
+}
+
+/// A loop that counts down a counter kept on the stack and compares it before it loads the next
+/// value into the same register, as rustc does in the masked shuffle: the flags still hold the
+/// comparison of the old value, so the loop stops after its four passes, and its stores stay below
+/// the spilled pointer.
+#[test]
+fn thumb_a_comparison_outlives_its_register() {
+    let code = [
+        0x88, 0xb0, // 0: sub sp, #0x20
+        0x07, 0x91, // 2: str r1, [sp, #0x1c]
+        0x00, 0x68, // 4: ldr r0, [r0]
+        0x04, 0x22, // 6: movs r2, #0x4
+        0x06, 0x92, // 8: str r2, [sp, #0x18]
+        0x06, 0x9a, // a: ldr r2, [sp, #0x18]
+        0x53, 0x1e, // c: subs r3, r2, #0x1
+        0x99, 0x00, // e: lsls r1, r3, #0x2
+        0x69, 0x44, // 10: add r1, sp, r1
+        0x08, 0x60, // 12: str r0, [r1]
+        0x01, 0x2a, // 14: cmp r2, #0x1
+        0x06, 0x93, // 16: str r3, [sp, #0x18]
+        0x06, 0x9a, // 18: ldr r2, [sp, #0x18]
+        0xf6, 0xd8, // 1a: bhi 0xa
+        0x07, 0x99, // 1c: ldr r1, [sp, #0x1c]
+        0x09, 0x68, // 1e: ldr r1, [r1]
+        0x08, 0xb0, // 20: add sp, #0x20
+        0x70, 0x47, // 22: bx lr
+    ];
+    assert_eq!(thumb(&code), []);
+}
+
+/// `vst1` with a register after the brackets stores at the base and then moves it by that
+/// register, 8 here: the secret stored through the moved base lands right after the 16 zero bytes,
+/// below the spilled pointer.
+#[test]
+fn thumb_a_vector_store_moves_its_base_by_a_register() {
+    let code = [
+        0x88, 0xb0, // 0: sub sp, #0x20
+        0x07, 0x91, // 2: str r1, [sp, #0x1c]
+        0x00, 0x68, // 4: ldr r0, [r0]
+        0x6e, 0x46, // 6: mov r6, sp
+        0x08, 0x22, // 8: movs r2, #0x8
+        0xc0, 0xef, 0x50, 0x00, // a: vmov.i32 q8, #0x0
+        0x46, 0xf9, 0xc2, 0x0a, // e: vst1.64 {d16, d17}, [r6], r2
+        0x30, 0x60, // 12: str r0, [r6]
+        0x07, 0x99, // 14: ldr r1, [sp, #0x1c]
+        0x09, 0x68, // 16: ldr r1, [r1]
+        0x08, 0xb0, // 18: add sp, #0x20
+        0x70, 0x47, // 1a: bx lr
+    ];
+    assert_eq!(thumb(&code), []);
+}
+
+/// An address minus an index of known value, as a loop counts down from the end of an array: the
+/// secret lands at an exact place below the spilled pointer.
+#[test]
+fn thumb_an_address_minus_a_known_index_stays_exact() {
+    let code = [
+        0x88, 0xb0, // 0: sub sp, #0x20
+        0x07, 0x91, // 2: str r1, [sp, #0x1c]
+        0x00, 0x68, // 4: ldr r0, [r0]
+        0x02, 0x22, // 6: movs r2, #0x2
+        0x04, 0xab, // 8: add r3, sp, #0x10
+        0xa3, 0xeb, 0xc2, 0x03, // a: sub.w r3, r3, r2, lsl #3
+        0x18, 0x60, // e: str r0, [r3]
+        0x07, 0x99, // 10: ldr r1, [sp, #0x1c]
+        0x09, 0x68, // 12: ldr r1, [r1]
+        0x08, 0xb0, // 14: add sp, #0x20
+        0x70, 0x47, // 16: bx lr
+    ];
+    assert_eq!(thumb(&code), []);
+}
+
+/// `vmrs` moves the flags of a floating-point comparison into the flags, which no longer hold the
+/// comparison of `r0` before it: the branch may go either way, and the load at a secret address
+/// after it runs.
+#[test]
+fn thumb_vmrs_replaces_the_comparison_in_the_flags() {
+    let code = [
+        0x02, 0x68, // 0: ldr r2, [r0]
+        0x05, 0x20, // 2: movs r0, #0x5
+        0x05, 0x28, // 4: cmp r0, #0x5
+        0xb4, 0xee, 0x60, 0x0a, // 6: vcmp.f32 s0, s1
+        0xf1, 0xee, 0x10, 0xfa, // a: vmrs APSR_nzcv, fpscr
+        0x00, 0xd0, // e: beq 0x12
+        0x89, 0x58, // 10: ldr r1, [r1, r2]
+        0x70, 0x47, // 12: bx lr
+    ];
+    assert_eq!(thumb(&code), [(0x10, Kind::Address)]);
+}
+
+#[test]
+fn a64_a_counted_loop_keeps_the_stack_above_its_array() {
+    let code = [
+        0xd10103ff, // 0: sub sp, sp, #0x40
+        0xf9001fe1, // 4: str x1, [sp, #0x38]
+        0xf9400000, // 8: ldr x0, [x0]
+        0xd2800002, // c: mov x2, #0x0
+        0xf8227be0, // 10: str x0, [sp, x2, lsl #3]
+        0x91000442, // 14: add x2, x2, #0x1
+        0xf100105f, // 18: cmp x2, #0x4
+        0x54ffffa1, // 1c: b.ne 0x10
+        0xf9401fe1, // 20: ldr x1, [sp, #0x38]
+        0xf9400021, // 24: ldr x1, [x1]
+        0x910103ff, // 28: add sp, sp, #0x40
+        0xd65f03c0, // 2c: ret
+    ];
+    assert_eq!(a64(&code), []);
+}
+
+#[test]
+fn a64_a_pointer_loop_stops_at_the_end_of_its_array() {
+    let code = [
+        0xd10103ff, // 0: sub sp, sp, #0x40
+        0xf9001fe1, // 4: str x1, [sp, #0x38]
+        0xf9400000, // 8: ldr x0, [x0]
+        0x910003e1, // c: mov x1, sp
+        0x910083e2, // 10: add x2, sp, #0x20
+        0xf8008420, // 14: str x0, [x1], #0x8
+        0xeb02003f, // 18: cmp x1, x2
+        0x54ffffc1, // 1c: b.ne 0x14
+        0xf9401fe1, // 20: ldr x1, [sp, #0x38]
+        0xf9400021, // 24: ldr x1, [x1]
+        0x910103ff, // 28: add sp, sp, #0x40
+        0xd65f03c0, // 2c: ret
+    ];
+    assert_eq!(a64(&code), []);
+}
+
+/// An address plus an index of known value, shifted: an exact place.
+#[test]
+fn a64_an_address_plus_a_known_index_stays_exact() {
+    let code = [
+        0xd10103ff, // 0: sub sp, sp, #0x40
+        0xf9001fe1, // 4: str x1, [sp, #0x38]
+        0xf9400000, // 8: ldr x0, [x0]
+        0xd2800042, // c: mov x2, #0x2
+        0x8b226fe3, // 10: add x3, sp, x2, lsl #3
+        0xf9000060, // 14: str x0, [x3]
+        0xf9401fe1, // 18: ldr x1, [sp, #0x38]
+        0xf9400021, // 1c: ldr x1, [x1]
+        0x910103ff, // 20: add sp, sp, #0x40
+        0xd65f03c0, // 24: ret
+    ];
+    assert_eq!(a64(&code), []);
+}
+
+#[test]
+fn a64_a_comparison_outlives_its_register() {
+    let code = [
+        0xd10103ff, // 0: sub sp, sp, #0x40
+        0xf9001fe1, // 4: str x1, [sp, #0x38]
+        0xf9400000, // 8: ldr x0, [x0]
+        0xd2800082, // c: mov x2, #0x4
+        0xf9001be2, // 10: str x2, [sp, #0x30]
+        0xf9401be2, // 14: ldr x2, [sp, #0x30]
+        0xd1000443, // 18: sub x3, x2, #0x1
+        0xf8237be0, // 1c: str x0, [sp, x3, lsl #3]
+        0xf100045f, // 20: cmp x2, #0x1
+        0xf9001be3, // 24: str x3, [sp, #0x30]
+        0xf9401be2, // 28: ldr x2, [sp, #0x30]
+        0x54ffff48, // 2c: b.hi 0x14
+        0xf9401fe1, // 30: ldr x1, [sp, #0x38]
+        0xf9400021, // 34: ldr x1, [x1]
+        0x910103ff, // 38: add sp, sp, #0x40
+        0xd65f03c0, // 3c: ret
+    ];
+    assert_eq!(a64(&code), []);
+}
+
+/// The end of the array in a word on the stack, as rustc spills it.
+#[test]
+fn x86_a_pointer_loop_stops_at_the_end_of_its_array() {
+    let code = [
+        0x48, 0x83, 0xec, 0x48, // sub rsp, 0x48
+        0x48, 0x89, 0x74, 0x24, 0x40, // mov qword ptr [rsp + 0x40], rsi
+        0x48, 0x8d, 0x44, 0x24, 0x20, // lea rax, [rsp + 0x20]
+        0x48, 0x89, 0x44, 0x24, 0x30, // mov qword ptr [rsp + 0x30], rax
+        0x48, 0x8b, 0x07, // mov rax, qword ptr [rdi]
+        0x48, 0x89, 0xe1, // mov rcx, rsp
+        0x48, 0x89, 0x01, // mov qword ptr [rcx], rax
+        0x48, 0x83, 0xc1, 0x08, // add rcx, 0x8
+        0x48, 0x3b, 0x4c, 0x24, 0x30, // cmp rcx, qword ptr [rsp + 0x30]
+        0x75, 0xf2, // jne 0x19
+        0x48, 0x8b, 0x74, 0x24, 0x40, // mov rsi, qword ptr [rsp + 0x40]
+        0x48, 0x8b, 0x36, // mov rsi, qword ptr [rsi]
+        0x48, 0x83, 0xc4, 0x48, // add rsp, 0x48
+        0xc3, // ret
+    ];
+    assert_eq!(x86(&code), []);
+}
+
+#[test]
+fn x86_a_comparison_outlives_its_register() {
+    let code = [
+        0x48, 0x83, 0xec, 0x48, // sub rsp, 0x48
+        0x48, 0x89, 0x74, 0x24, 0x40, // mov qword ptr [rsp + 0x40], rsi
+        0x48, 0x8b, 0x07, // mov rax, qword ptr [rdi]
+        0x48, 0xc7, 0x44, 0x24, 0x30, 0x04, 0x00, 0x00,
+        0x00, // mov qword ptr [rsp + 0x30], 0x4
+        0x48, 0x8b, 0x54, 0x24, 0x30, // mov rdx, qword ptr [rsp + 0x30]
+        0x48, 0x8d, 0x4a, 0xff, // lea rcx, [rdx - 0x1]
+        0x48, 0x89, 0x04, 0xcc, // mov qword ptr [rsp + 8*rcx], rax
+        0x48, 0x83, 0xfa, 0x01, // cmp rdx, 0x1
+        0x48, 0x89, 0x4c, 0x24, 0x30, // mov qword ptr [rsp + 0x30], rcx
+        0x48, 0x8b, 0x54, 0x24, 0x30, // mov rdx, qword ptr [rsp + 0x30]
+        0x77, 0xe3, // ja 0x15
+        0x48, 0x8b, 0x74, 0x24, 0x40, // mov rsi, qword ptr [rsp + 0x40]
+        0x48, 0x8b, 0x36, // mov rsi, qword ptr [rsi]
+        0x48, 0x83, 0xc4, 0x48, // add rsp, 0x48
+        0xc3, // ret
+    ];
+    assert_eq!(x86(&code), []);
+}
+
+#[test]
+fn rv64_a_counted_loop_keeps_the_stack_above_its_array() {
+    let code = [
+        0x39, 0x71, // 0: addi sp, sp, -0x40
+        0x2e, 0xfc, // 2: sd a1, 0x38(sp)
+        0x08, 0x61, // 4: ld a0, 0x0(a0)
+        0x01, 0x46, // 6: li a2, 0x0
+        0x11, 0x47, // 8: li a4, 0x4
+        0x93, 0x16, 0x36, 0x00, // a: slli a3, a2, 0x3
+        0x8a, 0x96, // e: add a3, a3, sp
+        0x88, 0xe2, // 10: sd a0, 0x0(a3)
+        0x05, 0x06, // 12: addi a2, a2, 0x1
+        0xe3, 0x1b, 0xe6, 0xfe, // 14: bne a2, a4, 0xa
+        0xe2, 0x75, // 18: ld a1, 0x38(sp)
+        0x8c, 0x61, // 1a: ld a1, 0x0(a1)
+        0x21, 0x61, // 1c: addi sp, sp, 0x40
+        0x82, 0x80, // 1e: ret
+    ];
+    assert_eq!(rv64(&code), []);
+}
+
+/// An address minus an index of known value: an exact place.
+#[test]
+fn rv64_an_address_minus_a_known_index_stays_exact() {
+    let code = [
+        0x39, 0x71, // 0: addi sp, sp, -0x40
+        0x2e, 0xfc, // 2: sd a1, 0x38(sp)
+        0x08, 0x61, // 4: ld a0, 0x0(a0)
+        0x41, 0x46, // 6: li a2, 0x10
+        0x14, 0x10, // 8: addi a3, sp, 0x20
+        0x91, 0x8e, // a: sub a3, a3, a2
+        0x88, 0xe2, // c: sd a0, 0x0(a3)
+        0xe2, 0x75, // e: ld a1, 0x38(sp)
+        0x8c, 0x61, // 10: ld a1, 0x0(a1)
+        0x21, 0x61, // 12: addi sp, sp, 0x40
+        0x82, 0x80, // 14: ret
+    ];
+    assert_eq!(rv64(&code), []);
+}
+
+/// A pointer loop that ends on the unsigned order of two addresses on the stack, `bltu`.
+#[test]
+fn rv64_a_pointer_loop_stops_at_the_end_of_its_array() {
+    let code = [
+        0x39, 0x71, // 0: addi sp, sp, -0x40
+        0x2e, 0xfc, // 2: sd a1, 0x38(sp)
+        0x08, 0x61, // 4: ld a0, 0x0(a0)
+        0x8a, 0x85, // 6: mv a1, sp
+        0x10, 0x10, // 8: addi a2, sp, 0x20
+        0x88, 0xe1, // a: sd a0, 0x0(a1)
+        0xa1, 0x05, // c: addi a1, a1, 0x8
+        0xe3, 0xee, 0xc5, 0xfe, // e: bltu a1, a2, 0xa
+        0xe2, 0x75, // 12: ld a1, 0x38(sp)
+        0x8c, 0x61, // 14: ld a1, 0x0(a1)
+        0x21, 0x61, // 16: addi sp, sp, 0x40
+        0x82, 0x80, // 18: ret
+    ];
+    assert_eq!(rv64(&code), []);
+}
+
+/// A pointer stepped with a counter, `stm r3!` and `subs r2, #1`: the checker keeps the passes of
+/// the loop apart, so the pointer stays exact and the pointer spilled above the array public.
+#[test]
+fn thumb_a_pointer_stepped_with_a_counter_stays_exact() {
+    let code = [
+        0x88, 0xb0, // 0: sub sp, #0x20
+        0x07, 0x91, // 2: str r1, [sp, #0x1c]
+        0x00, 0x68, // 4: ldr r0, [r0]
+        0x6b, 0x46, // 6: mov r3, sp
+        0x04, 0x22, // 8: movs r2, #0x4
+        0x01, 0xc3, // a: stm r3!, {r0}
+        0x01, 0x3a, // c: subs r2, #0x1
+        0xfc, 0xd1, // e: bne 0xa
+        0x07, 0x99, // 10: ldr r1, [sp, #0x1c]
+        0x09, 0x68, // 12: ldr r1, [r1]
+        0x08, 0xb0, // 14: add sp, #0x20
+        0x70, 0x47, // 16: bx lr
+    ];
+    assert_eq!(thumb(&code), []);
 }

@@ -46,6 +46,12 @@
 //!   through a pointer whose value the file does not give,
 //! - bytes that do not decode as an instruction ([`Kind::Undecodable`]).
 //!
+//! In an object file, a call of a helper that the compiler's runtime provides is no finding: the
+//! checker knows by name what the products, shifts, divisions, fills and copies of
+//! compiler-builtins do (`__aeabi_lmul`, `__aeabi_uidiv`, `memset`, `__aeabi_memclr4`, `memcpy`
+//! and their kin), and reports the division of a secret, a shift by a secret amount, and a fill
+//! or a copy at a secret address or of a secret length.
+//!
 //! On 32-bit Arm an instruction runs or not on the flags when it lies in an `IT` block of Thumb or
 //! has a condition in A32. On secret flags it is a branch if it is a memory access, a branch or a
 //! return, whose running or not shows in time, and a selection otherwise, whose result is secret.
@@ -57,8 +63,24 @@
 //!   library, where x86-64 Linux calls a function of another crate, to a depth of 16. On 32-bit
 //!   Arm and RISC-V it follows direct calls (`bl`, `blx`, `jal`, and the `auipc` and `jalr` of a
 //!   far call) but not those through a procedure linkage table.
-//! - It tracks the stack through the stack and frame pointers, and memory elsewhere as secret as a
-//!   whole: a function that loads a pointer and follows it reads at a secret address in its eyes.
+//! - It tracks the stack byte by byte through every register that holds an address on it, the
+//!   stack pointer, the frame pointer, an address computed from them or spilled and loaded back,
+//!   and memory elsewhere as secret as a whole: a function that loads a pointer to memory away from
+//!   the stack and follows it reads at a secret address in its eyes. An address on the stack plus
+//!   an index takes the places that the values of the index give, where the checker knows them:
+//!   it follows small sets of values of registers and spilled words, constants and the counters of
+//!   loops with constant bounds, narrowed at the branches that test them, also after the register
+//!   compared changes. It keeps the passes of a loop apart, up to 256 states at the head of a
+//!   block, by their exact addresses on the stack and the values of their counters, then by their
+//!   addresses alone, so that an address stepped with a counter stays exact, and two exact
+//!   addresses compare as their offsets do, so that a loop that steps a pointer to the end of its
+//!   array stops there. With more than 16,384 states in a function, every head keeps one. An
+//!   address plus an index of unknown value may point anywhere on the stack: a secret stored there
+//!   makes the whole stack secret, a cause of false findings in loops over arrays on the stack that
+//!   it cannot bound. A call that gets an address on the stack may write from there up.
+//! - It assumes that a function writes no stack object out of its bounds: no store through a
+//!   computed address reaches the words where the function saved a register that it restores, its
+//!   return address among them.
 //! - It knows nothing of declassification: a branch on a value revealed on purpose is a finding.
 //! - It reads x86-64 and AArch64 code in ELF and Mach-O files, and 32-bit Arm (A32 and Thumb) and
 //!   RISC-V (RV32 and RV64 with C, M, A, F, D, Zba, Zbb, Zbc, Zbs, Zbkb, Zbkx and Zicond) code in
@@ -78,7 +100,10 @@ use object::{Object, ObjectSection, ObjectSymbol, ObjectSymbolTable, SymbolKind}
 
 mod aarch64;
 mod arm;
+mod blocks;
 mod riscv;
+mod stack;
+mod values;
 mod x86_64;
 
 /// The instruction sets that the checker reads.
@@ -171,6 +196,111 @@ struct Summary {
     returns_secret: bool,
 }
 
+/// A function of the compiler's runtime that an object file calls without its code, which the
+/// checker knows by name: what it reveals of its arguments, and what it does to memory. The
+/// products, shifts and fills are those of compiler-builtins, which `rustc` links: their time
+/// depends on no operand but the shift amount (read for 0.1.11 in its sources).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Helper {
+    /// A product (`__aeabi_lmul`, `__muldi3`, `__multi3`), of constant time.
+    Product,
+    /// A shift by an amount in the third argument register (`__aeabi_llsl`, `__ashldi3`), whose
+    /// time depends on that amount.
+    Shift,
+    /// A division or a remainder, whose time depends on its operands.
+    Division,
+    /// A fill of `len` bytes at `dst` with the byte in `fill`, or zeros (`memset`,
+    /// `__aeabi_memclr`), by argument register.
+    Fill {
+        dst: usize,
+        len: usize,
+        fill: Option<usize>,
+    },
+    /// A copy of `len` bytes from `src` to `dst` (`memcpy`, `memmove`), by argument register.
+    Copy { dst: usize, src: usize, len: usize },
+}
+
+impl Helper {
+    /// The helper of the runtime called `name`, if the checker knows it.
+    fn named(name: &str) -> Option<Helper> {
+        Some(match name {
+            "__aeabi_lmul" | "__muldi3" | "__multi3" => Helper::Product,
+            "__aeabi_llsl" | "__aeabi_llsr" | "__aeabi_lasr" | "__ashldi3" | "__lshrdi3"
+            | "__ashrdi3" | "__ashlti3" | "__lshrti3" | "__ashrti3" => Helper::Shift,
+            "__aeabi_uidiv" | "__aeabi_uidivmod" | "__aeabi_idiv" | "__aeabi_idivmod"
+            | "__aeabi_uldivmod" | "__aeabi_ldivmod" | "__udivsi3" | "__divsi3" | "__umodsi3"
+            | "__modsi3" | "__udivmodsi4" | "__divmodsi4" | "__udivdi3" | "__divdi3"
+            | "__umoddi3" | "__moddi3" | "__udivmoddi4" | "__divmoddi4" | "__udivti3"
+            | "__divti3" | "__umodti3" | "__modti3" | "__udivmodti4" => Helper::Division,
+            "memset" => Helper::Fill {
+                dst: 0,
+                len: 2,
+                fill: Some(1),
+            },
+            "__aeabi_memset" | "__aeabi_memset4" | "__aeabi_memset8" => Helper::Fill {
+                dst: 0,
+                len: 1,
+                fill: Some(2),
+            },
+            "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" => Helper::Fill {
+                dst: 0,
+                len: 1,
+                fill: None,
+            },
+            "memcpy" | "memmove" | "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8"
+            | "__aeabi_memmove" | "__aeabi_memmove4" | "__aeabi_memmove8" => Helper::Copy {
+                dst: 0,
+                src: 1,
+                len: 2,
+            },
+            _ => return None,
+        })
+    }
+
+    /// What a call reveals when `secret` says which of its first four argument registers hold
+    /// a secret: a shift amount or a length as a branch, an address as one, an operand of a
+    /// division as a division.
+    fn findings(self, secret: &dyn Fn(usize) -> bool) -> Vec<Kind> {
+        let mut found = Vec::new();
+        match self {
+            Helper::Product => {}
+            Helper::Shift => {
+                if secret(2) {
+                    found.push(Kind::Branch);
+                }
+            }
+            Helper::Division => {
+                if (0..4).any(secret) {
+                    found.push(Kind::Division);
+                }
+            }
+            Helper::Fill { dst, len, .. } => {
+                if secret(dst) {
+                    found.push(Kind::Address);
+                }
+                if secret(len) {
+                    found.push(Kind::Branch);
+                }
+            }
+            Helper::Copy { dst, src, len } => {
+                if secret(dst) || secret(src) {
+                    found.push(Kind::Address);
+                }
+                if secret(len) {
+                    found.push(Kind::Branch);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// The relocation of an object file at a call at `pc` to `target`: at the call itself (Arm,
+/// AArch64), at the `auipc` that its target names (RISC-V), or at the field after the opcode
+/// (x86-64). `Some(Some(helper))` for a helper of the runtime, `Some(None)` for another function,
+/// `None` for a call without one.
+type Helpers<'a> = dyn Fn(u64, u64) -> Option<Option<Helper>> + 'a;
+
 /// A file that the checker cannot read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error(String);
@@ -194,7 +324,7 @@ fn demangle(symbol: &str) -> String {
 /// The findings in `code`, the machine code of one function that starts at `address` (module docs).
 /// Its calls are findings, since nothing here says what they call.
 pub fn check_code(arch: Arch, code: &[u8], address: u64) -> Vec<Finding> {
-    check_with(arch, code, address, &|_| None, &|_| None)
+    check_with(arch, code, address, &|_| None, &|_| None, &|_, _| None)
 }
 
 fn check_with<'a>(
@@ -203,13 +333,14 @@ fn check_with<'a>(
     address: u64,
     resolve: &dyn Fn(u64) -> Option<Callee<'a>>,
     pointer: &dyn Fn(u64) -> Option<u64>,
+    helper: &Helpers<'_>,
 ) -> Vec<Finding> {
     let mut findings = match arch {
         Arch::X86_64 => {
             x86_64::analyze(
                 code,
                 address,
-                &mut x86_64::Calls::new(resolve, pointer),
+                &mut x86_64::Calls::new(resolve, pointer, helper),
                 &x86_64::Entry::default(),
             )
             .findings
@@ -218,7 +349,7 @@ fn check_with<'a>(
             aarch64::analyze(
                 code,
                 address,
-                &mut aarch64::Calls::new(resolve),
+                &mut aarch64::Calls::new(resolve, helper),
                 &aarch64::Entry::default(),
             )
             .findings
@@ -229,7 +360,7 @@ fn check_with<'a>(
                 code,
                 address,
                 rv64,
-                &mut riscv::Calls::new(resolve, rv64),
+                &mut riscv::Calls::new(resolve, rv64, helper),
                 &riscv::Entry::default(),
             )
             .findings
@@ -239,7 +370,7 @@ fn check_with<'a>(
                 code,
                 address,
                 arch == Arch::Thumb,
-                &mut arm::Calls::new(resolve),
+                &mut arm::Calls::new(resolve, helper),
                 &arm::Entry::default(),
             )
             .findings
@@ -385,6 +516,29 @@ pub fn check_object(
     }
     let pointer = |slot: u64| pointers.get(&slot).copied();
 
+    // The functions that an object file calls by relocation, by the section and offset of the
+    // relocation that names them, with the helper of the runtime that it is, if one.
+    let mut helper_sites: BTreeMap<(usize, u64), Option<Helper>> = BTreeMap::new();
+    if !linked {
+        for section in file.sections() {
+            for (offset, relocation) in section.relocations() {
+                let object::RelocationTarget::Symbol(index) = relocation.target() else {
+                    continue;
+                };
+                let Some(name) = file.symbol_by_index(index).ok().and_then(|s| s.name().ok())
+                else {
+                    continue;
+                };
+                let name = if macho {
+                    name.strip_prefix('_').unwrap_or(name)
+                } else {
+                    name
+                };
+                helper_sites.insert((section.index().0, offset), Helper::named(name));
+            }
+        }
+    }
+
     let mut functions = Vec::new();
     for (&(section, address), &(names, bytes)) in &code {
         let chosen: Vec<(&String, String)> = names
@@ -399,7 +553,12 @@ pub fn check_object(
             Some(true) => Arch::Thumb,
             _ => arch,
         };
-        let findings = check_with(arch, bytes, address, &resolve, &pointer);
+        let helper = |pc: u64, target: u64| {
+            [pc, pc + 1, target]
+                .iter()
+                .find_map(|&at| helper_sites.get(&(section, at)).copied())
+        };
+        let findings = check_with(arch, bytes, address, &resolve, &pointer, &helper);
         for (name, demangled) in chosen {
             functions.push(Function {
                 name: name.clone(),

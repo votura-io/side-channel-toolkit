@@ -6,13 +6,17 @@
 //! and writes. The vector extension is not read, and its instructions are undecodable here.
 //! RISC-V has no flags: a branch compares two registers, and is a finding when one is secret.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::format;
 use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
-use super::{Callee, Finding, Kind, Summary};
+use super::blocks::{Analysis, Key, Next};
+use super::stack::{Place, Stack, join_places};
+use super::values::{self, Comparison, Cond, Values, join_value_maps, truncate};
+use super::{Callee, Finding, Helper, Helpers, Kind, Summary};
 
 /// Register ids: 0 to 31 the integer registers, `x0` always zero, and 32 to 63 the floating-point
 /// registers.
@@ -20,7 +24,6 @@ const ZERO: u16 = 0;
 const RA: u16 = 1;
 const SP: u16 = 2;
 /// The frame pointer, `s0`.
-const FP: u16 = 8;
 const F: u16 = 32;
 
 /// The registers that carry arguments in the standard calling convention (`a0` to `a7`, `fa0` to
@@ -78,6 +81,36 @@ const CLOBBERED: [u16; 31] = [
     F + 30,
 ];
 
+/// The registers that a function must restore before it returns, and the return address: `ra`,
+/// `s0` to `s11`, `fs0` to `fs11`.
+const SAVED: [u16; 25] = [
+    RA,
+    8,
+    9,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    F + 8,
+    F + 9,
+    F + 18,
+    F + 19,
+    F + 20,
+    F + 21,
+    F + 22,
+    F + 23,
+    F + 24,
+    F + 25,
+    F + 26,
+    F + 27,
+];
+
 /// What an instruction does, as far as secrets go.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Op {
@@ -98,18 +131,33 @@ enum Op {
     /// An atomic operation on the word at `base`: it reads it into `rd` and writes `src` or a
     /// result of both.
     Atomic { rd: u16, base: u16, src: u16 },
-    /// A conditional branch on `rs1` and `rs2`.
-    Branch { rs1: u16, rs2: u16, offset: i64 },
+    /// A conditional branch on `rs1` and `rs2`, taken where `cond` holds of them.
+    Branch {
+        rs1: u16,
+        rs2: u16,
+        offset: i64,
+        cond: Cond,
+    },
     /// A jump to `pc + offset` that writes the return address to `rd`: a call unless `rd` is
     /// `x0`.
     Jal { rd: u16, offset: i64 },
     /// A jump to `rs1 + offset` that writes the return address to `rd`.
     Jalr { rd: u16, rs1: u16, offset: i64 },
-    /// `rd` computed from `srcs`, and, when `add` is given, exactly `srcs[0] + add`.
+    /// `rd` the sum of `srcs`, the first shifted left by `shift` bits, and its low 32 bits taken
+    /// first when `word` (`add.uw`): an address plus an index, among others.
+    Sum {
+        rd: u16,
+        srcs: [u16; 2],
+        shift: u32,
+        word: bool,
+    },
+    /// `rd` computed from `srcs`, and, when `add` is given, exactly `srcs[0] + add`. `alu` says
+    /// what it computes, where the analysis follows the values.
     Compute {
         rd: u16,
         srcs: Vec<u16>,
         add: Option<i64>,
+        alu: Alu,
     },
     /// A division or a remainder of `srcs`, whose time depends on its operands on most
     /// processors.
@@ -123,6 +171,28 @@ enum Op {
     },
     /// No register written: fences, `ecall`, hints.
     Nothing,
+}
+
+/// What a computation does to the values of its sources, where the analysis follows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Alu {
+    /// The first source plus the immediate, as 32 bits sign-extended (`addiw`).
+    AddWord(i64),
+    /// The first source shifted left, logically right or arithmetically right.
+    Shl(u32),
+    Shr(u32),
+    Sra(u32),
+    /// The first source AND, OR or XOR the immediate.
+    AndImm(i64),
+    OrImm(i64),
+    XorImm(i64),
+    /// The first source less, AND, OR or XOR the second.
+    Sub,
+    And,
+    Or,
+    Xor,
+    /// What `add` says, or nothing that the analysis follows.
+    Other,
 }
 
 /// A decoded instruction: what it does and its text.
@@ -288,11 +358,23 @@ fn full(w: u32, rv64: bool) -> Option<Inst> {
                     text,
                 );
             }
+            let shamt = (w >> 20) & 0x3f;
+            let alu = match (opcode, funct3) {
+                (0x1b, 0) => Alu::AddWord(imm_i),
+                (0x13, 1) => Alu::Shl(shamt),
+                (0x13, 5) if funct7 & 0x20 != 0 => Alu::Sra(shamt),
+                (0x13, 5) => Alu::Shr(shamt),
+                (0x13, 4) => Alu::XorImm(imm_i),
+                (0x13, 6) => Alu::OrImm(imm_i),
+                (0x13, 7) => Alu::AndImm(imm_i),
+                _ => Alu::Other,
+            };
             inst(
                 Op::Compute {
                     rd,
                     srcs: vec![rs1],
                     add,
+                    alu,
                 },
                 4,
                 text,
@@ -427,11 +509,33 @@ fn full(w: u32, rv64: bool) -> Option<Inst> {
                 String::from(m)
             };
             let text = format!("{m} {nd}, {n1}, {n2}");
+            // `add`, and on RV64 `add.uw`, and `sh1add` to `sh3add` and their `.uw` forms.
+            let shift = if funct7 == 0x10 { funct3 / 2 } else { 0 };
+            let sum = matches!((funct7, funct3), (0x00, 0) | (0x04, 0) | (0x10, 2 | 4 | 6))
+                && (!w32 || funct7 != 0x00);
+            let alu = match (w32, funct7, funct3) {
+                (false, 0x20, 0) => Alu::Sub,
+                (false, 0x00, 4) => Alu::Xor,
+                (false, 0x00, 6) => Alu::Or,
+                (false, 0x00, 7) => Alu::And,
+                _ => Alu::Other,
+            };
             if divide {
                 inst(
                     Op::Divide {
                         rd,
                         srcs: [rs1, rs2],
+                    },
+                    4,
+                    text,
+                )
+            } else if sum {
+                inst(
+                    Op::Sum {
+                        rd,
+                        srcs: [rs1, rs2],
+                        shift,
+                        word: w32,
                     },
                     4,
                     text,
@@ -442,6 +546,7 @@ fn full(w: u32, rv64: bool) -> Option<Inst> {
                         rd,
                         srcs: vec![rs1, rs2],
                         add: None,
+                        alu,
                     },
                     4,
                     text,
@@ -465,6 +570,7 @@ fn full(w: u32, rv64: bool) -> Option<Inst> {
                     rd: F + rd,
                     srcs: vec![F + rs1, F + rs2, F + rs3],
                     add: None,
+                    alu: Alu::Other,
                 },
                 4,
                 format!(
@@ -495,19 +601,20 @@ fn full(w: u32, rv64: bool) -> Option<Inst> {
                     rd: d,
                     srcs,
                     add: None,
+                    alu: Alu::Other,
                 },
                 4,
                 text,
             )
         }
         0x63 => {
-            let m = match funct3 {
-                0 => "beq",
-                1 => "bne",
-                4 => "blt",
-                5 => "bge",
-                6 => "bltu",
-                7 => "bgeu",
+            let (m, cond) = match funct3 {
+                0 => ("beq", Cond::Eq),
+                1 => ("bne", Cond::Ne),
+                4 => ("blt", Cond::Slt),
+                5 => ("bge", Cond::Sge),
+                6 => ("bltu", Cond::Ult),
+                7 => ("bgeu", Cond::Uge),
                 _ => return None,
             };
             inst(
@@ -515,6 +622,7 @@ fn full(w: u32, rv64: bool) -> Option<Inst> {
                     rs1,
                     rs2,
                     offset: imm_b,
+                    cond,
                 },
                 4,
                 format!("{m} {n1}, {n2}, {imm_b:+}"),
@@ -551,6 +659,7 @@ fn full(w: u32, rv64: bool) -> Option<Inst> {
                     rd,
                     srcs: vec![],
                     add: None,
+                    alu: Alu::Other,
                 },
                 4,
                 format!(
@@ -564,6 +673,7 @@ fn full(w: u32, rv64: bool) -> Option<Inst> {
                     rd,
                     srcs: vec![],
                     add: None,
+                    alu: Alu::Other,
                 },
                 4,
                 format!(
@@ -600,6 +710,7 @@ fn compressed(c: u16, rv64: bool) -> Option<Inst> {
                     rd,
                     srcs: vec![SP],
                     add: Some(i64::from(imm)),
+                    alu: Alu::Other,
                 },
                 2,
                 format!("c.addi4spn {}, sp, {imm}", n(rd)),
@@ -658,6 +769,7 @@ fn compressed(c: u16, rv64: bool) -> Option<Inst> {
                     rd,
                     srcs: vec![rd],
                     add: Some(imm),
+                    alu: Alu::Other,
                 },
                 2,
                 text,
@@ -675,6 +787,7 @@ fn compressed(c: u16, rv64: bool) -> Option<Inst> {
                     rd,
                     srcs: vec![rd],
                     add: None,
+                    alu: Alu::AddWord(imm),
                 },
                 2,
                 format!("c.addiw {}, {imm}", n(rd)),
@@ -709,6 +822,7 @@ fn compressed(c: u16, rv64: bool) -> Option<Inst> {
                         rd: SP,
                         srcs: vec![SP],
                         add: Some(imm),
+                        alu: Alu::Other,
                     },
                     2,
                     format!("c.addi16sp sp, {imm}"),
@@ -753,11 +867,24 @@ fn compressed(c: u16, rv64: bool) -> Option<Inst> {
             } else {
                 format!("{m} {}, {}", n(rd), sext((bit(12) << 5) | bits(6, 2), 6))
             };
+            let imm6 = sext((bit(12) << 5) | bits(6, 2), 6);
+            let shamt = (bit(12) << 5) | bits(6, 2);
+            let alu = match (bits(11, 10), bit(12), bits(6, 5)) {
+                (0, ..) => Alu::Shr(shamt),
+                (1, ..) => Alu::Sra(shamt),
+                (2, ..) => Alu::AndImm(imm6),
+                (_, 0, 0) => Alu::Sub,
+                (_, 0, 1) => Alu::Xor,
+                (_, 0, 2) => Alu::Or,
+                (_, 0, 3) => Alu::And,
+                _ => Alu::Other,
+            };
             inst(
                 Op::Compute {
                     rd,
                     srcs,
                     add: None,
+                    alu,
                 },
                 2,
                 text,
@@ -777,12 +904,17 @@ fn compressed(c: u16, rv64: bool) -> Option<Inst> {
                 9,
             );
             let rs1 = r3(7);
-            let m = if funct3 == 6 { "c.beqz" } else { "c.bnez" };
+            let (m, cond) = if funct3 == 6 {
+                ("c.beqz", Cond::Eq)
+            } else {
+                ("c.bnez", Cond::Ne)
+            };
             inst(
                 Op::Branch {
                     rs1,
                     rs2: ZERO,
                     offset,
+                    cond,
                 },
                 2,
                 format!("{m} {}, {offset:+}", n(rs1)),
@@ -795,6 +927,7 @@ fn compressed(c: u16, rv64: bool) -> Option<Inst> {
                     rd,
                     srcs: vec![rd],
                     add: None,
+                    alu: Alu::Shl((bit(12) << 5) | bits(6, 2)),
                 },
                 2,
                 format!("c.slli {}, {}", n(rd), (bit(12) << 5) | bits(6, 2)),
@@ -846,6 +979,7 @@ fn compressed(c: u16, rv64: bool) -> Option<Inst> {
                         rd,
                         srcs: vec![rs2],
                         add: Some(0),
+                        alu: Alu::Other,
                     },
                     2,
                     format!("c.mv {}, {}", n(rd), n(rs2)),
@@ -861,10 +995,11 @@ fn compressed(c: u16, rv64: bool) -> Option<Inst> {
                     format!("c.jalr {}", n(rd)),
                 ),
                 _ => inst(
-                    Op::Compute {
+                    Op::Sum {
                         rd,
-                        srcs: vec![rd, rs2],
-                        add: None,
+                        srcs: [rd, rs2],
+                        shift: 0,
+                        word: false,
                     },
                     2,
                     format!("c.add {}, {}", n(rd), n(rs2)),
@@ -917,27 +1052,32 @@ fn cj(c: u32) -> i64 {
 #[derive(Clone, PartialEq, Eq, Default)]
 struct State {
     regs: BTreeSet<u16>,
-    /// The stack pointer and the frame pointer relative to the stack pointer at entry, while known.
+    /// The stack pointer relative to the stack pointer at entry, while known.
     sp: Option<i64>,
-    fp: Option<i64>,
-    /// The bytes of the stack that hold a secret, by their offset from the stack pointer at entry.
-    stack: BTreeSet<i64>,
+    /// The registers other than the stack pointer that may hold an address on the stack, the
+    /// frame pointer among them, and where it points.
+    places: BTreeMap<u16, Place>,
+    /// The bytes of the stack that may hold a secret, and the addresses spilled there.
+    stack: Stack,
+    /// The registers that the function must restore and that still hold their value from entry:
+    /// a store of one of them to the stack saves it.
+    unchanged: BTreeSet<u16>,
     /// The registers that hold an address of constant data, and the value where it is known,
     /// from `auipc` (and `lui`) and additions of immediates to them.
     constant: BTreeMap<u16, Option<u64>>,
-    /// Whether an address on the stack went into another register, where a callee may write
-    /// through it.
-    escaped: bool,
-    /// Whether the whole stack counts as secret, after a call that may have written to it.
-    stack_secret: bool,
-    /// Whether what lies above the stack pointer at entry counts as secret.
-    incoming_secret: bool,
+    /// The values that registers may hold, where the analysis knows a few: constants, and the
+    /// counters and indices of loops with constant bounds. On RV32 sign-extended from 32 bits.
+    values: BTreeMap<u16, Values>,
+    /// The values of words spilled to the stack, by offset, with their size.
+    slot_values: BTreeMap<i64, (i64, Values)>,
 }
 
 impl State {
-    fn entry() -> Self {
+    fn entry(incoming_secret: bool) -> Self {
         State {
             sp: Some(0),
+            stack: Stack::entry(incoming_secret, 0),
+            unchanged: SAVED.iter().copied().collect(),
             ..State::default()
         }
     }
@@ -948,10 +1088,13 @@ impl State {
         if self.sp != other.sp {
             self.sp = None;
         }
-        if self.fp != other.fp {
-            self.fp = None;
-        }
-        self.stack.extend(other.stack.iter().copied());
+        join_places(&mut self.places, &other.places);
+        self.stack.join(&other.stack);
+        self.unchanged = self
+            .unchanged
+            .intersection(&other.unchanged)
+            .copied()
+            .collect();
         self.constant = self
             .constant
             .iter()
@@ -960,9 +1103,16 @@ impl State {
                 Some((*r, if v == w { *v } else { None }))
             })
             .collect();
-        self.escaped |= other.escaped;
-        self.stack_secret |= other.stack_secret;
-        self.incoming_secret |= other.incoming_secret;
+        join_value_maps(&mut self.values, &other.values);
+        self.slot_values = self
+            .slot_values
+            .iter()
+            .filter_map(|(o, (size, v))| {
+                let (other_size, w) = other.slot_values.get(o)?;
+                (size == other_size).then_some(())?;
+                Some((*o, (*size, values::join_values(v, w)?)))
+            })
+            .collect();
         *self != before
     }
 
@@ -975,10 +1125,91 @@ impl State {
             return;
         }
         self.constant.remove(&r);
+        self.unchanged.remove(&r);
+        self.values.remove(&r);
         if secret {
             self.regs.insert(r);
         } else {
             self.regs.remove(&r);
+        }
+    }
+
+    /// What the state knows exactly, by which the analysis keeps states apart: the stack pointer,
+    /// the registers and spilled words of one value, and the addresses at an exact place.
+    fn key(&self) -> Key {
+        let one = |v: &Values| (v.len() == 1).then(|| v.first().copied()).flatten();
+        let mut places = vec![(0, 0, self.sp.unwrap_or(i64::MIN))];
+        places.extend(self.places.iter().filter_map(|(&r, p)| match p {
+            Place::At(k) => Some((3, i64::from(r), *k)),
+            _ => None,
+        }));
+        places.extend(self.stack.exact_pointers().map(|(slot, k)| (4, slot, k)));
+        let mut values: Vec<(u8, i64, i64)> = self
+            .values
+            .iter()
+            .filter_map(|(&r, v)| Some((1, i64::from(r), one(v)?)))
+            .collect();
+        values.extend(
+            self.slot_values
+                .iter()
+                .filter_map(|(&o, (_, v))| Some((2, o, one(v)?))),
+        );
+        Key { places, values }
+    }
+
+    /// The values of `r`, where the analysis knows them.
+    fn value_of(&self, r: u16) -> Option<Values> {
+        if r == ZERO {
+            return Some(Values::from([0]));
+        }
+        self.values.get(&r).cloned()
+    }
+
+    /// Records the values of `r`.
+    fn set_values(&mut self, r: u16, values: Option<Values>) {
+        if r == ZERO {
+            return;
+        }
+        match values {
+            Some(v) => self.values.insert(r, v),
+            None => self.values.remove(&r),
+        };
+    }
+
+    /// Forgets the values of the words that a store of `size` bytes at `place` may change.
+    fn forget_slots(&mut self, place: Option<Place>, size: i64) {
+        let (lo, hi) = match place {
+            Some(Place::At(o)) => (o, o + size),
+            Some(Place::Range { lo, hi, .. }) => (lo, hi + size),
+            Some(Place::From(k)) => (k, i64::MAX),
+            Some(Place::Anywhere) => (i64::MIN, i64::MAX),
+            None => return,
+        };
+        self.slot_values
+            .retain(|&o, (s, _)| o + *s <= lo || o >= hi);
+    }
+
+    /// Where `r` points on the stack, if it may hold an address on it.
+    fn place(&self, r: u16) -> Option<Place> {
+        if r == SP {
+            Some(self.sp.map_or(Place::Anywhere, Place::At))
+        } else {
+            self.places.get(&r).copied()
+        }
+    }
+
+    /// Records where `r` points on the stack, as [`State::place`] gives it.
+    fn set_place(&mut self, r: u16, place: Option<Place>) {
+        if r == SP {
+            self.sp = match place {
+                Some(Place::At(s)) => Some(s),
+                _ => None,
+            };
+        } else if r != ZERO {
+            match place {
+                Some(p) => self.places.insert(r, p),
+                None => self.places.remove(&r),
+            };
         }
     }
 }
@@ -1022,6 +1253,98 @@ fn flow(inst: &Inst, pc: u64, st: &State) -> Flow {
     }
 }
 
+/// `v` as a register of `word` bytes holds it: on RV32 sign-extended from 32 bits.
+fn normal(v: i64, word: usize) -> i64 {
+    if word == 4 {
+        values::sign_extend(v, 4)
+    } else {
+        v
+    }
+}
+
+/// The values of the result of a computation of `srcs`, where the analysis follows it.
+fn compute_values(
+    st: &State,
+    srcs: &[u16],
+    add: Option<i64>,
+    alu: Alu,
+    word: usize,
+) -> Option<Values> {
+    let first = srcs.first().and_then(|&r| st.value_of(r));
+    let second = srcs.get(1).and_then(|&r| st.value_of(r));
+    let map = |f: &dyn Fn(i64) -> i64| -> Option<Values> {
+        first
+            .as_ref()
+            .map(|a| a.iter().map(|&x| normal(f(x), word)).collect())
+    };
+    let both = |f: fn(i64, i64) -> i64| -> Option<Values> {
+        values::pairs(first.as_ref()?, second.as_ref()?, |x, y| {
+            normal(f(x, y), word)
+        })
+    };
+    if let Some(i) = add {
+        return map(&|x| x.wrapping_add(i));
+    }
+    match alu {
+        Alu::AddWord(i) => first.as_ref().map(|a| {
+            a.iter()
+                .map(|&x| values::sign_extend(x.wrapping_add(i), 4))
+                .collect()
+        }),
+        Alu::Shl(n) => map(&|x| x.wrapping_shl(n)),
+        Alu::Shr(n) => map(&|x| (truncate(x, word) as u64).wrapping_shr(n) as i64),
+        Alu::Sra(n) => map(&|x| normal(x, word).wrapping_shr(n)),
+        Alu::AndImm(i) => map(&|x| x & i),
+        Alu::OrImm(i) => map(&|x| x | i),
+        Alu::XorImm(i) => map(&|x| x ^ i),
+        Alu::Sub => both(i64::wrapping_sub),
+        Alu::And => both(|x, y| x & y),
+        Alu::Or => both(|x, y| x | y),
+        Alu::Xor => both(|x, y| x ^ y),
+        Alu::Other => None,
+    }
+}
+
+/// The state on the edge of a branch on `rs1` and `rs2` that is `taken` or not: the values of
+/// a register compared with a constant, and an address on the stack compared with an exact one,
+/// kept where they let the branch go that way. `None` if none does, an edge that the code never
+/// takes.
+fn refine(st: &State, rs1: u16, rs2: u16, cond: Cond, taken: bool, word: usize) -> Option<State> {
+    // Two exact addresses on the stack compare as their offsets do.
+    if let (Some(Place::At(x)), Some(Place::At(y))) = (st.place(rs1), st.place(rs2)) {
+        if let Some(holds) = values::addresses_hold(cond, x, y) {
+            return (holds == taken).then(|| st.clone());
+        }
+    }
+    let mut out = st.clone();
+    let single = |v: &Option<Values>| {
+        v.as_ref()
+            .filter(|v| v.len() == 1)
+            .and_then(|v| v.first().copied())
+    };
+    let (a, b) = (st.value_of(rs1), st.value_of(rs2));
+    if let (Some(values), Some(c)) = (&a, single(&b)) {
+        let kept = Comparison::with(rs1, c, word).narrow(values, cond, taken)?;
+        out.set_values(rs1, Some(kept));
+    } else if let (Some(values), Some(c), Some(swapped)) = (&b, single(&a), cond.swapped()) {
+        let kept = Comparison::with(rs2, c, word).narrow(values, swapped, taken)?;
+        out.set_values(rs2, Some(kept));
+    }
+    if matches!(cond, Cond::Eq | Cond::Ne) {
+        let equal = (cond == Cond::Eq) == taken;
+        match (st.place(rs1), st.place(rs2)) {
+            (Some(p), Some(Place::At(e))) if rs1 != SP => {
+                out.set_place(rs1, Some(p.narrow_equal(e, equal)?))
+            }
+            (Some(Place::At(e)), Some(p)) if rs2 != SP => {
+                out.set_place(rs2, Some(p.narrow_equal(e, equal)?))
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
 /// Runs `inst`, at `pc`, on `st`, and returns what it may reveal, with what the functions that it
 /// calls reveal. `bounds` are the addresses of the function, to tell a jump out of it, a tail call.
 fn step(
@@ -1033,16 +1356,7 @@ fn step(
 ) -> (Vec<Kind>, Vec<Finding>) {
     let mut found = Vec::new();
     let mut inherited = Vec::new();
-    let stack_secret = |st: &State, s: i64, size: i64| {
-        st.stack_secret
-            || (st.incoming_secret && s + size > 0)
-            || (s..s + size).any(|b| st.stack.contains(&b))
-    };
-    let slot = |st: &State, base: u16, offset: i64| match base {
-        SP => st.sp.map(|s| s + offset),
-        FP => st.fp.map(|s| s + offset),
-        _ => None,
-    };
+    let word = if calls.rv64 { 8 } else { 4 };
     let mut call: Option<u64> = None;
     let mut indirect_call = false;
     match inst.op.clone() {
@@ -1055,17 +1369,21 @@ fn step(
             if st.secret(base) {
                 found.push(Kind::Address);
             }
-            let value = match slot(st, base, offset) {
-                Some(s) => stack_secret(st, s, width),
-                None => !st.constant.contains_key(&base),
+            let place = st.place(base).map(|p| p.offset(offset));
+            let constant = st.constant.contains_key(&base);
+            let (value, pointer) = st.stack.load(place, width, word, constant);
+            // A word spilled whole and loaded back keeps its values.
+            let values = match place {
+                Some(Place::At(o)) if width == word => st
+                    .slot_values
+                    .get(&o)
+                    .filter(|(s, _)| *s == width)
+                    .map(|(_, v)| v.clone()),
+                _ => None,
             };
             st.write(rd, value);
-            if rd == SP {
-                st.sp = None;
-            }
-            if rd == FP {
-                st.fp = None;
-            }
+            st.set_place(rd, pointer);
+            st.set_values(rd, values);
         }
         Op::Store {
             src,
@@ -1076,25 +1394,30 @@ fn step(
             if st.secret(base) {
                 found.push(Kind::Address);
             }
-            if let Some(s) = slot(st, base, offset) {
-                let value = st.secret(src);
-                for b in s..s + width {
-                    if value {
-                        st.stack.insert(b);
-                    } else {
-                        st.stack.remove(&b);
-                    }
-                }
-            }
-            if src == SP || src == FP {
-                st.escaped = true;
+            let place = st.place(base).map(|p| p.offset(offset));
+            let saves = st.unchanged.contains(&src);
+            let (value, pointer) = (st.secret(src), st.place(src));
+            st.stack
+                .store(place, width, value, pointer, word, saves, false);
+            st.forget_slots(place, width);
+            if let (Some(Place::At(o)), Some(v), true) = (place, st.value_of(src), width == word) {
+                st.slot_values.insert(o, (width, v));
             }
         }
-        Op::Atomic { rd, base, .. } => {
+        Op::Atomic { rd, base, src } => {
             if st.secret(base) {
                 found.push(Kind::Address);
             }
+            // The memory gets an operation of its old value and `src`, which may be secret if
+            // either is: as a store through an address not known exactly.
+            let place = st.place(base).map(|p| p.indexed());
+            let (value, pointer) = (st.secret(src), st.place(src));
+            st.stack
+                .store(place, word, value, pointer, word, false, false);
+            st.forget_slots(place, word);
+            let (_, loaded) = st.stack.load(place, word, word, false);
             st.write(rd, true);
+            st.set_place(rd, loaded);
         }
         Op::Branch { rs1, rs2, .. } => {
             if st.secret(rs1) || st.secret(rs2) {
@@ -1102,6 +1425,9 @@ fn step(
             }
         }
         Op::Jal { rd, offset } => {
+            // The return address, public, in `rd`.
+            st.write(rd, false);
+            st.set_place(rd, None);
             // A call, or a jump out of the function, a tail call.
             let target = pc.wrapping_add(offset as u64);
             if rd != ZERO || !(bounds.0..bounds.1).contains(&target) {
@@ -1112,7 +1438,11 @@ fn step(
             if st.secret(rs1) {
                 found.push(Kind::Branch);
             }
-            match known_target(st, rs1, offset) {
+            let target = known_target(st, rs1, offset);
+            // The return address, public, in `rd`.
+            st.write(rd, false);
+            st.set_place(rd, None);
+            match target {
                 Some(t) if rd != ZERO || !(bounds.0..bounds.1).contains(&t) => call = Some(t),
                 Some(_) => {}
                 None if rd == ZERO && rs1 == RA && offset == 0 => {}
@@ -1120,35 +1450,83 @@ fn step(
                 None => found.push(Kind::IndirectJump),
             }
         }
-        Op::Compute { rd, srcs, add } => {
+        Op::Compute { rd, srcs, add, alu } => {
             let value = srcs.iter().any(|&r| st.secret(r));
+            let values = compute_values(st, &srcs, add, alu, word as usize);
             let base = srcs.first().copied();
             let known = base.and_then(|b| st.constant.get(&b).copied());
+            // An address on the stack plus an immediate keeps its place, and anything else
+            // computed from one may point anywhere.
+            let place = match (add, base) {
+                (Some(i), Some(b)) => st.place(b).map(|p| p.offset(i)),
+                // An address minus an index, as a loop counts down from the end of an array.
+                (None, Some(b))
+                    if matches!(alu, Alu::Sub)
+                        && srcs.len() == 2
+                        && st.place(srcs[1]).is_none() =>
+                {
+                    st.place(b).map(|p| match st.value_of(srcs[1]) {
+                        Some(v) => p.plus_values(&v.iter().map(|x| x.wrapping_neg()).collect(), 1),
+                        None => p.plus_index(),
+                    })
+                }
+                _ => srcs
+                    .iter()
+                    .any(|&r| st.place(r).is_some())
+                    .then_some(Place::Anywhere),
+            };
             st.write(rd, value);
-            // Additions of an immediate: the stack and frame pointers, an address of the stack in
-            // another register, and addresses of constant data.
-            if let (Some(i), Some(b)) = (add, base) {
-                match (rd, b) {
-                    (SP, SP) => st.sp = st.sp.map(|s| s + i),
-                    (FP, SP) => st.fp = st.sp.map(|s| s + i),
-                    (SP, FP) => st.sp = st.fp.map(|s| s + i),
-                    (_, SP) | (_, FP) => st.escaped = true,
-                    _ => {
-                        if let Some(v) = known {
-                            if rd != ZERO {
-                                st.constant.insert(rd, v.map(|v| v.wrapping_add(i as u64)));
-                            }
-                        }
-                    }
-                }
-            } else {
-                if rd == SP {
-                    st.sp = None;
-                }
-                if rd == FP {
-                    st.fp = None;
+            st.set_place(rd, place);
+            if place.is_none() {
+                st.set_values(rd, values);
+            }
+            // Additions of an immediate to an address of constant data.
+            if let (Some(i), Some(v), None) = (add, known, place) {
+                if rd != ZERO {
+                    st.constant.insert(rd, v.map(|v| v.wrapping_add(i as u64)));
                 }
             }
+        }
+        Op::Sum {
+            rd,
+            srcs,
+            shift,
+            word: zero_extend,
+        } => {
+            let value = srcs.iter().any(|&r| st.secret(r));
+            // The first source as the sum takes it: its low 32 bits for `add.uw`, then shifted.
+            let first = st.value_of(srcs[0]).map(|v| {
+                v.iter()
+                    .map(|&x| {
+                        let x = if zero_extend { truncate(x, 4) } else { x };
+                        x.wrapping_shl(shift)
+                    })
+                    .collect::<Values>()
+            });
+            let second = st.value_of(srcs[1]);
+            // An address on the stack plus an index of known values points to a few exact
+            // places, plus one of unknown value anywhere. A shifted address is no address.
+            let place = match (st.place(srcs[0]), st.place(srcs[1])) {
+                (None, None) => None,
+                (None, Some(p)) => Some(match &first {
+                    Some(v) => p.plus_values(v, 1),
+                    None => p.plus_index(),
+                }),
+                (Some(p), None) if shift == 0 && !zero_extend => Some(match &second {
+                    Some(v) => p.plus_values(v, 1),
+                    None => p.plus_index(),
+                }),
+                _ => Some(Place::Anywhere),
+            };
+            let values = match (&first, &second, place) {
+                (Some(a), Some(b), None) => {
+                    values::pairs(a, b, |x, y| normal(x.wrapping_add(y), word as usize))
+                }
+                _ => None,
+            };
+            st.write(rd, value);
+            st.set_place(rd, place);
+            st.set_values(rd, values);
         }
         Op::Divide { rd, srcs } => {
             let value = srcs.iter().any(|&r| st.secret(r));
@@ -1156,6 +1534,7 @@ fn step(
                 found.push(Kind::Division);
             }
             st.write(rd, value);
+            st.set_place(rd, None);
         }
         Op::Immediate {
             rd,
@@ -1163,6 +1542,10 @@ fn step(
             value,
         } => {
             st.write(rd, false);
+            st.set_place(rd, None);
+            if !pc_relative {
+                st.set_values(rd, Some(Values::from([normal(value, word as usize)])));
+            }
             if rd != ZERO {
                 let v = if pc_relative {
                     Some(pc.wrapping_add(value as u64))
@@ -1171,22 +1554,24 @@ fn step(
                 };
                 st.constant.insert(rd, v);
             }
-            if rd == SP {
-                st.sp = None;
-            }
         }
         Op::Nothing => {}
     }
 
+    // The addresses on the stack that a callee gets in its argument registers.
+    let passed: Vec<Place> = ARGUMENTS.iter().filter_map(|&r| st.place(r)).collect();
     let mut returns_secret = true;
-    if let Some(target) = call {
+    let helper = call.and_then(|target| (calls.helper)(pc, target)).flatten();
+    if let Some(h) = helper {
+        found.extend(h.findings(&|i| st.secret(ARGUMENTS[i])));
+    } else if let Some(target) = call {
         let entry = Entry {
             regs: ARGUMENTS
                 .iter()
                 .copied()
                 .filter(|&r| st.secret(r))
                 .collect(),
-            incoming_secret: st.stack_secret || st.incoming_secret || !st.stack.is_empty(),
+            incoming_secret: st.stack.any_secret(),
         };
         match calls.follow(target, entry) {
             Some(summary) => {
@@ -1199,24 +1584,68 @@ fn step(
     if indirect_call {
         found.push(Kind::Call);
     }
-    if call.is_some() || indirect_call {
-        // The results are secret if the callee may return a secret, or if it was not followed.
-        for r in RESULTS {
-            st.write(r, returns_secret);
-        }
+    if let Some(h) = helper {
+        call_helper(st, h, word);
+    } else if call.is_some() || indirect_call {
+        // The results are secret if the callee may return a secret, or if it was not followed,
+        // and may be an address on the stack if it got one.
         for r in CLOBBERED {
             st.write(r, true);
+            st.set_place(r, None);
         }
-        if st.escaped {
-            st.stack_secret = true;
+        let result = (!passed.is_empty()).then_some(Place::Anywhere);
+        for r in RESULTS {
+            st.write(r, returns_secret);
+            st.set_place(r, result);
         }
+        // A callee that gets an address on the stack may change the words there.
+        if !passed.is_empty() {
+            st.slot_values.clear();
+        }
+        st.stack.call(&passed, word);
     }
     (found, inherited)
+}
+
+/// A call of a helper of the runtime: its effect on memory and on the registers, by what it does.
+fn call_helper(st: &mut State, h: Helper, word: i64) {
+    let arg = |i: usize| ARGUMENTS[i];
+    if let Helper::Fill { dst, .. } | Helper::Copy { dst, .. } = h {
+        let place = st.place(arg(dst)).map(Place::indexed);
+        st.forget_slots(place, word);
+    }
+    let inputs = (0..4).any(|i| st.secret(arg(i)));
+    // The secret that the helper may leave in its results and scratch registers.
+    let data = match h {
+        Helper::Fill { dst, fill, .. } => {
+            let value = fill.is_some_and(|f| st.secret(arg(f)));
+            let place = st.place(arg(dst)).map(Place::indexed);
+            st.stack.store(place, word, value, None, word, false, false);
+            value
+        }
+        Helper::Copy { dst, src, .. } => {
+            let from = st.place(arg(src)).map(Place::indexed);
+            let (value, pointer) = st.stack.load(from, word, word, false);
+            let place = st.place(arg(dst)).map(Place::indexed);
+            st.stack
+                .store(place, word, value, pointer, word, false, false);
+            value
+        }
+        _ => inputs,
+    };
+    // A fill or a copy returns its destination in `a0`.
+    let fills = matches!(h, Helper::Fill { .. } | Helper::Copy { .. });
+    let results = RESULTS.into_iter().filter(|&r| !(fills && r == arg(0)));
+    for r in CLOBBERED.into_iter().chain(results) {
+        st.write(r, data);
+        st.set_place(r, None);
+    }
 }
 
 /// The calls that an analysis follows, and the summaries of the functions already analyzed.
 pub(super) struct Calls<'r, 'a> {
     resolve: &'r dyn Fn(u64) -> Option<Callee<'a>>,
+    helper: &'r Helpers<'r>,
     rv64: bool,
     done: BTreeMap<(u64, Entry), Summary>,
     active: Vec<u64>,
@@ -1231,9 +1660,14 @@ pub(super) struct Entry {
 }
 
 impl<'r, 'a> Calls<'r, 'a> {
-    pub(super) fn new(resolve: &'r dyn Fn(u64) -> Option<Callee<'a>>, rv64: bool) -> Self {
+    pub(super) fn new(
+        resolve: &'r dyn Fn(u64) -> Option<Callee<'a>>,
+        rv64: bool,
+        helper: &'r Helpers<'r>,
+    ) -> Self {
         Calls {
             resolve,
+            helper,
             rv64,
             done: BTreeMap::new(),
             active: Vec::new(),
@@ -1277,99 +1711,107 @@ pub(super) fn analyze(
         return Summary::default();
     }
     let bounds = (address, address + n);
-    let mut decoded: BTreeMap<u64, (Option<Inst>, u64)> = BTreeMap::new();
-    let mut decode_at = |offset: u64| -> (Option<Inst>, u64) {
+    let decoded: RefCell<BTreeMap<u64, (Option<Inst>, u64)>> = RefCell::new(BTreeMap::new());
+    let decode_at = |offset: u64| -> (Option<Inst>, u64) {
         decoded
+            .borrow_mut()
             .entry(offset)
             .or_insert_with(|| decode(&code[offset as usize..], rv64))
             .clone()
     };
 
-    let mut states: BTreeMap<u64, State> = BTreeMap::new();
-    let mut start = State::entry();
+    let mut start = State::entry(entry.incoming_secret);
     start.regs.extend(entry.regs.iter().copied());
-    start.incoming_secret = entry.incoming_secret;
-    states.insert(0, start);
-    let mut work = vec![0u64];
-    while let Some(offset) = work.pop() {
-        let Some(mut st) = states.get(&offset).cloned() else {
-            continue;
-        };
+    let word = if rv64 { 8 } else { 4 };
+    // Steps the instruction at `offset`, with what it finds there, and says what follows it: a
+    // branch narrows the values that it compares, on each edge.
+    let mut advance = |offset: u64, st: &mut State| -> (Next<State>, Vec<Kind>, Vec<Finding>) {
         let (inst, len) = decode_at(offset);
+        let Some(inst) = inst else {
+            return (Next::Edges(Vec::new()), vec![Kind::Undecodable], Vec::new());
+        };
         let pc = address + offset;
+        let flow = flow(&inst, pc, st);
+        let (kinds, inherited) = step(&inst, pc, st, calls, bounds);
+        let next = (offset + len < n).then_some(offset + len);
         let mut successors = Vec::new();
-        if let Some(inst) = &inst {
-            let flow = flow(inst, pc, &st);
-            step(inst, pc, &mut st, calls, bounds);
-            let next = (offset + len < n).then_some(offset + len);
-            match flow {
-                Flow::Next => successors.extend(next),
-                Flow::Return | Flow::Indirect => {}
-                Flow::Jump(t, also_next) => {
-                    let inside = (bounds.0..bounds.1).contains(&t);
-                    // A call goes on to the next instruction, as does a conditional branch. A
-                    // jump within the function goes to its target.
-                    let is_call =
-                        matches!(inst.op, Op::Jal { rd, .. } | Op::Jalr { rd, .. } if rd != ZERO);
-                    if inside && !is_call {
-                        successors.push(t - address);
-                    }
-                    if also_next {
-                        successors.extend(next);
-                    }
+        match flow {
+            Flow::Next => successors.extend(next),
+            Flow::Return | Flow::Indirect => {}
+            Flow::Jump(t, also_next) => {
+                let inside = (bounds.0..bounds.1).contains(&t);
+                // A call goes on to the next instruction, as does a conditional branch. A jump
+                // within the function goes to its target.
+                let is_call =
+                    matches!(inst.op, Op::Jal { rd, .. } | Op::Jalr { rd, .. } if rd != ZERO);
+                if inside && !is_call {
+                    successors.push(t - address);
+                }
+                if also_next {
+                    successors.extend(next);
                 }
             }
         }
-        for s in successors {
-            if s >= n {
-                continue;
-            }
-            let changed = match states.get_mut(&s) {
-                Some(old) => old.join(&st),
-                None => {
-                    states.insert(s, st.clone());
-                    true
-                }
-            };
-            if changed {
-                work.push(s);
-            }
-        }
-    }
+        successors.retain(|&s| s < n);
+        let branch = match inst.op {
+            Op::Branch {
+                rs1,
+                rs2,
+                offset: imm,
+                cond,
+            } => Some((rs1, rs2, cond, imm)),
+            _ => None,
+        };
+        let next = match (successors.as_slice(), branch) {
+            ([s], None) => Next::One(*s),
+            _ => Next::Edges(
+                successors
+                    .iter()
+                    .filter_map(|&s| {
+                        let edge = match branch {
+                            Some((rs1, rs2, cond, imm)) if imm != len as i64 => {
+                                let taken = s as i64 == offset as i64 + imm;
+                                refine(st, rs1, rs2, cond, taken, word)
+                            }
+                            _ => Some(st.clone()),
+                        };
+                        Some((s, edge?))
+                    })
+                    .collect(),
+            ),
+        };
+        (next, kinds, inherited)
+    };
+    let analysis = Analysis::run(start, State::key, State::join, |o, st| advance(o, st).0);
 
     let mut summary = Summary::default();
-    for (&offset, st) in &states {
-        let (inst, _) = decode_at(offset);
+    analysis.replay(|offset, st| {
         let pc = address + offset;
-        match inst {
-            Some(inst) => {
-                let flow = flow(&inst, pc, st);
-                if flow == Flow::Return {
-                    summary.returns_secret |= RESULTS.iter().any(|&r| st.secret(r));
-                }
-                // A tail call returns what its callee returns: secret, to be safe.
-                if let Flow::Jump(t, false) = flow {
-                    if !(bounds.0..bounds.1).contains(&t) {
-                        summary.returns_secret = true;
-                    }
-                }
-                let (kinds, inherited) = step(&inst, pc, &mut st.clone(), calls, bounds);
-                for kind in kinds {
-                    summary.findings.push(Finding {
-                        address: pc,
-                        instruction: inst.text.clone(),
-                        kind,
-                    });
-                }
-                summary.findings.extend(inherited);
+        let (inst, _) = decode_at(offset);
+        if let Some(inst) = &inst {
+            let flow = flow(inst, pc, st);
+            if flow == Flow::Return {
+                summary.returns_secret |= RESULTS.iter().any(|&r| st.secret(r));
             }
-            None => summary.findings.push(Finding {
-                address: pc,
-                instruction: String::new(),
-                kind: Kind::Undecodable,
-            }),
+            // A tail call returns what its callee returns: secret, to be safe.
+            if let Flow::Jump(t, false) = flow {
+                if !(bounds.0..bounds.1).contains(&t) {
+                    summary.returns_secret = true;
+                }
+            }
         }
-    }
+        let (next, kinds, inherited) = advance(offset, st);
+        let instruction = inst.map(|i| i.text).unwrap_or_default();
+        for kind in kinds {
+            summary.findings.push(Finding {
+                address: pc,
+                instruction: instruction.clone(),
+                kind,
+            });
+        }
+        summary.findings.extend(inherited);
+        next
+    });
     summary
 }
 
@@ -1380,6 +1822,44 @@ mod tests {
     fn op(bytes: &[u8], rv64: bool) -> (Op, u64) {
         let (inst, len) = decode(bytes, rv64);
         (inst.expect("decodes").op, len)
+    }
+
+    /// Branches and jumps of every form, at the addresses where they stand, and the targets that
+    /// llvm-objdump gives for them: `.insn` directives that rustc assembled for
+    /// riscv32imc-unknown-none-elf and riscv64gc-unknown-linux-gnu, the same bytes on both. The
+    /// targets wrap at 2^32.
+    #[test]
+    fn branch_targets_match_llvm() {
+        let cases: &[(u64, u32, u64, u64)] = &[
+            (0x00, 0x00b5_0863, 4, 0x10),        // beq a0, a1
+            (0x04, 0xfeb5_18e3, 4, 0xffff_fff4), // bne a0, a1, backwards
+            (0x08, 0x7eb5_4fe3, 4, 0x1006),      // blt a0, a1, the farthest
+            (0x0c, 0x80b5_7063, 4, 0xffff_f00c), // bgeu a0, a1, the farthest back
+            (0x10, 0x0040_00ef, 4, 0x14),        // jal
+            (0x14, 0xffc0_006f, 4, 0xfff0_0810), // j, backwards
+            (0x18, 0x7fff_f06f, 4, 0x0010_0016), // j, far
+            (0x1c, 0x8000_00ef, 4, 0xfff0_001c), // jal, the farthest back
+            (0x20, 0xaffd, 2, 0x81e),            // c.j, the farthest
+            (0x22, 0xb001, 2, 0xffff_f822),      // c.j, the farthest back
+            (0x24, 0xa019, 2, 0x2a),             // c.j
+            (0x26, 0xcc7d, 2, 0x124),            // c.beqz s0, the farthest
+            (0x28, 0xd081, 2, 0xffff_ff28),      // c.beqz s1, the farthest back
+            (0x2a, 0xe789, 2, 0x34),             // c.bnez a5
+            (0x2c, 0xfd7d, 2, 0x2a),             // c.bnez a0, backwards
+        ];
+        for rv64 in [false, true] {
+            for &(pc, word, len, target) in cases {
+                let bytes = &word.to_le_bytes()[..len as usize];
+                let (op, got_len) = op(bytes, rv64);
+                assert_eq!(got_len, len);
+                let offset = match op {
+                    Op::Branch { offset, .. } | Op::Jal { offset, .. } => offset,
+                    other => panic!("{word:#x} decodes to {other:?}"),
+                };
+                let got = pc.wrapping_add(offset as u64) & 0xffff_ffff;
+                assert_eq!(got, target, "{word:#x} at {pc:#x}, rv64 {rv64}");
+            }
+        }
     }
 
     /// Encodings from LLVM's assembler (rustc 1.100), with what llvm-objdump makes of them.
@@ -1412,6 +1892,7 @@ mod tests {
             rd: 10,
             srcs: vec![11],
             add: Some(-0x800),
+            alu: Alu::Other,
         };
         assert_eq!(op(&[0x13, 0x85, 0x05, 0x80], true), (addi, 4));
         // auipc a0, 0x1
@@ -1426,6 +1907,7 @@ mod tests {
             rd: 10,
             srcs: vec![11, 12],
             add: None,
+            alu: Alu::Other,
         };
         assert_eq!(op(&[0x33, 0xd5, 0xc5, 0x0e], true), (czero, 4));
         // beq a0, a1 at 0x178 to 0x8, and bgeu a0, a1 at 0x184 to 0x8
@@ -1433,12 +1915,14 @@ mod tests {
             rs1: 10,
             rs2: 11,
             offset: 0x8 - 0x178,
+            cond: Cond::Eq,
         };
         assert_eq!(op(&[0xe3, 0x08, 0xb5, 0xe8], true), (beq, 4));
         let bgeu = Op::Branch {
             rs1: 10,
             rs2: 11,
             offset: 0x8 - 0x184,
+            cond: Cond::Uge,
         };
         assert_eq!(op(&[0xe3, 0x72, 0xb5, 0xe8], true), (bgeu, 4));
         // c.addi16sp sp, -0x40, c.sdsp ra, 0x38(sp), c.addi4spn s0, sp, 0x40, c.jr ra
@@ -1446,6 +1930,7 @@ mod tests {
             rd: 2,
             srcs: vec![2],
             add: Some(-0x40),
+            alu: Alu::Other,
         };
         assert_eq!(op(&[0x39, 0x71], true), (addi16sp, 2));
         let sdsp = Op::Store {
@@ -1459,6 +1944,7 @@ mod tests {
             rd: 8,
             srcs: vec![2],
             add: Some(0x40),
+            alu: Alu::Other,
         };
         assert_eq!(op(&[0x80, 0x00], true), (addi4spn, 2));
         assert_eq!(
