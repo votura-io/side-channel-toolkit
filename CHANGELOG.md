@@ -65,8 +65,8 @@ of the maintainer's local time zone.
   stack, the counters and indices of loops with constant bounds among them, narrowed at the
   conditional branches that test them, also after the register compared changes, so that an
   address on the stack plus or minus such an index takes a few exact places. On every architecture
-  it keeps the passes of a loop apart, with its states at the heads of blocks only, up to 256 at a
-  head and 16,384 in a function, and two exact addresses on the stack compare as their offsets do,
+  it keeps the passes of a loop apart, with its states at the heads of blocks only, up to 1,024 at
+  a head and 16,384 in a function, and two exact addresses on the stack compare as their offsets do,
   so that a loop that steps a pointer to the end of its array stops there. In an object file it
   knows the helpers of the runtime that a call names (products, shifts, divisions, fills, copies)
   rather than reporting every call to them, reads the `bl` that ARMv6-M uses for a far branch

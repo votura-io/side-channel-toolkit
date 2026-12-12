@@ -70,7 +70,7 @@
 //!   an index takes the places that the values of the index give, where the checker knows them:
 //!   it follows small sets of values of registers and spilled words, constants and the counters of
 //!   loops with constant bounds, narrowed at the branches that test them, also after the register
-//!   compared changes. It keeps the passes of a loop apart, up to 256 states at the head of a
+//!   compared changes. It keeps the passes of a loop apart, up to 1,024 states at the head of a
 //!   block, by their exact addresses on the stack and the values of their counters, then by their
 //!   addresses alone, so that an address stepped with a counter stays exact, and two exact
 //!   addresses compare as their offsets do, so that a loop that steps a pointer to the end of its

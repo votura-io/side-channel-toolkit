@@ -20,7 +20,10 @@ status=0
 for target in "${targets[@]}"; do
     dir="embedded/probes/target/obj-$target"
     rm -rf "$dir"
-    CARGO_TARGET_DIR="$dir" cargo rustc --quiet --release --target "$target" --lib \
+    # The names of the version-0 mangling, which Rust 1.85 does not use by default: the functions
+    # that build a masking modulo q are read by name below.
+    RUSTFLAGS="${RUSTFLAGS:-} -C symbol-mangling-version=v0" CARGO_TARGET_DIR="$dir" \
+        cargo rustc --quiet --release --target "$target" --lib \
         --manifest-path embedded/probes/Cargo.toml -- --emit obj || { status=1; continue; }
     object="$(find "$dir/$target/release" -name 'side_channel_toolkit_probes*.o' | head -1)"
     # On 32-bit Arm the functions that build a masking modulo q stay out of line: read them

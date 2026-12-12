@@ -935,6 +935,29 @@ fn thumb_an_address_minus_a_known_index_stays_exact() {
     assert_eq!(thumb(&code), []);
 }
 
+/// A counter that runs down to a negative bound, checked with `cmn`, and a store at the base
+/// minus the counter, as rustc 1.85 fills an array on A32: `cmn` sets the flags of the sum, so
+/// the loop stops after its four passes, below the spilled pointer.
+#[test]
+fn a32_a_loop_that_ends_on_cmn() {
+    let code = [
+        0x20, 0xd0, 0x4d, 0xe2, // 0: sub sp, sp, #32
+        0x1c, 0x10, 0x8d, 0xe5, // 4: str r1, [sp, #0x1c]
+        0x00, 0x00, 0x90, 0xe5, // 8: ldr r0, [r0]
+        0x00, 0x40, 0xa0, 0xe3, // c: mov r4, #0
+        0x0d, 0x30, 0xa0, 0xe1, // 10: mov r3, sp
+        0x04, 0x00, 0x03, 0xe7, // 14: str r0, [r3, -r4]
+        0x04, 0x40, 0x44, 0xe2, // 18: sub r4, r4, #4
+        0x10, 0x00, 0x74, 0xe3, // 1c: cmn r4, #16
+        0xfb, 0xff, 0xff, 0x1a, // 20: bne 0x14
+        0x1c, 0x10, 0x9d, 0xe5, // 24: ldr r1, [sp, #0x1c]
+        0x00, 0x10, 0x91, 0xe5, // 28: ldr r1, [r1]
+        0x20, 0xd0, 0x8d, 0xe2, // 2c: add sp, sp, #32
+        0x1e, 0xff, 0x2f, 0xe1, // 30: bx lr
+    ];
+    assert_eq!(a32(&code), []);
+}
+
 /// `vmrs` moves the flags of a floating-point comparison into the flags, which no longer hold the
 /// comparison of `r0` before it: the branch may go either way, and the load at a secret address
 /// after it runs.
@@ -1005,6 +1028,28 @@ fn a64_an_address_plus_a_known_index_stays_exact() {
         0xf9400021, // 1c: ldr x1, [x1]
         0x910103ff, // 20: add sp, sp, #0x40
         0xd65f03c0, // 24: ret
+    ];
+    assert_eq!(a64(&code), []);
+}
+
+/// The same with `cmn`, an `adds` into the zero register.
+#[test]
+fn a64_a_loop_that_ends_on_cmn() {
+    let code = [
+        0xd10103ff, // 0: sub sp, sp, #0x40
+        0xf9001fe1, // 4: str x1, [sp, #0x38]
+        0xf9400000, // 8: ldr x0, [x0]
+        0xd2800004, // c: mov x4, #0x0
+        0x910003e3, // 10: mov x3, sp
+        0xcb040065, // 14: sub x5, x3, x4
+        0xf90000a0, // 18: str x0, [x5]
+        0xd1002084, // 1c: sub x4, x4, #0x8
+        0xb100809f, // 20: cmn x4, #0x20
+        0x54ffff81, // 24: b.ne 0x14
+        0xf9401fe1, // 28: ldr x1, [sp, #0x38]
+        0xf9400021, // 2c: ldr x1, [x1]
+        0x910103ff, // 30: add sp, sp, #0x40
+        0xd65f03c0, // 34: ret
     ];
     assert_eq!(a64(&code), []);
 }

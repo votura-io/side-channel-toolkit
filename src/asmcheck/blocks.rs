@@ -20,7 +20,7 @@ use std::vec;
 use std::vec::Vec;
 
 /// The most states that the analysis keeps apart at one head of a block.
-const MAX_STATES: usize = 256;
+const MAX_STATES: usize = 1024;
 
 /// The most states that the analysis keeps apart in a whole function.
 const MAX_TOTAL_STATES: usize = 16384;
@@ -332,15 +332,17 @@ mod tests {
             };
             assert_eq!(p.add(7, key, v, &join), vec![(7, v as usize)]);
         }
-        // One more: apart by their addresses alone, two states, both stepped from again.
+        // One more, of a value that none has: apart by their addresses alone, two states, both
+        // stepped from again.
+        let extra = 2 * MAX_STATES as i64;
         let key = Key {
             places: vec![(0, 0, 0)],
-            values: vec![(1, 0, 1000)],
+            values: vec![(1, 0, extra)],
         };
-        assert_eq!(p.add(7, key, 1000, &join), vec![(7, 0), (7, 1)]);
+        assert_eq!(p.add(7, key, extra, &join), vec![(7, 0), (7, 1)]);
         assert_eq!(p.heads[&7].0, Mode::Places);
         assert_eq!(p.total, 2);
-        assert_eq!(p.get(7, 0), Some(&1000));
+        assert_eq!(p.get(7, 0), Some(&extra));
     }
 
     #[test]

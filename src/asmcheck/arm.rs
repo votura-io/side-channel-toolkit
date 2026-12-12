@@ -1305,7 +1305,15 @@ fn comparison(
             test: true,
             ..Comparison::with(reg(0)?, constant(1)?, 4)
         }),
-        "CMN" | "TEQ" => None,
+        // `cmn` sets the flags of `rn + c`: its zero and its sign, those of `rn` against `-c`. Its
+        // carry and overflow differ from those of `cmp` with `-c` at the edges, so the comparison
+        // decides only the branches on zero and sign.
+        "CMN" => Some(Comparison {
+            delta: constant(1)?,
+            zero_only: true,
+            ..Comparison::with(reg(0)?, 0, 4)
+        }),
+        "TEQ" => None,
         "SUB" if inst.s => {
             let (rd, rn, c) = if ops.len() == 3 {
                 (reg(0)?, reg(1)?, constant(2)?)

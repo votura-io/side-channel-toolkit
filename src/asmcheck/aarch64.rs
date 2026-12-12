@@ -924,7 +924,13 @@ fn comparison(st: &State, inst: &Instruction, name: &str) -> Option<Comparison<u
             test: true,
             ..Comparison::with(reg(1)?, constant()?, width)
         }),
-        "ADDS" if zero => None,
+        // `cmn`, `adds` into the zero register: the flags of `rn + c`, whose zero and sign the
+        // comparison decides.
+        "ADDS" if zero => Some(Comparison {
+            delta: constant()?,
+            zero_only: true,
+            ..Comparison::with(reg(1)?, 0, width)
+        }),
         _ if sets_flags(name) && !zero => reg(0).map(|rd| Comparison {
             zero_only: true,
             ..Comparison::with(rd, 0, size_of(&ops[0]))
