@@ -130,6 +130,11 @@ impl<const Q: u32> Zq for Residue<Q> {
     }
 
     #[inline(always)]
+    fn zq_mul3(a: &[Self], b: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
+        super::arm::mod_mul3::<Q>(Self::words(a), Self::words(b), rng).map(|z| z.map(Residue))
+    }
+
+    #[inline(always)]
     fn zq_to_bool2(a: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[u32; 2]> {
         super::arm::mod_to_bool::<Q>(Self::words(a), rng)
     }
@@ -334,6 +339,36 @@ impl<T: Word, const N: usize> Boolean<T, N> {
                     super::arm::bit_to_mod_step::<Q>(
                         share0.add(byte),
                         share0.add(size + byte),
+                        j % 8,
+                        r,
+                        out.shares.as_mut_ptr(),
+                    );
+                }
+            }
+            return out;
+        }
+        if N == 3 && super::arm::ASM {
+            // Likewise with three shares, four random values for each bit, drawn in the order of
+            // `gadget::bit_to_mod`.
+            let mut out = Modular::<Q, N> { shares: [0; N] };
+            let size = core::mem::size_of::<T>();
+            let share0 = self.shares.as_ptr().cast::<u8>();
+            for j in (0..T::mask_bits()).rev() {
+                let byte = (j / 8) as usize;
+                let byte = if cfg!(target_endian = "little") {
+                    byte
+                } else {
+                    size - 1 - byte
+                };
+                let r = core::array::from_fn(|_| Residue::<Q>::zq_random(rng).0);
+                // SAFETY: `byte` is below the size of a share, and the shares are three words of
+                // `T` in a row, so the three bytes are in `self.shares`, and `out.shares` has three
+                // words.
+                unsafe {
+                    super::arm::bit_to_mod_step3::<Q>(
+                        share0.add(byte),
+                        share0.add(size + byte),
+                        share0.add(2 * size + byte),
                         j % 8,
                         r,
                         out.shares.as_mut_ptr(),

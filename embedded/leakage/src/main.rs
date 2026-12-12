@@ -157,6 +157,147 @@ pub extern "C" fn leak_plain_mod_mul_3329(a: &u32, b: &u32, out: &mut u32) {
     *out = a.wrapping_mul(*b);
 }
 
+/// The random 32-bit words of a probe with three shares: the conversions of Boolean shares draw
+/// many more than with two.
+const WORDS3: usize = 2048;
+
+/// Random 64-bit words from `r`, in turn, for a probe with three shares.
+fn words3(r: &[u32; WORDS3]) -> impl FnMut() -> u64 + '_ {
+    let mut i = 0;
+    move || {
+        let w = u64::from(r[i]) | (u64::from(r[i + 1]) << 32);
+        i += 2;
+        w
+    }
+}
+
+/// The product of two secrets modulo 3329 in three shares each.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_mod_mul_3329_3(
+    a: &[u32; 3],
+    b: &[u32; 3],
+    r: &[u32; WORDS3],
+    out: &mut [u32; 3],
+) {
+    let a = Modular::<3329, 3>::from_shares(*a);
+    let b = Modular::<3329, 3>::from_shares(*b);
+    *out = *a.mul(&b, &mut words3(r)).shares();
+}
+
+/// The conversion of a secret modulo 3329 in three shares to Boolean ones.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_mod_to_boolean_3329_3(
+    a: &[u32; 3],
+    r: &[u32; WORDS3],
+    out: &mut [u32; 3],
+) {
+    *out = *Modular::<3329, 3>::from_shares(*a)
+        .to_boolean(&mut words3(r))
+        .shares();
+}
+
+/// The conversion of a secret in three Boolean shares of 16 bits to shares modulo 3329.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_mod_from_boolean_3329_3(
+    a: &[u32; 3],
+    r: &[u32; WORDS3],
+    out: &mut [u32; 3],
+) {
+    // Each share loaded into a register of its own: rustc loaded two of them into one register in
+    // turn to cut them to 16 bits, and the bits that flipped there were those of their XOR, a leak
+    // of the probe rather than of the conversion.
+    let (s0, s1, s2): (u32, u32, u32);
+    // SAFETY: the block reads three words at `a`, valid, and writes only its outputs.
+    unsafe {
+        core::arch::asm!(
+            "ldr {0}, [{a}]",
+            "ldr {1}, [{a}, #4]",
+            "ldr {2}, [{a}, #8]",
+            out(reg) s0,
+            out(reg) s1,
+            out(reg) s2,
+            a = in(reg) a.as_ptr(),
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    let b = Boolean::<u16, 3>::from_shares([s0 as u16, s1 as u16, s2 as u16]);
+    *out = *b.to_modular::<3329>(&mut words3(r)).shares();
+}
+
+/// The operations on each share modulo 3329 with three shares, a product with a public value,
+/// and a refresh.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_mod_linear_3329_3(
+    a: &[u32; 3],
+    b: &[u32; 3],
+    r: &[u32; WORDS3],
+    out: &mut [u32; 3],
+) {
+    let a = Modular::<3329, 3>::from_shares(*a);
+    let b = Modular::<3329, 3>::from_shares(*b);
+    *out = *a
+        .add(&b)
+        .sub(&b)
+        .neg()
+        .add_public(5)
+        .mul_public(1234)
+        .refresh(&mut words3(r))
+        .shares();
+}
+
+/// The AND of two secrets in three Boolean shares each.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_and_u32_3(
+    a: &[u32; 3],
+    b: &[u32; 3],
+    r: &[u32; WORDS3],
+    out: &mut [u32; 3],
+) {
+    let (a, b) = (Boolean::from_shares(*a), Boolean::from_shares(*b));
+    *out = *a.and(&b, &mut words3(r)).shares();
+}
+
+/// The sum of two secrets in three Boolean shares each.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_add_u32_3(
+    a: &[u32; 3],
+    b: &[u32; 3],
+    r: &[u32; WORDS3],
+    out: &mut [u32; 3],
+) {
+    let (a, b) = (Boolean::from_shares(*a), Boolean::from_shares(*b));
+    *out = *a.add(&b, &mut words3(r)).shares();
+}
+
+/// The conversion of three Boolean shares to arithmetic ones.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_to_arithmetic_u32_3(
+    a: &[u32; 3],
+    r: &[u32; WORDS3],
+    out: &mut [u32; 3],
+) {
+    *out = *Boolean::from_shares(*a)
+        .to_arithmetic(&mut words3(r))
+        .shares();
+}
+
+/// The conversion of three arithmetic shares to Boolean ones.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_mask_to_boolean_u32_3(a: &[u32; 3], r: &[u32; WORDS3], out: &mut [u32; 3]) {
+    *out = *Arithmetic::from_shares(*a)
+        .to_boolean(&mut words3(r))
+        .shares();
+}
+
+/// The sum of the first two of three shares modulo 3329, in one register: no single instruction
+/// depends on the secret, but this one depends on two shares at once, the twin that the test of
+/// pairs of shares must find.
+#[unsafe(no_mangle)]
+pub extern "C" fn leak_pair_mod_3329_3(a: &[u32; 3], out: &mut [u32; 2]) {
+    let pair = core::hint::black_box(a[0] + a[1]);
+    *out = [pair, a[2]];
+}
+
 /// The comparison of `len` bytes at `a` and `b` that a single fault cannot turn into a pass: the
 /// code of its verdict.
 #[unsafe(no_mangle)]

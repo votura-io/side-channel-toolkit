@@ -151,10 +151,48 @@ guarantees from Apple.
   any number, run in assembly (`src/mask/arm.rs`) with four products of 16-bit halves instead of
   the call, and the functions that build a masking stay out of line, so that each writes its
   result where the caller wants it.
+- **Three shares, simulated.** The masking with three shares runs on the Cortex-M0: AND, the
+  addition and the conversion to arithmetic shares of Boolean shares of `u32`, and the product and
+  the conversion from Boolean shares modulo 3329, in the assembly of `mask::arm`, and in Rust the
+  conversion of arithmetic shares to Boolean ones, the conversion to Boolean shares and the
+  operations on each share with a refresh modulo 3329, which call the assembly for their ANDs and
+  additions. Each must compute the right values in 50 cases. A fixed secret against random ones
+  finds no instruction that depends on the secret in either model, the largest |t| 4.41 at 5,000
+  runs a class over traces of up to 24,243 instructions. With three shares a probe that sees two
+  of them sees nothing, but an instruction that depends on two shares of a secret at once gives,
+  with any instruction that depends on the third, an attack of the second order. The test of pairs
+  looks for such instructions: it fixes how two shares of an input combine, to 0 and to all ones,
+  with the third share random, so that the secret is uniform in both classes, and finds what
+  depends on that pair. Its twin, a sum of two shares in a register, gives |t| 25.3 and 32.2:
+
+  | Three shares, pairs of shares | Hamming weight | Hamming distance | Hamming distance, all in Rust |
+  |---|---|---|---|
+  | product modulo 3329 | 3.08 | 3.21 | 8.23 |
+  | to Boolean shares modulo 3329 | 4.43 | 4.43 | 4.29 |
+  | from Boolean shares of `u16` modulo 3329 | 4.13 | 4.13 | 283.60 |
+  | operations on each share modulo 3329, refresh | 3.26 | 3.42 | 3.42 |
+  | AND of `u32` | 1.95 | 2.85 | 398.10 |
+  | addition of `u32` | 3.42 | 3.93 | 407.02 |
+  | Boolean to arithmetic | 3.90 | 3.98 | 404.25 |
+  | arithmetic to Boolean | 3.70 | 3.65 | 3.81 |
+
+  The largest |t| at 5,000 runs a class, over every pair of shares of every input and both
+  constants. All in Rust, five of the gadgets wrote one share of a secret into a register that held
+  another, which the model of the transitions finds: the code between the ANDs of the addition,
+  which computed `x ^ y` share by share in one register, the 64-bit products of the reduction,
+  which the Cortex-M0 computes with `__aeabi_lmul`, which keeps its operand in a slot of its stack
+  frame, and the bit of each share that the conversion from Boolean shares takes in turn. Those now
+  run in assembly with three shares, as with two, the shares of the addition in memory between its
+  blocks, and every gadget keeps the second order in both models. The probe of the conversion from
+  Boolean shares had the same flaw, two shares loaded into one register in turn to cut them to 16
+  bits, a leak of the probe and not of the library, which it now avoids. These tests take a leak
+  above 6 rather than 4.5: they compute close to a million values of t, of which a few would pass
+  4.5 by chance, and almost none 6.
 - **On every Cortex-M.** The bare-metal test under qemu-system runs AND, the addition and both
-  conversions on 200 pairs against plain arithmetic on the Cortex-M0, M3, M4 and M33, the same
-  assembly in Thumb-1 and Thumb-2, and every operation modulo 3329 and 8380417 with two and three
-  shares on 100 pairs, and the tests run on A32 and Thumb-2 Linux under QEMU.
+  conversions with two and three shares on 200 pairs against plain arithmetic on the Cortex-M0,
+  M3, M4 and M33, the same assembly in Thumb-1 and Thumb-2, and every operation modulo 3329 and
+  8380417 with two and three shares on 100 pairs, and the tests run on A32 and Thumb-2 Linux under
+  QEMU, `u32` with three shares among them.
 
 Not covered: real hardware. A processor leaks more than these two models, through its pipeline,
 its buses and glitches, and only a measurement on a board says how much.

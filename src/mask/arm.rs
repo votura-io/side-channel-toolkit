@@ -1,9 +1,9 @@
-//! First-order gadgets on `u32` in assembly for 32-bit Arm, the Cortex-M above all: AND, the
-//! addition of two Boolean maskings, and the conversions between Boolean and arithmetic masking,
-//! all of two shares, and modulo `Q`: the reduction of a share, its sum or difference with
-//! another and its product with a public value, the product of two maskings of two shares, the
-//! conversion of a bit of two Boolean shares, and the last step of the conversion of two shares to
-//! Boolean ones.
+//! Gadgets on `u32` in assembly for 32-bit Arm, the Cortex-M above all: AND and the addition of
+//! two Boolean maskings, of two or three shares, and the conversions between Boolean and
+//! arithmetic masking of two shares, and modulo `Q`: the reduction of a share, its sum or
+//! difference with another and its product with a public value, the product of two maskings of two
+//! or three shares, the conversion of a bit of two or three Boolean shares, and the last step of
+//! the conversion of two shares to Boolean ones.
 //!
 //! The compiler decides which register holds which value, and when it loads one share of a
 //! secret into a register that held the other share, the bits that flip are those of the secret,
@@ -12,9 +12,11 @@
 //! no share sits in a register at the boundary, and every register is cleared before it takes a
 //! value that is not computed from its own, so that each write flips the bits of one share, of a
 //! product of shares of two different secrets, or of a value masked by a fresh random word, never
-//! of a secret. The cross products of the AND take their random word before they meet. The
-//! simulation of `leakage` checks this on the Cortex-M0, in the model of the bits that each write
-//! flips.
+//! of a secret. The cross products of the AND take their random word before they meet. With three
+//! shares the same holds for any two shares of a secret, so that no write depends on two of them,
+//! and the addition keeps its shares in memory between its blocks, which the code between them
+//! never reads. The simulation of `leakage` checks this on the Cortex-M0, in the model of the bits
+//! that each write flips.
 //!
 //! The instructions are those that Thumb-1 has, which every Cortex-M runs and A32 encodes too, as
 //! in the Arm back end of `ct`, so the same code serves every 32-bit Arm target. `r6` and `r7`,
@@ -57,6 +59,18 @@ elsewhere! {
     /// No assembly here.
     #[inline(always)]
     pub(super) fn and(_: &[u32], _: &[u32], _: &mut impl FnMut() -> u64) -> Option<[u32; 2]> {
+        None
+    }
+
+    /// No assembly here.
+    #[inline(always)]
+    pub(super) fn and3(_: &[u32], _: &[u32], _: &mut impl FnMut() -> u64) -> Option<[u32; 3]> {
+        None
+    }
+
+    /// No assembly here.
+    #[inline(always)]
+    pub(super) fn add3(_: &[u32], _: &[u32], _: &mut impl FnMut() -> u64) -> Option<[u32; 3]> {
         None
     }
 
@@ -118,12 +132,38 @@ elsewhere! {
     }
 
     /// No assembly here.
+    ///
+    /// # Safety
+    /// None needed: it does nothing.
+    #[inline(always)]
+    pub(super) unsafe fn bit_to_mod_step3<const Q: u32>(
+        _: *const u8,
+        _: *const u8,
+        _: *const u8,
+        _: u32,
+        _: [u32; 4],
+        _: *mut u32,
+    ) -> bool {
+        false
+    }
+
+    /// No assembly here.
     #[inline(always)]
     pub(super) fn mod_mul<const Q: u32>(
         _: &[u32],
         _: &[u32],
         _: &mut impl FnMut() -> u64,
     ) -> Option<[u32; 2]> {
+        None
+    }
+
+    /// No assembly here.
+    #[inline(always)]
+    pub(super) fn mod_mul3<const Q: u32>(
+        _: &[u32],
+        _: &[u32],
+        _: &mut impl FnMut() -> u64,
+    ) -> Option<[u32; 3]> {
         None
     }
 
@@ -322,6 +362,213 @@ macro_rules! modmul {
     };
 }
 
+/// The AND of the three shares at `r0` and the three at `r1`, with the three random words at `r2`,
+/// into the three words at the address in `r12`: the body of [`and3`], which [`add3`] runs in
+/// each round. `r3` to `r7` must be cleared before, and are cleared after.
+#[cfg(all(
+    target_arch = "arm",
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+))]
+macro_rules! and3 {
+    () => {
+        concat!(
+            // z0 = a0 b0 ^ r01 ^ r02, in r4, keeping r01 in r5 and r02 in r6.
+            "ldr r4, [r0]\n",
+            "ldr r3, [r1]\n",
+            "ands r4, r3\n",
+            "movs r3, #0\n",
+            "ldr r5, [r2]\n",
+            "eors r4, r5\n",
+            "ldr r6, [r2, #4]\n",
+            "eors r4, r6\n",
+            "mov r7, r12\n",
+            "str r4, [r7]\n",
+            "movs r7, #0\n",
+            "movs r4, #0\n",
+            // The cross term of shares 0 and 1, r01 ^ a0 b1 ^ a1 b0, in r5.
+            "ldr r7, [r0]\n",
+            "ldr r3, [r1, #4]\n",
+            "ands r7, r3\n",
+            "movs r3, #0\n",
+            "eors r5, r7\n",
+            "movs r7, #0\n",
+            "ldr r7, [r0, #4]\n",
+            "ldr r3, [r1]\n",
+            "ands r7, r3\n",
+            "movs r3, #0\n",
+            "eors r5, r7\n",
+            "movs r7, #0\n",
+            // z1 = a1 b1 ^ that cross term ^ r12, in r4, keeping r12 in r5.
+            "ldr r4, [r0, #4]\n",
+            "ldr r3, [r1, #4]\n",
+            "ands r4, r3\n",
+            "movs r3, #0\n",
+            "eors r4, r5\n",
+            "movs r5, #0\n",
+            "ldr r5, [r2, #8]\n",
+            "eors r4, r5\n",
+            "mov r7, r12\n",
+            "str r4, [r7, #4]\n",
+            "movs r7, #0\n",
+            "movs r4, #0\n",
+            // The cross term of shares 0 and 2, r02 ^ a0 b2 ^ a2 b0, in r6.
+            "ldr r7, [r0]\n",
+            "ldr r3, [r1, #8]\n",
+            "ands r7, r3\n",
+            "movs r3, #0\n",
+            "eors r6, r7\n",
+            "movs r7, #0\n",
+            "ldr r7, [r0, #8]\n",
+            "ldr r3, [r1]\n",
+            "ands r7, r3\n",
+            "movs r3, #0\n",
+            "eors r6, r7\n",
+            "movs r7, #0\n",
+            // The cross term of shares 1 and 2, r12 ^ a1 b2 ^ a2 b1, in r5.
+            "ldr r7, [r0, #4]\n",
+            "ldr r3, [r1, #8]\n",
+            "ands r7, r3\n",
+            "movs r3, #0\n",
+            "eors r5, r7\n",
+            "movs r7, #0\n",
+            "ldr r7, [r0, #8]\n",
+            "ldr r3, [r1, #4]\n",
+            "ands r7, r3\n",
+            "movs r3, #0\n",
+            "eors r5, r7\n",
+            "movs r7, #0\n",
+            // z2 = a2 b2 ^ both cross terms, in r4.
+            "ldr r4, [r0, #8]\n",
+            "ldr r3, [r1, #8]\n",
+            "ands r4, r3\n",
+            "movs r3, #0\n",
+            "eors r4, r6\n",
+            "movs r6, #0\n",
+            "eors r4, r5\n",
+            "movs r5, #0\n",
+            "mov r7, r12\n",
+            "str r4, [r7, #8]\n",
+            "movs r7, #0\n",
+            "movs r4, #0\n",
+        )
+    };
+}
+
+/// `r3` modulo `Q`, with `Q` in `r2`, for `r3` in `0..2 Q`: `Q` off where that leaves no less
+/// than zero. Uses `r7`, cleared after.
+#[cfg(all(
+    target_arch = "arm",
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+))]
+macro_rules! reduce3 {
+    () => {
+        concat!(
+            "subs r3, r3, r2\n",
+            "asrs r7, r3, #31\n",
+            "ands r7, r2\n",
+            "adds r3, r3, r7\n",
+            "movs r7, #0\n",
+        )
+    };
+}
+
+/// `r3` modulo `Q`, with `Q` in `r2`, for `r3` in `-Q..Q`: `Q` added where it is negative. Uses
+/// `r7`, cleared after.
+#[cfg(all(
+    target_arch = "arm",
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+))]
+macro_rules! lift3 {
+    () => {
+        concat!(
+            "asrs r7, r3, #31\n",
+            "ands r7, r2\n",
+            "adds r3, r3, r7\n",
+            "movs r7, #0\n",
+        )
+    };
+}
+
+/// `r3`, in `0..Q`, negated modulo `Q` where the mask in the register `$m` is all ones: `r3 ^ ((r3
+/// ^ (-r3 mod Q)) & m)`, with `Q` in `r2`. Uses `r4` and `r7`, cleared before and after.
+#[cfg(all(
+    target_arch = "arm",
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+))]
+macro_rules! negate_where {
+    ($m:literal) => {
+        concat!(
+            "subs r4, r4, r3\n",
+            "asrs r7, r4, #31\n",
+            "ands r7, r2\n",
+            "adds r4, r4, r7\n",
+            "movs r7, #0\n",
+            "eors r4, r3\n",
+            "ands r4, ",
+            $m,
+            "\n",
+            "eors r3, r4\n",
+            "movs r4, #0\n",
+        )
+    };
+}
+
+/// Bit `bit` of the byte at the address at offset `$at` of the context at `r0`, into `r1`, cleared
+/// before. Uses `r4`, cleared after.
+#[cfg(all(
+    target_arch = "arm",
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+))]
+macro_rules! bit3 {
+    ($at:literal) => {
+        concat!(
+            "ldr r1, [r0, #",
+            $at,
+            "]\n",
+            "ldrb r1, [r1]\n",
+            "ldr r4, [r0, #20]\n",
+            "lsrs r1, r4\n",
+            "movs r4, #1\n",
+            "ands r1, r4\n",
+            "movs r4, #0\n",
+        )
+    };
+}
+
+/// The share at offset `$at` of the shares modulo `Q` at the address at offset 36 of the context
+/// at `r0` doubled and added to `r3`, modulo `Q` in `r2`. Uses `r1` and `r4`, both cleared before,
+/// and `r7`, all cleared after.
+#[cfg(all(
+    target_arch = "arm",
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+))]
+macro_rules! accumulate3 {
+    ($at:literal) => {
+        concat!(
+            "ldr r1, [r0, #36]\n",
+            "ldr r4, [r1, #",
+            $at,
+            "]\n",
+            "adds r4, r4, r4\n",
+            "subs r4, r4, r2\n",
+            "asrs r7, r4, #31\n",
+            "ands r7, r2\n",
+            "adds r4, r4, r7\n",
+            "adds r4, r4, r3\n",
+            "subs r4, r4, r2\n",
+            "asrs r7, r4, #31\n",
+            "ands r7, r2\n",
+            "adds r4, r4, r7\n",
+            "movs r7, #0\n",
+            "str r4, [r1, #",
+            $at,
+            "]\n",
+            "movs r4, #0\n",
+            "movs r1, #0\n",
+        )
+    };
+}
+
 /// Every register the gadgets modulo `Q` use but the context, cleared.
 #[cfg(all(
     target_arch = "arm",
@@ -401,6 +648,190 @@ pub(super) fn and(a: &[u32], b: &[u32], rng: &mut impl FnMut() -> u64) -> Option
             inout("r3") out.as_mut_ptr() => _,
             out("r4") _,
             out("r5") _,
+        );
+    }
+    Some(out)
+}
+
+/// The AND of `a` and `b`, three shares each, with three random words from `rng`, one for each
+/// pair of shares, in the order of the gadget in Rust: each cross product meets the random word of
+/// its pair before the other cross product of the pair. Each share is loaded where it is used,
+/// into a register cleared before, so that no register holds two shares of one secret in turn.
+#[inline(always)]
+pub(super) fn and3(a: &[u32], b: &[u32], rng: &mut impl FnMut() -> u64) -> Option<[u32; 3]> {
+    debug_assert!(a.len() >= 3 && b.len() >= 3);
+    let r = [rng() as u32, rng() as u32, rng() as u32];
+    let mut out = [0u32; 3];
+    // SAFETY: the block reads three words at `a`, at `b` and at `r` and writes three at `out`, all
+    // valid, keeps the stack balanced, restores `r6` and `r7`, and declares every other register
+    // it changes.
+    unsafe {
+        core::arch::asm!(
+            "push {{r6, r7}}",
+            "mov r12, r3",
+            "movs r3, #0",
+            "movs r4, #0",
+            "movs r5, #0",
+            "movs r6, #0",
+            "movs r7, #0",
+            and3!(),
+            "pop {{r6, r7}}",
+            inout("r0") a.as_ptr() => _,
+            inout("r1") b.as_ptr() => _,
+            inout("r2") r.as_ptr() => _,
+            inout("r3") out.as_mut_ptr() => _,
+            out("r4") _,
+            out("r5") _,
+            out("r12") _,
+        );
+    }
+    Some(out)
+}
+
+/// The sum of `x` and `y` modulo 2^32, three Boolean shares each, with 93 random words from `rng`:
+/// the ripple of carries of the gadget in Rust, three words for the generated carries and three for
+/// each of its 30 rounds. The propagated carries, the generated ones, the carries and the product
+/// of each round stay in `state`, which only the assembly reads and writes: one block for the
+/// start, one for each round, the code between them moving pointers only, and one for the sum.
+#[inline(always)]
+pub(super) fn add3(x: &[u32], y: &[u32], rng: &mut impl FnMut() -> u64) -> Option<[u32; 3]> {
+    debug_assert!(x.len() >= 3 && y.len() >= 3);
+    let mut words = [0u32; 93];
+    for w in &mut words {
+        *w = rng() as u32;
+    }
+    // Three shares each: p = x ^ y at word 0, g = x AND y at 3, the carries at 6, a product at 9.
+    let mut state = [0u32; 12];
+    let mut out = [0u32; 3];
+    let base = state.as_mut_ptr();
+    // SAFETY: each block reads and writes words within `x`, `y`, `words`, `state` and `out`, all
+    // valid, keeps the stack balanced, restores `r6` and `r7`, and declares every other register
+    // it changes.
+    unsafe {
+        // g = x AND y, then p = x ^ y and the carries g << 1, share by share.
+        core::arch::asm!(
+            "push {{r6, r7}}",
+            "mov r12, r4",
+            "mov r8, r3",
+            "movs r3, #0",
+            "movs r4, #0",
+            "movs r5, #0",
+            "movs r6, #0",
+            "movs r7, #0",
+            and3!(),
+            "mov r7, r8",
+            "ldr r4, [r0]",
+            "ldr r5, [r1]",
+            "eors r4, r5",
+            "movs r5, #0",
+            "str r4, [r7]",
+            "movs r4, #0",
+            "ldr r4, [r0, #4]",
+            "ldr r5, [r1, #4]",
+            "eors r4, r5",
+            "movs r5, #0",
+            "str r4, [r7, #4]",
+            "movs r4, #0",
+            "ldr r4, [r0, #8]",
+            "ldr r5, [r1, #8]",
+            "eors r4, r5",
+            "movs r5, #0",
+            "str r4, [r7, #8]",
+            "movs r4, #0",
+            "ldr r4, [r7, #12]",
+            "lsls r4, r4, #1",
+            "str r4, [r7, #24]",
+            "movs r4, #0",
+            "ldr r4, [r7, #16]",
+            "lsls r4, r4, #1",
+            "str r4, [r7, #28]",
+            "movs r4, #0",
+            "ldr r4, [r7, #20]",
+            "lsls r4, r4, #1",
+            "str r4, [r7, #32]",
+            "movs r4, #0",
+            "movs r7, #0",
+            "pop {{r6, r7}}",
+            inout("r0") x.as_ptr() => _,
+            inout("r1") y.as_ptr() => _,
+            inout("r2") words.as_ptr() => _,
+            inout("r3") base => _,
+            inout("r4") base.add(3) => _,
+            out("r5") _,
+            out("r8") _,
+            out("r12") _,
+        );
+        // 30 rounds: the carries become ((carries AND p) ^ g) << 1, each AND with three random
+        // words of its own, its product at word 9.
+        for round in 0..30 {
+            core::arch::asm!(
+                "push {{r6, r7}}",
+                "mov r12, r3",
+                "movs r3, #0",
+                "movs r4, #0",
+                "movs r5, #0",
+                "movs r6, #0",
+                "movs r7, #0",
+                and3!(),
+                "mov r7, r12",
+                "ldr r4, [r7]",
+                "ldr r5, [r1, #12]",
+                "eors r4, r5",
+                "movs r5, #0",
+                "lsls r4, r4, #1",
+                "str r4, [r0]",
+                "movs r4, #0",
+                "ldr r4, [r7, #4]",
+                "ldr r5, [r1, #16]",
+                "eors r4, r5",
+                "movs r5, #0",
+                "lsls r4, r4, #1",
+                "str r4, [r0, #4]",
+                "movs r4, #0",
+                "ldr r4, [r7, #8]",
+                "ldr r5, [r1, #20]",
+                "eors r4, r5",
+                "movs r5, #0",
+                "lsls r4, r4, #1",
+                "str r4, [r0, #8]",
+                "movs r4, #0",
+                "movs r7, #0",
+                "pop {{r6, r7}}",
+                inout("r0") base.add(6) => _,
+                inout("r1") base => _,
+                inout("r2") words.as_ptr().add(3 + 3 * round) => _,
+                inout("r3") base.add(9) => _,
+                out("r4") _,
+                out("r5") _,
+                out("r12") _,
+            );
+        }
+        // The sum p ^ carries.
+        core::arch::asm!(
+            "movs r2, #0",
+            "movs r3, #0",
+            "ldr r2, [r0]",
+            "ldr r3, [r0, #24]",
+            "eors r2, r3",
+            "movs r3, #0",
+            "str r2, [r1]",
+            "movs r2, #0",
+            "ldr r2, [r0, #4]",
+            "ldr r3, [r0, #28]",
+            "eors r2, r3",
+            "movs r3, #0",
+            "str r2, [r1, #4]",
+            "movs r2, #0",
+            "ldr r2, [r0, #8]",
+            "ldr r3, [r0, #32]",
+            "eors r2, r3",
+            "movs r3, #0",
+            "str r2, [r1, #8]",
+            "movs r2, #0",
+            inout("r0") base => _,
+            inout("r1") out.as_mut_ptr() => _,
+            out("r2") _,
+            out("r3") _,
         );
     }
     Some(out)
@@ -805,6 +1236,134 @@ pub(super) unsafe fn bit_to_mod_step<const Q: u32>(
     true
 }
 
+/// One step of the conversion of three Boolean shares to shares modulo `Q`, for bit `bit` of the
+/// bytes at `x0`, `x1` and `x2`, the bytes of the shares that hold the bit, with the four random
+/// values `r` modulo `Q`, as `gadget::bit_to_mod` computes it, each share then added to twice the
+/// share in `acc`. With `s1 = 1 - 2 b1` and `s2 = 1 - 2 b2`, a product by each a negation where the
+/// mask `-b1` or `-b2` is all ones: `a0 = ((b0 + r1) s1 + r2 + r3) s2`, `a1 = (-r1 s1 + b1 - r2 + r4)
+/// s2` and `a2 = (-r3 - r4) s2 + b2`. Each share runs in a part of its own, with only the masks of
+/// the other shares, and every register a part used is cleared before the next, so that no
+/// register holds a value of one share and then one of another.
+///
+/// # Safety
+/// `x0`, `x1` and `x2` are valid for a read of a byte, and `acc` for reads and writes of three
+/// words.
+#[inline(always)]
+pub(super) unsafe fn bit_to_mod_step3<const Q: u32>(
+    x0: *const u8,
+    x1: *const u8,
+    x2: *const u8,
+    bit: u32,
+    r: [u32; 4],
+    acc: *mut u32,
+) -> bool {
+    let context: [u32; 10] = [
+        Q,
+        r[0],
+        r[1],
+        r[2],
+        r[3],
+        bit,
+        x0 as u32,
+        x1 as u32,
+        x2 as u32,
+        acc as u32,
+    ];
+    // SAFETY: the block reads the ten words of the context, a byte at `x0`, `x1` and `x2`, and
+    // three words at `acc`, which it writes, valid by the caller's promise, keeps the stack
+    // balanced, restores `r6` and `r7`, and declares every other register it changes.
+    unsafe {
+        core::arch::asm!(
+            "push {{r6, r7}}",
+            "movs r1, #0",
+            "movs r2, #0",
+            "movs r3, #0",
+            "movs r4, #0",
+            "movs r5, #0",
+            "movs r6, #0",
+            "movs r7, #0",
+            "ldr r2, [r0]",
+            // The masks -b1 in r5 and -b2 in r6.
+            bit3!("28"),
+            "subs r5, r5, r1",
+            "movs r1, #0",
+            bit3!("32"),
+            "subs r6, r6, r1",
+            "movs r1, #0",
+            // a0 = ((b0 + r1) s1 + r2 + r3) s2, in r3.
+            bit3!("24"),
+            "mov r3, r1",
+            "movs r1, #0",
+            "ldr r4, [r0, #4]",
+            "adds r3, r3, r4",
+            "movs r4, #0",
+            reduce3!(),
+            negate_where!("r5"),
+            "ldr r4, [r0, #8]",
+            "adds r3, r3, r4",
+            "movs r4, #0",
+            reduce3!(),
+            "ldr r4, [r0, #12]",
+            "adds r3, r3, r4",
+            "movs r4, #0",
+            reduce3!(),
+            negate_where!("r6"),
+            accumulate3!("0"),
+            "movs r3, #0",
+            "movs r5, #0",
+            // a1 = (-r1 s1 + b1 - r2 + r4) s2, in r3, with b1 in r1 and its mask again in r5.
+            bit3!("28"),
+            "subs r5, r5, r1",
+            "ldr r4, [r0, #4]",
+            "subs r3, r3, r4",
+            "movs r4, #0",
+            lift3!(),
+            negate_where!("r5"),
+            "adds r3, r3, r1",
+            "movs r1, #0",
+            reduce3!(),
+            "ldr r4, [r0, #8]",
+            "subs r3, r3, r4",
+            "movs r4, #0",
+            lift3!(),
+            "ldr r4, [r0, #16]",
+            "adds r3, r3, r4",
+            "movs r4, #0",
+            reduce3!(),
+            negate_where!("r6"),
+            accumulate3!("4"),
+            "movs r3, #0",
+            "movs r5, #0",
+            // a2 = (-r3 - r4) s2 + b2, in r3, with b2 in r1.
+            "ldr r4, [r0, #12]",
+            "subs r3, r3, r4",
+            "movs r4, #0",
+            lift3!(),
+            "ldr r4, [r0, #16]",
+            "subs r3, r3, r4",
+            "movs r4, #0",
+            lift3!(),
+            negate_where!("r6"),
+            "movs r6, #0",
+            bit3!("32"),
+            "adds r3, r3, r1",
+            "movs r1, #0",
+            reduce3!(),
+            accumulate3!("8"),
+            "movs r3, #0",
+            "movs r2, #0",
+            "pop {{r6, r7}}",
+            inout("r0") context.as_ptr() => _,
+            out("r1") _,
+            out("r2") _,
+            out("r3") _,
+            out("r4") _,
+            out("r5") _,
+        );
+    }
+    true
+}
+
 /// The product modulo `Q` of the residue at `x` and the public residue `c`, into `out`, from where
 /// the caller keeps it.
 #[inline(always)]
@@ -927,6 +1486,183 @@ pub(super) fn mod_mul<const Q: u32>(
             clear!(),
             "pop {{r6, r7}}",
             in("r0") context.as_ptr(),
+            inout("r1") a.as_ptr() => _,
+            inout("r2") b.as_ptr() => _,
+            inout("r3") out.as_mut_ptr() => _,
+            out("r8") _,
+            out("r10") _,
+            out("r12") _,
+            out("r4") _,
+            out("r5") _,
+            shi = const 33 - R::<Q>::BITS,
+            slo = const R::<Q>::BITS - 1,
+            phi = const 32 - R::<Q>::SHIFT,
+            plo = const R::<Q>::SHIFT,
+        );
+    }
+    Some(out)
+}
+
+/// The product modulo `Q` of `a` and `b`, three shares each, with three random values from `rng`,
+/// one for each pair of shares, in the order of the gadget in Rust: each cross term `(r + ai bj) +
+/// aj bi` built from its random value, `out[0] = a0 b0 - r01 - r02`, `out[1] = a1 b1 + c01 - r12`
+/// and `out[2] = a2 b2 + c02 + c12`, the cross term of shares 1 and 2 in a word of the context.
+/// Every register is cleared between the products, which multiply into 64 bits in registers.
+#[inline(always)]
+pub(super) fn mod_mul3<const Q: u32>(
+    a: &[u32],
+    b: &[u32],
+    rng: &mut impl FnMut() -> u64,
+) -> Option<[u32; 3]> {
+    use super::gadget::Zq;
+    type R<const Q: u32> = super::modular::Residue<Q>;
+    debug_assert!(a.len() >= 3 && b.len() >= 3);
+    let r: [u32; 3] = core::array::from_fn(|_| R::<Q>::zq_random(rng).0);
+    let mut out = [0u32; 3];
+    let mut context: [u32; 6] = [Q, R::<Q>::MU as u32, r[0], r[1], r[2], 0];
+    // SAFETY: the block reads and writes the six words of the context, reads three words at `a`
+    // and at `b`, writes three at `out`, all valid, keeps the stack balanced, restores `r6` and
+    // `r7`, and declares every other register it changes.
+    unsafe {
+        core::arch::asm!(
+            "mov r8, r1",
+            "mov r10, r2",
+            "mov r12, r3",
+            "push {{r6, r7}}",
+            // c01 = (r01 + a0 b1) + a1 b0, in out[1].
+            "mov r1, r8",
+            "ldr r1, [r1, #0]",
+            "mov r2, r10",
+            "ldr r2, [r2, #4]",
+            modmul!(),
+            "ldr r1, [r0, #8]",
+            "adds r7, r7, r1",
+            "ldr r2, [r0]",
+            fold!(),
+            "mov r1, r12",
+            "str r7, [r1, #4]",
+            clear!(),
+            "mov r1, r8",
+            "ldr r1, [r1, #4]",
+            "mov r2, r10",
+            "ldr r2, [r2, #0]",
+            modmul!(),
+            "mov r1, r12",
+            "ldr r1, [r1, #4]",
+            "adds r7, r7, r1",
+            "ldr r2, [r0]",
+            fold!(),
+            "mov r1, r12",
+            "str r7, [r1, #4]",
+            clear!(),
+            // c02 = (r02 + a0 b2) + a2 b0, in out[2].
+            "mov r1, r8",
+            "ldr r1, [r1, #0]",
+            "mov r2, r10",
+            "ldr r2, [r2, #8]",
+            modmul!(),
+            "ldr r1, [r0, #12]",
+            "adds r7, r7, r1",
+            "ldr r2, [r0]",
+            fold!(),
+            "mov r1, r12",
+            "str r7, [r1, #8]",
+            clear!(),
+            "mov r1, r8",
+            "ldr r1, [r1, #8]",
+            "mov r2, r10",
+            "ldr r2, [r2, #0]",
+            modmul!(),
+            "mov r1, r12",
+            "ldr r1, [r1, #8]",
+            "adds r7, r7, r1",
+            "ldr r2, [r0]",
+            fold!(),
+            "mov r1, r12",
+            "str r7, [r1, #8]",
+            clear!(),
+            // out[0] = a0 b0 - r01 - r02.
+            "mov r1, r8",
+            "ldr r1, [r1, #0]",
+            "mov r2, r10",
+            "ldr r2, [r2, #0]",
+            modmul!(),
+            "ldr r2, [r0]",
+            "ldr r1, [r0, #8]",
+            "subs r7, r7, r1",
+            "asrs r3, r7, #31",
+            "ands r3, r2",
+            "adds r7, r7, r3",
+            "ldr r1, [r0, #12]",
+            "subs r7, r7, r1",
+            "asrs r3, r7, #31",
+            "ands r3, r2",
+            "adds r7, r7, r3",
+            "mov r1, r12",
+            "str r7, [r1]",
+            clear!(),
+            // out[1] = a1 b1 + c01 - r12.
+            "mov r1, r8",
+            "ldr r1, [r1, #4]",
+            "mov r2, r10",
+            "ldr r2, [r2, #4]",
+            modmul!(),
+            "mov r1, r12",
+            "ldr r1, [r1, #4]",
+            "adds r7, r7, r1",
+            "ldr r2, [r0]",
+            fold!(),
+            "ldr r1, [r0, #16]",
+            "subs r7, r7, r1",
+            "asrs r3, r7, #31",
+            "ands r3, r2",
+            "adds r7, r7, r3",
+            "mov r1, r12",
+            "str r7, [r1, #4]",
+            clear!(),
+            // c12 = (r12 + a1 b2) + a2 b1, in the last word of the context.
+            "mov r1, r8",
+            "ldr r1, [r1, #4]",
+            "mov r2, r10",
+            "ldr r2, [r2, #8]",
+            modmul!(),
+            "ldr r1, [r0, #16]",
+            "adds r7, r7, r1",
+            "ldr r2, [r0]",
+            fold!(),
+            "str r7, [r0, #20]",
+            clear!(),
+            "mov r1, r8",
+            "ldr r1, [r1, #8]",
+            "mov r2, r10",
+            "ldr r2, [r2, #4]",
+            modmul!(),
+            "ldr r1, [r0, #20]",
+            "adds r7, r7, r1",
+            "ldr r2, [r0]",
+            fold!(),
+            "str r7, [r0, #20]",
+            clear!(),
+            // out[2] = a2 b2 + c02 + c12.
+            "mov r1, r8",
+            "ldr r1, [r1, #8]",
+            "mov r2, r10",
+            "ldr r2, [r2, #8]",
+            modmul!(),
+            "mov r1, r12",
+            "ldr r1, [r1, #8]",
+            "adds r7, r7, r1",
+            "ldr r2, [r0]",
+            fold!(),
+            "ldr r1, [r0, #20]",
+            "adds r7, r7, r1",
+            "ldr r2, [r0]",
+            fold!(),
+            "mov r1, r12",
+            "str r7, [r1, #8]",
+            clear!(),
+            "pop {{r6, r7}}",
+            in("r0") context.as_mut_ptr(),
             inout("r1") a.as_ptr() => _,
             inout("r2") b.as_ptr() => _,
             inout("r3") out.as_mut_ptr() => _,

@@ -21,6 +21,7 @@ macro_rules! for_each_word {
         $check::<u8, 3>();
         $check::<u16, 4>();
         $check::<u32, 2>();
+        $check::<u32, 3>();
         $check::<u32, 5>();
         $check::<u64, 3>();
         $check::<u128, 2>();

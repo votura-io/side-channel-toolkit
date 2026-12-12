@@ -24,6 +24,16 @@ of the maintainer's local time zone.
   `leakage` on the Cortex-M0 finds neither value nor transition leaks in them, and finds the
   unmasked product (CI job leakage). The bare-metal test runs every operation modulo 3329 and
   8380417 on the Cortex-M0, M3, M4 and M33 and on RV32.
+- On 32-bit Arm, the Boolean AND and addition of three shares, and modulo `Q` the product and the
+  conversion from Boolean shares with three shares, run in assembly with every register chosen by
+  hand, and the conversion to arithmetic shares with three shares calls it for its additions. The
+  simulation of the Cortex-M0 runs the masking with three shares, modulo 3329 and
+  Boolean: no instruction depends on the secret in either model, and a new test of pairs of
+  shares, which fixes how two shares of a secret combine with the third random, finds no
+  instruction that depends on two shares of an input in any gadget, in either model (|t| at most
+  4.43 at 5,000 runs a class). In Rust those five gadgets wrote one share of a secret into a
+  register that held another (|t| up to 407 in the model of the bits that each instruction flips),
+  which gave first-order security only (docs/testing.md).
 
 ### Fixed
 

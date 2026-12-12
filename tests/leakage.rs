@@ -581,3 +581,272 @@ fn single_faults_make_the_plain_comparison_pass() {
     );
 }
 
+/// The random 32-bit words of the probes with three shares, `WORDS3` in embedded/leakage.
+const WORDS3: usize = 2048;
+
+/// The |t| above which the tests with three shares take an instruction to leak. Their traces are
+/// long, up to 24,243 instructions, and the test of pairs makes up to twelve assessments of each,
+/// close to a million values of t in both tests: at the usual 4.5 about seven of them would pass
+/// by chance (the largest |t| of a gadget without a leak reached 4.43 at 5,000 runs a class). A
+/// single value of t passes 6 by chance with a probability of 2e-9, so a million of them about
+/// once in 500 runs, as far as the values are independent, which those of nearby instructions are
+/// not.
+const LONG_THRESHOLD: f64 = 6.0;
+
+/// The kind of sharing of an input of a probe with three shares.
+#[derive(Clone, Copy)]
+enum Sharing {
+    /// Modulo `Q`.
+    Modular,
+    /// Boolean, of `u32` or, for the conversion to shares modulo `Q`, of `u16`.
+    Boolean(u32),
+    /// Modulo 2^32.
+    Arithmetic,
+}
+
+/// Three shares of `x`, or, with `pair = Some((i, j, c))`, three shares of a random secret whose
+/// shares `i` and `j` combine to `c`: the secret is then uniform, and only that pair is fixed.
+fn triple(
+    sharing: Sharing,
+    x: u32,
+    pair: Option<(usize, usize, u32)>,
+    rng: &mut (impl FnMut() -> u32 + ?Sized),
+) -> [u32; 3] {
+    let mut s = [rng(), rng(), rng()];
+    match sharing {
+        Sharing::Modular => {
+            s = s.map(|v| v % Q);
+            match pair {
+                Some((i, j, c)) => s[j] = (c % Q + Q - s[i]) % Q,
+                None => s[2] = (x % Q + 2 * Q - s[0] - s[1]) % Q,
+            }
+        }
+        Sharing::Boolean(mask) => {
+            s = s.map(|v| v & mask);
+            match pair {
+                Some((i, j, c)) => s[j] = (c ^ s[i]) & mask,
+                None => s[2] = (x ^ s[0] ^ s[1]) & mask,
+            }
+        }
+        Sharing::Arithmetic => match pair {
+            Some((i, j, c)) => s[j] = c.wrapping_sub(s[i]),
+            None => s[2] = x.wrapping_sub(s[0]).wrapping_sub(s[1]),
+        },
+    }
+    s
+}
+
+/// The probes with three shares: their name, the sharing of their inputs, and how many inputs.
+const THREE_SHARES: [(&str, Sharing, usize); 8] = [
+    ("leak_mask_mod_mul_3329_3", Sharing::Modular, 2),
+    ("leak_mask_mod_to_boolean_3329_3", Sharing::Modular, 1),
+    (
+        "leak_mask_mod_from_boolean_3329_3",
+        Sharing::Boolean(0xffff),
+        1,
+    ),
+    ("leak_mask_mod_linear_3329_3", Sharing::Modular, 2),
+    ("leak_mask_and_u32_3", Sharing::Boolean(u32::MAX), 2),
+    ("leak_mask_add_u32_3", Sharing::Boolean(u32::MAX), 2),
+    (
+        "leak_mask_to_arithmetic_u32_3",
+        Sharing::Boolean(u32::MAX),
+        1,
+    ),
+    ("leak_mask_to_boolean_u32_3", Sharing::Arithmetic, 1),
+];
+
+/// The arguments of a probe with three shares for the secrets `a` and `b`, or with the pair of
+/// shares `pair` of input `which` fixed, the other input of random shares.
+fn arguments3(
+    function: &str,
+    (a, b): (u32, u32),
+    pair: Option<(usize, usize, usize, u32)>,
+    rng: &mut dyn FnMut() -> u32,
+) -> Vec<Arg> {
+    if function == "leak_pair_mod_3329_3" {
+        let pair = pair.map(|p| (p.1, p.2, p.3));
+        return vec![
+            words(&triple(Sharing::Modular, a, pair, &mut *rng)),
+            words(&[0, 0]),
+        ];
+    }
+    let &(_, sharing, inputs) = THREE_SHARES
+        .iter()
+        .find(|(f, ..)| *f == function)
+        .expect("a probe with three shares");
+    let pair_of = |input: usize| pair.filter(|p| p.0 == input).map(|p| (p.1, p.2, p.3));
+    let mut args = vec![words(&triple(sharing, a, pair_of(0), &mut *rng))];
+    if inputs == 2 {
+        args.push(words(&triple(sharing, b, pair_of(1), &mut *rng)));
+    }
+    let r: Vec<u32> = (0..WORDS3).map(|_| rng()).collect();
+    args.push(words(&r));
+    args.push(words(&[0, 0, 0]));
+    args
+}
+
+/// The value of three shares of a probe's output.
+fn unmask3(sharing: Sharing, s: &[u32]) -> u32 {
+    match sharing {
+        Sharing::Modular => (s[0] + s[1] + s[2]) % Q,
+        Sharing::Boolean(_) => s[0] ^ s[1] ^ s[2],
+        Sharing::Arithmetic => s[0].wrapping_add(s[1]).wrapping_add(s[2]),
+    }
+}
+
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn the_compiled_gadgets_with_three_shares_compute_the_right_values() {
+    let p = program();
+    let mut rng = generator(11);
+    for _ in 0..50 {
+        let (a, b) = (rng(), rng());
+        for (function, sharing, _) in THREE_SHARES {
+            let run = p
+                .call(function, &arguments3(function, (a, b), None, &mut rng))
+                .unwrap_or_else(|e| panic!("{function}: {e}"));
+            let out = u32s(run.buffers.last().unwrap());
+            let (aq, bq) = (a % Q, b % Q);
+            let expected = match function {
+                "leak_mask_mod_mul_3329_3" => (
+                    unmask3(Sharing::Modular, &out),
+                    (u64::from(aq) * u64::from(bq) % u64::from(Q)) as u32,
+                ),
+                "leak_mask_mod_to_boolean_3329_3" => (unmask3(Sharing::Boolean(0), &out), aq),
+                "leak_mask_mod_from_boolean_3329_3" => {
+                    (unmask3(Sharing::Modular, &out), (a & 0xffff) % Q)
+                }
+                "leak_mask_mod_linear_3329_3" => (
+                    unmask3(Sharing::Modular, &out),
+                    ((Q - aq + 5) % Q * 1234 % Q),
+                ),
+                "leak_mask_and_u32_3" => (unmask3(sharing, &out), a & b),
+                "leak_mask_add_u32_3" => (unmask3(sharing, &out), a.wrapping_add(b)),
+                "leak_mask_to_arithmetic_u32_3" => (unmask3(Sharing::Arithmetic, &out), a),
+                _ => (unmask3(Sharing::Boolean(0), &out), a),
+            };
+            assert_eq!(expected.0, expected.1, "{function} for {a:#x} and {b:#x}");
+        }
+    }
+}
+
+/// Assesses a probe with three shares: the secrets fixed at zero against random ones, or, with
+/// `pair`, a pair of shares of one input combined to a constant against random shares.
+fn assess3(
+    p: &Program,
+    function: &str,
+    pair: Option<(usize, usize, usize, u32)>,
+    model: Model,
+    runs: usize,
+) -> (f64, u32) {
+    let runs = std::env::var("SIDE_CHANNEL_TOOLKIT_LEAKAGE_RUNS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(runs);
+    let rng = std::cell::RefCell::new(generator(13));
+    // In a test of a pair, both classes have random secrets, and the fixed one only that pair
+    // combined to a constant.
+    let assessment = tvla(
+        p,
+        function,
+        || {
+            let mut g = rng.borrow_mut();
+            let secrets = if pair.is_some() { (g(), g()) } else { (0, 0) };
+            arguments3(function, secrets, pair, &mut *g)
+        },
+        || {
+            let mut g = rng.borrow_mut();
+            let (a, b) = (g(), g());
+            arguments3(function, (a, b), None, &mut *g)
+        },
+        runs,
+        model,
+    )
+    .unwrap();
+    let (t, address) = assessment.largest();
+    eprintln!(
+        "{function} {model:?} {}: {} instructions, {runs} runs a class, largest |t| {t:.2} at {address:#x}",
+        pair.map_or(String::from("first order"), |(input, i, j, c)| format!(
+            "shares {i} and {j} of input {input} at {c:#x}"
+        )),
+        assessment.t.len()
+    );
+    (t, address)
+}
+
+/// With three shares, no single instruction may depend on the secret, in either model: the
+/// first-order test of the gadgets on the Cortex-M0, the AND, the addition, the conversions to and
+/// from arithmetic shares, the product and the conversion from Boolean shares modulo q in the
+/// assembly of `mask::arm`, the others in Rust.
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn the_gadgets_with_three_shares_leak_no_secret_at_first_order() {
+    let p = program();
+    for model in [Model::Value, Model::Transition] {
+        for (function, ..) in THREE_SHARES {
+            let (t, address) = assess3(&p, function, None, model, 5000);
+            assert!(
+                t < LONG_THRESHOLD,
+                "{function} leaks in {model:?} at {address:#x}: |t| {t:.2}"
+            );
+        }
+    }
+}
+
+/// With three shares, an instruction that depends on two shares of one secret at once loses the
+/// second order: a second instruction that depends on the third gives the secret to an attack
+/// that combines the two. The test fixes how each pair of shares of an input combines, with the
+/// third share random, so that the secret is uniform in both classes, and finds an instruction
+/// whose power depends on that pair. The twin sums two shares in a register.
+///
+/// In Rust on the Cortex-M0, the compiled AND, addition and conversion to arithmetic shares of
+/// Boolean shares, and the product and the conversion from Boolean shares modulo q, wrote one share
+/// of a secret into a register that held another, which the model of the bits that each
+/// instruction flips finds (docs/testing.md). With three shares they run in assembly there, as
+/// with two, and every gadget must keep the second order in both models.
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn pairs_of_three_shares() {
+    let p = program();
+    for model in [Model::Value, Model::Transition] {
+        let (t, _) = assess3(
+            &p,
+            "leak_pair_mod_3329_3",
+            Some((0, 0, 1, 2047)),
+            model,
+            5000,
+        );
+        assert!(
+            t > 10.0,
+            "the twin must leak its pair in {model:?}: |t| {t:.2}"
+        );
+    }
+    for model in [Model::Value, Model::Transition] {
+        for (function, sharing, inputs) in THREE_SHARES {
+            let mut worst: f64 = 0.0;
+            for input in 0..inputs {
+                for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+                    for c in pair_constants(sharing) {
+                        worst =
+                            worst.max(assess3(&p, function, Some((input, i, j, c)), model, 5000).0);
+                    }
+                }
+            }
+            assert!(
+                worst < LONG_THRESHOLD,
+                "{function} leaks a pair of shares in {model:?}: |t| {worst:.2}"
+            );
+        }
+    }
+}
+
+/// The constants that a pair of shares is fixed to: 0 and all ones, whose leakage in either model
+/// stands apart from that of a random pair, as one in the middle would not.
+fn pair_constants(sharing: Sharing) -> [u32; 2] {
+    match sharing {
+        Sharing::Modular => [0, 2047],
+        Sharing::Boolean(mask) => [0, mask],
+        Sharing::Arithmetic => [0, u32::MAX],
+    }
+}

@@ -155,6 +155,15 @@
 //! runs a class. As with Boolean masking, that covers these functions, not the code that calls
 //! them.
 //!
+//! With three shares, an instruction that depends on two shares of a secret at once gives, with
+//! any instruction that depends on the third, an attack of the second order. In Rust, the product
+//! and the conversion from Boolean shares modulo `Q`, and the Boolean AND, addition and conversion
+//! to arithmetic shares, wrote one share of a secret into a register that held another, which the
+//! simulation finds in the model of the bits that each instruction flips (|t| up to 407 at 5,000
+//! runs a class). On 32-bit Arm these run in assembly with three shares too, and the simulation
+//! finds no instruction that depends on two shares of an input, in either model, in any gadget
+//! (docs/testing.md).
+//!
 //! The shares are wiped when a masking is dropped, with the feature `zeroize`
 //! ([`wipe::ENABLED`](crate::wipe::ENABLED)).
 
@@ -189,8 +198,18 @@ macro_rules! fast {
         }
 
         #[inline(always)]
+        fn mask_and3(a: &[Self], b: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
+            arm::and3(a, b, rng)
+        }
+
+        #[inline(always)]
         fn mask_add2(x: &[Self], y: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
             arm::add(x, y, rng)
+        }
+
+        #[inline(always)]
+        fn mask_add3(x: &[Self], y: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
+            arm::add3(x, y, rng)
         }
 
         #[inline(always)]

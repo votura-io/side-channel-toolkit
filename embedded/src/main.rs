@@ -562,8 +562,9 @@ fn stack() {
     ));
 }
 
-/// The masking gadgets on `u32` with two shares, in assembly on Cortex-M (`mask::arm`), and with
-/// three shares in Rust, against plain arithmetic, and the comparison of `fault`.
+/// The masking gadgets on `u32` with two and three shares, in assembly on Cortex-M (`mask::arm`)
+/// but the conversions with three shares, which call the assembly for their additions, against
+/// plain arithmetic, and the comparison of `fault`.
 fn masking(rng: &mut Rng) {
     let mut words = || rng.next();
     for _ in 0..200 {
@@ -587,10 +588,18 @@ fn masking(rng: &mut Rng) {
             Boolean::<u32, 3>::mask(a, &mut words),
             Boolean::<u32, 3>::mask(b, &mut words),
         );
+        assert_eq!(m3a.and(&m3b, &mut words).unmask(), a & b, "and, 3 shares");
         assert_eq!(
             m3a.add(&m3b, &mut words).unmask(),
             a.wrapping_add(b),
             "add, 3 shares"
+        );
+        let arithmetic3 = m3a.to_arithmetic(&mut words);
+        assert_eq!(arithmetic3.unmask(), a, "to_arithmetic, 3 shares");
+        assert_eq!(
+            arithmetic3.to_boolean(&mut words).unmask(),
+            a,
+            "to_boolean, 3 shares"
         );
     }
     let tag = [0x3cu8; 16];
@@ -598,12 +607,13 @@ fn masking(rng: &mut Rng) {
     other[15] ^= 1;
     assert!(fault::eq_slices(&tag, &tag).passed() && !fault::eq_slices(&tag, &other).passed());
     print(format_args!(
-        "masking: AND, addition and both conversions on 200 pairs\n"
+        "masking: AND, addition and both conversions on 200 pairs, with 2 and 3 shares\n"
     ));
 }
 
-/// The masking modulo `Q` with `N` shares, in assembly on Cortex-M with two shares and for the
-/// operations on each share, against plain arithmetic modulo `Q`.
+/// The masking modulo `Q` with `N` shares, in assembly on Cortex-M with two shares, the product and
+/// the conversion from Boolean shares with three, and the operations on each share with any
+/// number, against plain arithmetic modulo `Q`.
 fn modular<const Q: u32, const N: usize>(rng: &mut Rng) {
     let mut words = || rng.next();
     let q = u64::from(Q);

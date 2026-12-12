@@ -133,7 +133,7 @@ Each module's documentation says what its check finds and what it cannot see.
 | `wipe::stack_depth` | x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x |
 | `wipe::Locked` | Unix and Windows |
 | `ct-asmcheck` reads | x86-64 and AArch64 in ELF and Mach-O, 32-bit Arm (A32, Thumb) and RISC-V in ELF |
-| `mask` gadgets and the `shuffle` drawing in assembly | 32-bit Arm, two shares, and modulo a prime also the operations on each share. Rust elsewhere |
+| `mask` gadgets and the `shuffle` drawing in assembly | 32-bit Arm: with two shares, with three for AND, the addition, the product and the conversion from Boolean shares modulo a prime, and with any number for the operations on each share modulo a prime. Rust elsewhere |
 | `leakage` simulates | Cortex-M0 (ARMv6-M) programs |
 
 ## How it is tested

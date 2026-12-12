@@ -39,9 +39,21 @@ pub trait Ring: Copy {
         None
     }
 
+    /// [`and`] of two maskings of three shares in assembly, likewise.
+    #[inline(always)]
+    fn mask_and3(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
+        None
+    }
+
     /// [`add_bool`] of two maskings of two shares in assembly, likewise.
     #[inline(always)]
     fn mask_add2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+        None
+    }
+
+    /// [`add_bool`] of two maskings of three shares in assembly, likewise.
+    #[inline(always)]
+    fn mask_add3(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
         None
     }
 
@@ -84,6 +96,12 @@ pub(crate) trait Zq: Copy {
     /// type and the target, reading the shares where they are. `None` elsewhere.
     #[inline(always)]
     fn zq_mul2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+        None
+    }
+
+    /// [`mul_mod`] of two maskings of three shares in assembly, likewise.
+    #[inline(always)]
+    fn zq_mul3(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
         None
     }
 
@@ -168,6 +186,11 @@ pub(crate) fn and<W: Ring, const N: usize>(
 ) -> [W; N] {
     if N == 2 {
         if let Some(z) = W::mask_and2(a, b, rng) {
+            return core::array::from_fn(|i| z[i]);
+        }
+    }
+    if N == 3 {
+        if let Some(z) = W::mask_and3(a, b, rng) {
             return core::array::from_fn(|i| z[i]);
         }
     }
@@ -265,6 +288,11 @@ pub(crate) fn add_bool<W: Ring, const N: usize>(
 ) -> [W; N] {
     if N == 2 {
         if let Some(z) = W::mask_add2(x, y, rng) {
+            return core::array::from_fn(|i| z[i]);
+        }
+    }
+    if N == 3 {
+        if let Some(z) = W::mask_add3(x, y, rng) {
             return core::array::from_fn(|i| z[i]);
         }
     }
@@ -385,6 +413,11 @@ pub(crate) fn mul_mod<F: Zq, const N: usize>(
 ) -> [F; N] {
     if N == 2 {
         if let Some(z) = F::zq_mul2(a, b, rng) {
+            return core::array::from_fn(|i| z[i]);
+        }
+    }
+    if N == 3 {
+        if let Some(z) = F::zq_mul3(a, b, rng) {
             return core::array::from_fn(|i| z[i]);
         }
     }
