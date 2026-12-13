@@ -29,35 +29,42 @@ countermeasures to faults, and the masking gains the assembly that RV32 needed.
 
 ### Added
 
-- `leakage` runs programs for ARMv7-M (Cortex-M3), ARMv7E-M (Cortex-M4 and M7) and ARMv8-M
-  Mainline (Cortex-M33), with IT blocks, the DSP extension, the exclusive loads and stores and the
-  load-acquire and store-release instructions, and for RV32 with M or Zmmul, A, C, Zcb, Zba, Zbb,
-  Zbc, Zbs, Zbkb, Zbkc, Zbkx and Zicond. `Program::load` reads the instruction set from the build
-  attributes of the file (`Program::isa`, `leakage::Isa`), and an instruction that the processor
-  does not have stops a run. The interpreters run 20 functions compiled for eight targets to the
-  results that the host computes (`embedded/leakage/src/isa.rs`), and on 32-bit Arm Linux in
+- `leakage` runs programs for ARMv7-M (Cortex-M3), ARMv7E-M (Cortex-M4 and M7) and ARMv8-M Mainline
+  (Cortex-M33), with IT blocks, the DSP extension, the exclusive loads and stores and the
+  load-acquire and store-release instructions, and for RV32 with M or Zmmul, A, C, Zcb, Zcmp, Zba,
+  Zbb, Zbc, Zbs, Zbkb, Zbkc, Zbkx and Zicond. `Program::load` reads the instruction set from the
+  build attributes of the file (`Program::isa`, `leakage::Isa`), and an instruction that the
+  processor does not have stops a run. The interpreters run 20 functions compiled for eight targets
+  to the results that the host computes (`embedded/leakage/src/isa.rs`), and on 32-bit Arm Linux in
   Thumb state the Thumb-2 one agrees with the processor, QEMU in CI, on about 160 instructions of
   the DSP extension and of data processing that sets the flags.
 - `leakage` injects more kinds of fault: skips of several instructions in a row, results set to a
-  value, flipped bits in the data of loads and stores, and flipped bits of an instruction as it
-  is fetched, several in one run with `Program::call_with_faults`. `Program::set_step_limit`
-  bounds a run, so that a campaign spends little on the hangs that its faults make. `tvla` no
-  longer keeps every run in memory, which made the suite of leakage tests take up to 3.8 GB: a
-  test of two shares on the Cortex-M0 now takes 34 MB and half a second.
+  value, flipped bits in the data of loads and stores, flipped bits of an instruction as it is
+  fetched, and conditions taken the other way (`Fault::Condition`), which send a conditional branch
+  the wrong way, at the instructions that `Step::condition` marks, several in one run with
+  `Program::call_with_faults`. `Program::set_step_limit` bounds a run, so that a campaign spends
+  little on the hangs that its faults make. `tvla` no longer keeps every run in memory, which made
+  the suite of leakage tests take up to 3.8 GB: a test of two shares on the Cortex-M0 now takes 34
+  MB and half a second.
 - `fault::Verdict::and` combines two verdicts so that no single fault in it turns a failed one into
   a pass, and `fault::release` copies a secret only for a verdict that passed, such as a signature
   after its verification, and zeros otherwise, through four masks so that no single fault in it
   lets the secret out. Their campaigns in the simulation find no fault on data that does, on any
   core (docs/testing.md).
 - On RV32 the gadgets whose compiled Rust leaked in the simulation run in assembly (`mask::riscv`):
-  the addition, the AND and the conversions of Boolean shares with two and three shares, and
-  modulo `Q` the reduction, both products and the conversion from Boolean shares. So do the steps
-  of the shuffle and its choices. On 32-bit Arm and RV32 each share modulo `Q` expands into
-  Boolean shares in assembly, which the conversion to Boolean shares with three shares needed on
-  RV32 with the extensions of bit manipulation.
-- CI runs the leakage and fault tests of `leakage` on six builds: the Cortex-M0, M3, M4 and M33,
-  and RV32 plain and with the bit manipulation of the Hazard3 of the RP2350. Every masked gadget
-  and the shuffle pass on all six at first order, and with three shares at second order.
+  the addition of Boolean shares with two and three shares, their AND with three and their
+  conversion to arithmetic shares with two, and modulo `Q` the reduction, the sums and differences,
+  both products, the conversion from Boolean shares and the select that ends the conversion to
+  Boolean shares. So do the steps of the shuffle and its choices. On 32-bit Arm and RV32 each share
+  modulo `Q` expands into Boolean shares in assembly, which the conversion to Boolean shares with
+  three shares needed on RV32 with the extensions of bit manipulation. The build for the Hazard3
+  found the select and the registers that the reduction now clears, and the test of pairs at 20,000
+  runs a class, four times CI's, found the sums and differences, whose Rust combined two of three
+  shares at |t| 7.85, 3.42 at 5,000.
+- CI runs the leakage and fault tests of `leakage` on six builds: the Cortex-M0, M3, M4 and M33, and
+  RV32 plain and built for the Hazard3 of the RP2350 with `-C target-cpu=rp2350-hazard3`, whose Zcmp
+  starts most functions with a push. Every masked gadget and the shuffle pass on all six at first
+  order, and with three shares at second order.
 - The Valgrind self-test runs `Verdict::and` and `fault::release` on secret bytes.
 
 ### Fixed
@@ -70,7 +77,7 @@ countermeasures to faults, and the masking gains the assembly that RV32 needed.
   check now has copies of its own of both pointers and both lengths, and the parts of the first
   check wait in memory while the second runs. No single fault on data makes it pass on any of
   the six builds. A flipped bit of an instruction can still turn it into a branch or a store that
-  rewrites an input, which compiled code cannot rule out: on Thumb-2 one or two of 28,020 do.
+  rewrites an input, which compiled code cannot rule out: on Thumb-2 one or two of 28,055 do.
 - The masked shuffle leaked its last choice on the Cortex-M3, M4 and M33 (|t| 71 in the model of
   the transitions): the compiler computed the two shares of the choice into one register in turn.
   Each share is now stored by a block that clears its register.

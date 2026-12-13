@@ -99,12 +99,12 @@ Functions whose names start with the `--clean` prefix must have no finding, and 
 **On the clock.** `timing::Test` times an operation on a fixed input against random ones and
 reports the smallest difference it could have missed, never a bare pass.
 
-**In simulation.** `leakage` runs a function of a program built for a Cortex-M0, M3, M4, M7 or
-M33 or for RV32 on an interpreter, models the power of every instruction, and compares a fixed
-secret against random ones at every instruction, as laboratories do with measured traces. It
-also injects faults, skipped instructions and flipped bits in results, loads, stores and
-instructions, to check a countermeasure. It found the leaks that this crate's masking and masked
-shuffle had in compiled Rust, which their assembly now avoids, and the faults that the first
+**In simulation.** `leakage` runs a function of a program built for a Cortex-M0, M3, M4, M7 or M33
+or for RV32 on an interpreter, models the power of every instruction, and compares a fixed secret
+against random ones at every instruction, as laboratories do with measured traces. It also injects
+faults, skipped instructions, flipped bits in results, loads, stores and instructions, and branches
+sent the wrong way, to check a countermeasure. It found the leaks that this crate's masking and
+masked shuffle had in compiled Rust, which their assembly now avoids, and the faults that the first
 hardened comparison did not withstand.
 
 Each module's documentation says what its check finds and what it cannot see.
@@ -136,7 +136,7 @@ Each module's documentation says what its check finds and what it cannot see.
 | `wipe::Locked` | Unix and Windows |
 | `ct-asmcheck` reads | x86-64 and AArch64 in ELF and Mach-O, 32-bit Arm (A32, Thumb) and RISC-V in ELF |
 | `mask` gadgets and the `shuffle` drawing in assembly | 32-bit Arm: with two shares, with three for AND, the addition, the product and the conversion from Boolean shares modulo a prime, and with any number for the operations on each share modulo a prime. RV32: the gadgets whose compiled Rust leaked, with two and three shares. Rust elsewhere |
-| `leakage` simulates | Programs for ARMv6-M, ARMv7-M, ARMv7E-M and ARMv8-M Mainline (Cortex-M0 to M33) and RV32 with M, A, C and bit manipulation |
+| `leakage` simulates | Programs for ARMv6-M, ARMv7-M, ARMv7E-M and ARMv8-M Mainline (Cortex-M0 to M33) and RV32 with M, A, C, Zcb, Zcmp and bit manipulation |
 
 ## How it is tested
 

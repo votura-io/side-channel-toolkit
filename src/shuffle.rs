@@ -41,7 +41,7 @@
 //! but the compiler copied the two shares of a result through one register, and on Thumb-2 and RV32
 //! the two shares of a choice, and the bits that flipped were those of the result or the choice. In
 //! assembly, the drawing of 4 leaks neither values nor transitions on the Cortex-M0, M3, M4 and M33
-//! and on RV32, at 50,000 runs a class on the Cortex-M0, and a drawing of 16 runs 97,080
+//! and on RV32, at 50,000 runs a class on the Cortex-M0, and a drawing of 16 runs 97,212
 //! instructions there.
 //!
 //! # What it does not do

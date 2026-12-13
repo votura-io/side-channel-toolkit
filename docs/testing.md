@@ -180,12 +180,15 @@ guarantees from Apple.
   operations on each share with a refresh modulo 3329, which call the assembly for their ANDs and
   additions. Each must compute the right values in 50 cases. A fixed secret against random ones
   finds no instruction that depends on the secret in either model, the largest |t| 4.41 at 5,000
-  runs a class over traces of up to 24,243 instructions. With three shares a probe that sees two
-  of them sees nothing, but an instruction that depends on two shares of a secret at once gives,
-  with any instruction that depends on the third, an attack of the second order. The test of pairs
-  looks for such instructions: it fixes how two shares of an input combine, to 0 and to all ones,
-  with the third share random, so that the secret is uniform in both classes, and finds what
-  depends on that pair. Its twin, a sum of two shares in a register, gives |t| 25.3 and 32.2:
+  runs a class over traces of up to 24,243 instructions. At 20,000 runs a class, four times CI's,
+  the largest |t| falls to 4.22, and to 4.21 from 4.43 in the test of pairs below: these maxima come
+  from noise, which does not grow with the runs, where a real effect of their size would have
+  doubled. With three shares a probe that sees two of them sees nothing, but an instruction that
+  depends on two shares of a secret at once gives, with any instruction that depends on the third,
+  an attack of the second order. The test of pairs looks for such instructions: it fixes how two
+  shares of an input combine, to 0 and to all ones, with the third share random, so that the secret
+  is uniform in both classes, and finds what depends on that pair. Its twin, a sum of two shares in
+  a register, gives |t| 25.3 and 32.2:
 
   | Three shares, pairs of shares | Hamming weight | Hamming distance | Hamming distance, all in Rust |
   |---|---|---|---|
@@ -212,37 +215,49 @@ guarantees from Apple.
   4.5 by chance, and almost none 6.
 - **On every core, simulated.** The same tests run on the code compiled for the Cortex-M3
   (`thumbv7m-none-eabi`), M4 (`thumbv7em-none-eabihf`) and M33 (`thumbv8m.main-none-eabihf`), and
-  for RV32, plain (`riscv32imc-unknown-none-elf`) and with the bit manipulation of the Hazard3 of
-  the RP2350 (`riscv32imac-unknown-none-elf` with Zba, Zbb, Zbs and Zbkb), each on the interpreter
-  of its instruction set. Every masked gadget, with two and three shares, and the masked shuffle
-  pass on all six, at 5,000 runs a class:
+  for RV32, plain (`riscv32imc-unknown-none-elf`) and for the Hazard3 of the RP2350
+  (`riscv32imac-unknown-none-elf` with `-C target-cpu=rp2350-hazard3`: Zba, Zbb, Zbs, Zbkb, Zcb and
+  Zcmp, whose pushes and pops start most functions), each on the interpreter of its instruction set.
+  Every masked gadget, with two and three shares, and the masked shuffle pass on all six, at 5,000
+  runs a class:
 
   | Largest \|t\| | Two shares | Three shares | Pairs of three shares | Shuffle |
   |---|---|---|---|---|
   | Cortex-M0 | 3.80 | 4.41 | 4.43 | 3.64 |
   | Cortex-M3 | 3.80 | 4.03 | 4.43 | 3.64 |
   | Cortex-M4, M33 | 3.80 | 3.93 | 4.43 | 3.64 |
-  | RV32, and with Hazard3's extensions | 3.80 | 3.93 | 4.43 | 3.45 |
+  | RV32, plain and for the Hazard3 | 3.80 | 3.93 | 4.43 | 3.45 |
 
   The twins in the clear reach 401 in the same runs. The Thumb-2 cores run the Thumb-1 assembly of
   `mask::arm`, and RV32 the assembly of `mask::riscv`, which computes the same values in the same
   order, so many of the traces of the values are the same everywhere. RV32 has 31 registers, and
   most of its compiled gadgets kept their order, but not all, and each change to one gadget moved
   the compiler's registers in another. In Rust, the addition of two Boolean shares computed both
-  cross products of an AND into one register in turn (|t| 312 in the model of the transitions),
-  the conversion to arithmetic shares took the register of its random word from that word to its
-  XOR with both shares (401), the conversion from Boolean shares modulo 3329 leaked at 73, and
-  with three shares the product modulo 3329 (137) and the reduction of the shares in
-  `from_shares` lost the second order. Fixing one moved the leak: the product with two shares
-  leaked at 24 and the conversion from Boolean shares with three at 287 once the reduction ran in
-  assembly, and then the AND of three shares at 231. So on RV32 the addition, the AND and the
-  conversions of Boolean shares with two and three shares, and modulo `Q` the reduction, both
-  products and the conversion from Boolean shares, run in assembly (`src/mask/riscv.rs`) with RV32I
-  instructions and the multiplications of M, every share in registers of its own and every
-  register cleared before it takes a value of another share, as on 32-bit Arm. With Hazard3's
-  extensions, the conversion to Boolean shares modulo 3329 with three shares loaded two shares
-  into one register in turn (|t| 85 in the test of pairs), so each share modulo `Q` is now
-  expanded into Boolean shares in assembly, on 32-bit Arm and RV32, read where it is.
+  cross products of an AND into one register in turn (|t| 312 in the model of the transitions), the
+  conversion to arithmetic shares took the register of its random word from that word to its XOR
+  with both shares (401), the conversion from Boolean shares modulo 3329 leaked at 73, and with
+  three shares the product modulo 3329 (137) and the reduction of the shares in `from_shares` lost
+  the second order. Fixing one moved the leak: the product with two shares leaked at 24 and the
+  conversion from Boolean shares with three at 287 once the reduction ran in assembly, and then the
+  AND of three shares at 231. So on RV32 the addition of Boolean shares with two and three shares,
+  their AND with three and their conversion to arithmetic shares with two, and modulo `Q` the
+  reduction, both products and the conversion from Boolean shares, run in assembly
+  (`src/mask/riscv.rs`) with RV32I instructions and the multiplications of M, every share in
+  registers of its own and every register cleared before it takes a value of another share, as on
+  32-bit Arm. With the bit manipulation of the Hazard3, the conversion to Boolean shares modulo 3329
+  with three shares loaded two shares into one register in turn (|t| 85 in the test of pairs), so
+  each share modulo `Q` is now expanded into Boolean shares in assembly, on 32-bit Arm and RV32,
+  read where it is. Built for the Hazard3 itself, whose Zcb and Zcmp move the compiler's registers
+  once more, two more leaked: `from_shares` left a share of an input in a register across the
+  reduction, dead, and then moved the other share into it (|t| 50 with two shares, and a pair of
+  three at 85), and the AND of the select that ends the conversion to Boolean shares put its second
+  result into the register of its first, a write whose flipped bits were `(s ^ t) & m` in the clear
+  (72). The reduction now clears every caller-saved register that it does not use, and the select
+  runs in assembly. And at 20,000 runs a class, four times CI's, the test of pairs found the sums
+  and differences modulo `Q` in Rust combining two of three shares on plain RV32, at |t| 7.85, which
+  5,000 runs had put at 3.42, below the threshold. They run in assembly too now, and at 20,000 runs
+  a class the largest |t| on RV32, plain and for the Hazard3, is 4.22 at first order and 4.21 in the
+  test of pairs.
 - **On every Cortex-M.** The bare-metal test under qemu-system runs AND, the addition and both
   conversions with two and three shares on 200 pairs against plain arithmetic on the Cortex-M0,
   M3, M4 and M33, the same assembly in Thumb-1 and Thumb-2, and every operation modulo 3329 and
@@ -255,26 +270,28 @@ architectures run the gadgets in Rust, which no simulation checks.
 
 ## Fault countermeasures (`fault`)
 
-- **Every single fault, simulated.** The countermeasures run compiled for the Cortex-M0, M3, M4
-  and M33 and for RV32, plain and with Hazard3's extensions, on the interpreters of `leakage`, and
-  each campaign injects every single fault of every model at every instruction of a run: skips of
-  one, two and three instructions in a row, a flip of each bit of each register, load and store of
-  the instruction, its results reset to zero and set to all ones, and a flip of each bit of the
-  instruction as it is fetched, which makes it another instruction, or on Thumb-2 two 16-bit ones.
-  A fault that the processor would crash or hang on counts as such, and so does a run that meets
-  an instruction that the interpreter does not run, apart.
-- **`eq_slices`.** On unequal 16-byte strings, differing in the first, the eighth or the last
-  byte, 28,574 faults inside the comparison on the Cortex-M0, 28,020 on Thumb-2, 28,335 on RV32
-  and 27,231 with Hazard3's extensions. No fault on data makes it return the pass code, on any of
-  the six. Of the flips of instruction bits none does on the Cortex-M0 and RV32, and one or two do
-  on Thumb-2. One turns `eor.w r6, r3, r1`, the first instruction, into two 16-bit instructions, a
-  load into `r3` and a shift into `r1`, which makes both lengths zero before the comparison copies
-  them, a fault on the operands. On the M4 and M33 the other turns the load of a byte of the first
-  loop, `ldrb r4, [r0, #1]!`, into a store of the byte it loaded before, over the byte where the
-  strings differ: here the bytes around it are equal, so the strings become equal, and both
-  checks read them so. The plain constant-time
-  comparison of `ct` passes under faults of every model but the flip of a stored bit: 328 of its
-  7,688 faults on the Cortex-M0 for a difference in the first byte.
+- **Every single fault, simulated.** The countermeasures run compiled for the Cortex-M0, M3, M4 and
+  M33 and for RV32, plain and for the Hazard3, on the interpreters of `leakage`, and each campaign
+  injects every single fault of every model at every instruction of a run: skips of one, two and
+  three instructions in a row, a flip of each bit of each register, load and store of the
+  instruction, its results reset to zero and set to all ones, its condition taken the other way
+  where it has one, which sends a conditional branch the wrong way or runs an instruction of an IT
+  block whose condition fails, and a flip of each bit of the instruction as it is fetched, which
+  makes it another instruction, or on Thumb-2 two 16-bit ones. A fault that the processor would
+  crash or hang on counts as such, and so does a run that meets an instruction that the interpreter
+  does not run, apart.
+- **`eq_slices`.** On unequal 16-byte strings, differing in the first, the eighth or the last byte,
+  28,609 faults inside the comparison on the Cortex-M0, 28,055 on Thumb-2, 28,370 on RV32 and 27,135
+  for the Hazard3, 35 of them a condition taken the other way. No fault on data and no condition
+  makes it return the pass code, on any of the six. Of the flips of instruction bits none does on
+  the Cortex-M0 and RV32, and one or two do on Thumb-2. One turns `eor.w r6, r3, r1`, the first
+  instruction, into two 16-bit instructions, a load into `r3` and a shift into `r1`, which makes
+  both lengths zero before the comparison copies them, a fault on the operands. On the M4 and M33
+  the other turns the load of a byte of the first loop, `ldrb r4, [r0, #1]!`, into a store of the
+  byte it loaded before, over the byte where the strings differ: here the bytes around it are equal,
+  so the strings become equal, and both checks read them so. The plain constant-time comparison of
+  `ct` passes under faults of every model but the flip of a stored bit: 329 of its 7,695 faults on
+  the Cortex-M0 for a difference in the first byte, one of its 7 conditions among them.
 
   The first hardened comparison, that of 0.1.8 to 0.1.11, withstood the skip of one instruction
   and the flip of a bit of a result, the two models of its campaign then, but 13 of these faults
@@ -289,22 +306,23 @@ architectures run the gadgets in Rust, which no simulation checks.
   test checks that no XOR of some of the parts, with any checks failed, comes within 10 bits of
   the pass code, against a fault that drops a term.
 - **`Verdict::and`.** Two verdicts of comparisons of 16 bytes, one or both failed: 4,268 faults
-  inside on the Cortex-M0, 4,672 on Thumb-2, 4,122 on RV32, and no fault on data makes it pass.
-  One flip of an instruction bit does on Thumb-2, when the first verdict passed: it turns the
-  store of the second code to the stack into a load from the slot, which still held a pass code
-  from the first comparison, into the register of the copy.
-- **`release`.** On a failed verdict, each fault runs with two secrets that differ in every bit,
-  and the outputs must be the same: 23,085 faults inside on the Cortex-M0, 12,920 on Thumb-2 and
-  12,027 on RV32. No fault on data makes the output depend on the secret, or makes a crash depend
-  on it. Of the flips of instruction bits, one on RV32 does: it turns a `lui` into a compressed
-  branch that jumps over all four masks into the copy, and 25 on the Cortex-M0 turn a move into a
-  load through the register that holds a byte of the secret, so that whether the run crashes
-  depends on the byte. The first version, with two masks made by selections, leaked under 69
-  faults on the Cortex-M0: the compiler shared the constants of the two selections between the
-  masks, and an AND of the copy turned into another instruction could drop one mask and overwrite
-  the register of the other. A version with three masks lost to the skip of its three ANDs in a
-  row, and the four masks now come from arithmetic with a barrier at each step, which the
-  compiler cannot turn into selections.
+  inside on the Cortex-M0, 4,672 on Thumb-2, 4,122 on RV32 and 4,138 for the Hazard3, none a
+  condition since it has none, and no fault on data makes it pass. One flip of an instruction bit
+  does on Thumb-2, when the first verdict passed: it turns the store of the second code to the stack
+  into a load from the slot, which still held a pass code from the first comparison, into the
+  register of the copy.
+- **`release`.** On a failed verdict, each fault runs with two secrets that differ in every bit, and
+  the outputs must be the same: 23,103 faults inside on the Cortex-M0, 12,938 on Thumb-2, 12,045 on
+  RV32 and 11,949 for the Hazard3, 18 of them a condition taken the other way. No fault on data and
+  no condition makes the output depend on the secret, or makes a crash depend on it. Of the flips of
+  instruction bits, one on plain RV32 does: it turns a `lui` into a compressed branch that jumps
+  over all four masks into the copy, and 25 on the Cortex-M0 turn a move into a load through the
+  register that holds a byte of the secret, so that whether the run crashes depends on the byte. The
+  first version, with two masks made by selections, leaked under 69 faults on the Cortex-M0: the
+  compiler shared the constants of the two selections between the masks, and an AND of the copy
+  turned into another instruction could drop one mask and overwrite the register of the other. A
+  version with three masks lost to the skip of its three ANDs in a row, and the four masks now come
+  from arithmetic with a barrier at each step, which the compiler cannot turn into selections.
 - **The code.** Unit tests check that the parts of the verdict give the pass code, that every set
   of failed checks changes it by at least 12 bits, the verdicts of equal and unequal strings, and
   `and` and `release` on every combination of verdicts.
@@ -354,7 +372,7 @@ these models do not, and only a board says which.
   the two shares of the result of an AND of the zero test through one register (`ldr r0, [sp,
   #244]`, then `ldr r0, [sp, #240]`), so the bits that flipped were those of the result. On 32-bit
   Arm the steps of the drawing now run in assembly (`src/shuffle/arm.rs`). A drawing of 16 takes
-  97,080 instructions on the Cortex-M0, the same in every run, and gives the permutation of its
+  97,212 instructions on the Cortex-M0, the same in every run, and gives the permutation of its
   choices.
 
   On Thumb-2, the Cortex-M3, M4 and M33, the drawing leaked again at |t| 71, before the steps:
@@ -381,8 +399,8 @@ weight among others. Shuffling is meant for processors without a cache, together
 
 - **What it runs.** An interpreter of the Thumb of the M profile, ARMv6-M to ARMv8-M Mainline
   with IT blocks, the DSP extension, the exclusive loads and stores and the load-acquire and
-  store-release instructions, and one of RV32 with M or Zmmul, A, C, Zcb, Zba, Zbb, Zbc, Zbs,
-  Zbkb, Zbkc, Zbkx and Zicond. Each program runs with the instruction set that its build
+  store-release instructions, and one of RV32 with M or Zmmul, A, C, Zcb, Zcmp, Zba, Zbb, Zbc,
+  Zbs, Zbkb, Zbkc, Zbkx and Zicond. Each program runs with the instruction set that its build
   attributes name, so that an instruction its processor does not have stops the run, as a fault
   on the processor would: on ARMv6-M every 32-bit instruction but `bl`, the barriers, `msr` and
   `mrs`, and every unaligned access.
@@ -391,10 +409,11 @@ weight among others. Shuffling is meant for processors without a cache, together
   rotations, products and divisions of 32 and 64 bits, bit counts and reversals, bit fields,
   jump tables, loops, copies, a sort, a CRC and the halfword products of the DSP extension. The
   test runs each compiled for the target on 300 inputs, fixed patterns, extremes and random words,
-  and the result must be the one the same function gives on the host. It passes on eight builds:
+  and the result must be the one the same function gives on the host. It passes on nine builds:
   the Cortex-M0, M3, M4 and M33, the M33 with the DSP extension, and RV32 with C, with A and C,
-  and with C, Zcb, the bit manipulation extensions and Zicond, 2.7 million instructions on the
-  Cortex-M0 alone.
+  with C, Zcb, the bit manipulation extensions and Zicond, and for the Hazard3 of the RP2350, whose
+  Zcmp pushes and pops the registers of most functions, 2.7 million instructions on the Cortex-M0
+  alone.
 - **Against QEMU.** On 32-bit Arm Linux in Thumb state, as CI's cross job runs it under QEMU, a
   test runs about 160 instructions on random registers and flags, natively and in the interpreter
   from the same state, 300 times each, and the registers and the flags must agree after each:
@@ -405,7 +424,11 @@ weight among others. Shuffling is meant for processors without a cache, together
 - **Unit tests** check what differs between the architectures: ARMv6-M has no Thumb-2 and faults
   on unaligned words, flash is read-only, a branch without the Thumb bit faults, a 16-bit move in
   an IT block keeps the flags, the modified immediates, and on RV32 the architecture strings, the
-  offsets of compressed branches, the carry-less products and the permutations of Zbkx.
+  offsets of compressed branches, the carry-less products, the permutations of Zbkx and the
+  pushes, pops and moves of Zcmp, with encodings that LLVM assembled. On both, a fault on a
+  condition sends a conditional branch, `cbz` or `c.beqz` the other way, keeps an instruction of
+  an IT block from running, and makes `czero.eqz` keep its value, and the tests fail when it
+  does nothing.
 
 Not covered: exceptions and interrupts, the system registers but the flags, floating point and
 vector instructions, which stop a run as unsupported, and the timing of a real pipeline: the
