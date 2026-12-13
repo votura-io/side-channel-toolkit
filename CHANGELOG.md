@@ -24,6 +24,13 @@ countermeasures to faults, and the masking gains the assembly that RV32 needed.
   `Order`. `timing::Class` stays exhaustive: a test has two classes by design.
 - A run in `leakage` now fails where the processor faults: a store to the code or the constants,
   which live in flash, and on ARMv6-M an unaligned access.
+- `timing` chooses a batch that makes a measurement last about 600 steps of a clock that two
+  readings in a row see unchanged, as Apple's 24 MHz counter, instead of 50. With 50, an effect of
+  about one step a measurement made voleith's screens of a 1.5 ns PMULL product flag on GitHub's
+  macOS runners in 4 of 4 runs, three controls and once the clean test, also in a new process. With
+  about 590 steps none of 8 tests did (docs/timing.md). A clock that every reading sees move, as
+  rdtsc, keeps 50: a batch of 16,384 calls made a control flag on an x86-64 runner. A test on such
+  a clock takes up to 12 times as long.
 - The modules that the dependents use, `ct`, `ctgrind`, `dit` and `wipe`, do not change: moving
   to 0.2 is a change of the requirement, and of a match on `timing::Order` if there is one.
 

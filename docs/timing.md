@@ -80,6 +80,15 @@ Seen on GitHub's runners so far:
   that test stayed at or below 2.88. On the M4 the change did not raise it: over 15 runs each, at
   most 2.93 with the change and 4.31 without. Whether the change or the runner caused it is not
   known yet.
+- **macOS, 13 December.** voleith's screens of a PMULL product of about 1.5 ns, at a million
+  measurements, ran the batch that 0.1.11 chose (about 1,400 calls, 52 steps of the 24 MHz
+  counter) and 16,384 calls (about 590 steps) in turn on the same runner. The first flagged in 4
+  of 4 runs: three controls on Apple M1 virtual machines (|t| up to 20.71) and, on an M2 Pro, the
+  clean test, 5.83 and then 8.06 in a new process. The second flagged in none of 8 tests. The
+  batch removes an effect of about one step a measurement, and its cause is not known. Since
+  0.2.0 the batch makes a measurement last about 600 steps of a clock whose readings repeat, as
+  this one. A clock that every reading sees move keeps 50: on an x86-64 runner with an Intel Xeon
+  6975P-C, 16,384 calls made a control flag (|t| 10.13) where the shorter batch passed.
 
 Seen on the AMD EPYC (Zen 3) virtual machine of the measurements above, shared with other
 programs: on 10 and 11 December voleith ran a copy of this module's loop of measurements there,

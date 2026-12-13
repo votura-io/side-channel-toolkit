@@ -70,8 +70,11 @@
 //!   measurement's class, so that a leak through the cache (a table read at a secret index) shows
 //!   in every call and not only in the first. The batch is chosen by default so that a
 //!   measurement lasts about 50 steps of the clock, since a fast operation would otherwise vanish
-//!   in the resolution of the clock (about 42 ns on Apple silicon). The report gives the time per
-//!   call.
+//!   in the resolution of the clock, and about 600 steps of a clock that is coarser than a reading
+//!   of it, such as the 24 MHz counter of Apple silicon (about 42 ns a step). Such a clock rounds
+//!   a measurement to whole steps, and with 50 of them an effect of one step at the start of a
+//!   measurement made controls flag, and a constant-time operation fail, on GitHub's macOS
+//!   runners (docs/timing.md). The report gives the time per call.
 //! * **Clocks.** [`Clock::best`] picks the cycles that the thread spends in user space where Linux
 //!   lets the program count them, and otherwise the counter that the processor offers to user
 //!   space. [`Clock::Instant`] works everywhere.
@@ -148,6 +151,12 @@ const Z_INTERVAL: f64 = 1.960;
 
 /// A measurement lasts about this many steps of the clock when the batch is chosen by default.
 const STEPS_PER_MEASUREMENT: f64 = 50.0;
+
+/// A measurement lasts about this many steps of a coarse clock, one whose readings repeat, when
+/// the batch is chosen by default. With 50 steps of Apple's 24 MHz counter, an effect of one
+/// step at the start of a measurement made controls and constant-time code flag on GitHub's
+/// macOS runners, and with about 590 it did not (module docs).
+const STEPS_PER_MEASUREMENT_COARSE: f64 = 600.0;
 
 /// The largest batch chosen by default.
 const MAX_BATCH: usize = 1 << 16;
@@ -635,7 +644,8 @@ impl Test {
     }
 }
 
-/// A batch that makes a measurement last about [`STEPS_PER_MEASUREMENT`] steps of the clock.
+/// A batch that makes a measurement last about [`STEPS_PER_MEASUREMENT`] steps of the clock, or
+/// [`STEPS_PER_MEASUREMENT_COARSE`] steps of a clock that is coarser than a reading of it.
 fn choose_batch<I>(
     timer: &mut impl Timer,
     rng: &mut Rng,
@@ -644,9 +654,11 @@ fn choose_batch<I>(
 ) -> usize {
     // the step of the clock: the median of the nonzero differences of consecutive readings
     let mut steps = Vec::with_capacity(256);
+    let mut reads = 0usize;
     let mut last = timer.now();
     for _ in 0..100_000 {
         let now = timer.now();
+        reads += 1;
         if now != last {
             steps.push(now.wrapping_sub(last));
             last = now;
@@ -657,6 +669,15 @@ fn choose_batch<I>(
     }
     steps.sort_unstable();
     let step = steps.get(steps.len() / 2).copied().unwrap_or(1).max(1) as f64;
+    // A clock that two readings in a row see unchanged, on average, rounds every measurement to
+    // its steps (Apple's 24 MHz counter): a longer measurement makes one step a smaller part of
+    // it. A clock that every reading sees move (rdtsc) keeps the shorter measurement, which a
+    // larger batch made flag on an x86-64 runner.
+    let steps_per_measurement = if reads >= 2 * steps.len().max(1) {
+        STEPS_PER_MEASUREMENT_COARSE
+    } else {
+        STEPS_PER_MEASUREMENT
+    };
     // the time of one call on inputs of both classes, after a warm-up that takes the first
     // touches of memory (page faults) out, the least of several tries
     let mut inputs: Vec<I> = (0..64)
@@ -683,7 +704,7 @@ fn choose_batch<I>(
         if elapsed >= 100.0 * step || calls >= MAX_BATCH * 16 {
             let least = (0..4).map(|_| run(calls)).fold(elapsed, f64::min);
             let per_call = (least / calls as f64).max(f64::MIN_POSITIVE);
-            let batch = (STEPS_PER_MEASUREMENT * step / per_call).ceil();
+            let batch = (steps_per_measurement * step / per_call).ceil();
             return (batch as usize).clamp(1, MAX_BATCH);
         }
         calls *= 2;
@@ -1006,5 +1027,53 @@ impl fmt::Display for Value {
         } else {
             write!(f, "{x:.4}")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    /// A clock whose reading takes `read` units of time and shows the time rounded down to a
+    /// multiple of `step`.
+    struct Fake<'a> {
+        time: &'a Cell<u64>,
+        read: u64,
+        step: u64,
+    }
+
+    impl Timer for Fake<'_> {
+        fn now(&mut self) -> u64 {
+            self.time.set(self.time.get() + self.read);
+            self.time.get() / self.step * self.step
+        }
+    }
+
+    /// The steps of the clock that a measurement of the chosen batch lasts, for a call of 2 units.
+    fn steps(read: u64, step: u64) -> f64 {
+        let time = Cell::new(0);
+        let mut timer = Fake {
+            time: &time,
+            read,
+            step,
+        };
+        let batch = choose_batch(
+            &mut timer,
+            &mut Rng::new(1),
+            &mut |_, _| (),
+            &mut |_: &mut ()| time.set(time.get() + 2),
+        );
+        (batch * 2) as f64 / read.max(step) as f64
+    }
+
+    #[test]
+    fn a_coarse_clock_gets_longer_measurements() {
+        // A clock that every reading sees move, as rdtsc: its step is the time of a reading.
+        let fine = steps(25, 1);
+        assert!((45.0..=55.0).contains(&fine), "{fine}");
+        // A clock that moves once in about eight readings, as Apple's 24 MHz counter.
+        let coarse = steps(5, 42);
+        assert!((550.0..=650.0).contains(&coarse), "{coarse}");
     }
 }
