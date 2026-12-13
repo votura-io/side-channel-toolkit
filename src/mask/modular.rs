@@ -221,8 +221,8 @@ impl<const Q: u32, const N: usize> Modular<Q, N> {
 
     /// The shares of `x` and `y` added, or with `SUB` subtracted, share by share, into `out`: in
     /// assembly on 32-bit Arm and RV32, which reads each share where it is and writes each result
-    /// into its place. Each operation builds its result in the one masking it returns, since the compiler
-    /// moved a masking from one place to another through one register on the Cortex-M0.
+    /// into its place. Each operation builds its result in the one masking it returns, since the
+    /// compiler moved a masking from one place to another through one register on the Cortex-M0.
     #[inline(always)]
     fn add_sub_into<const SUB: bool>(x: &[u32; N], y: &[u32; N], out: &mut [u32; N]) {
         for ((a, b), z) in x.iter().zip(y).zip(out.iter_mut()) {

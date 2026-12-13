@@ -109,7 +109,11 @@ elsewhere! {
 
     /// No assembly here.
     #[inline(always)]
-    pub(super) fn select_sign(_: &[u32], _: &[u32], _: &mut impl FnMut() -> u64) -> Option<[u32; 2]> {
+    pub(super) fn select_sign(
+        _: &[u32],
+        _: &[u32],
+        _: &mut impl FnMut() -> u64,
+    ) -> Option<[u32; 2]> {
         None
     }
 
