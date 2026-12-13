@@ -157,6 +157,7 @@ impl fmt::Display for Kind {
 
 /// An instruction that may reveal a secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Finding {
     /// Its address, as the file gives it.
     pub address: u64,
@@ -168,6 +169,7 @@ pub struct Finding {
 
 /// A checked function and its findings.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Function {
     /// Its symbol, without the underscore that Mach-O puts in front.
     pub name: String,

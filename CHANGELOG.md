@@ -4,6 +4,77 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
+## [0.2.0] - 2026-12-14
+
+The review of the API before 1.0 that the roadmap planned: the types that a later version may
+extend are non-exhaustive now, a breaking change made once. With it, the simulation of `leakage`
+runs the Cortex-M3, M4 and M33 and RV32, injects more kinds of fault, and checks two new
+countermeasures to faults, and the masking gains the assembly that RV32 needed.
+
+### Changed
+
+- **Breaking.** In `leakage`, `Arg`, `Step`, `Run`, `Fault`, `Model`, `Assessment` and `Event` are
+  `#[non_exhaustive]`, and so are the variants of `Event`: a match on them needs a wildcard arm,
+  and a pattern of a variant of `Event` needs `..`. `Fault::Skip` has a `count` of instructions in
+  a row, `Fault::Flip` counts its bit over every register that the instruction writes (bits 32 to
+  63 reach the second, and so on), and `Step` has a field `size`, the length of the instruction.
+  `leakage::Error` says whether a run met an instruction that the interpreter does not run
+  (`Error::unsupported`), as opposed to a crash.
+- **Breaking.** In `asmcheck`, `Finding` and `Function` are `#[non_exhaustive]`, and in `timing`,
+  `Order`. `timing::Class` stays exhaustive: a test has two classes by design.
+- A run in `leakage` now fails where the processor faults: a store to the code or the constants,
+  which live in flash, and on ARMv6-M an unaligned access.
+- The modules that the dependents use, `ct`, `ctgrind`, `dit` and `wipe`, do not change: moving
+  to 0.2 is a change of the requirement, and of a match on `timing::Order` if there is one.
+
+### Added
+
+- `leakage` runs programs for ARMv7-M (Cortex-M3), ARMv7E-M (Cortex-M4 and M7) and ARMv8-M
+  Mainline (Cortex-M33), with IT blocks, the DSP extension, the exclusive loads and stores and the
+  load-acquire and store-release instructions, and for RV32 with M or Zmmul, A, C, Zcb, Zba, Zbb,
+  Zbc, Zbs, Zbkb, Zbkc, Zbkx and Zicond. `Program::load` reads the instruction set from the build
+  attributes of the file (`Program::isa`, `leakage::Isa`), and an instruction that the processor
+  does not have stops a run. The interpreters run 20 functions compiled for eight targets to the
+  results that the host computes (`embedded/leakage/src/isa.rs`), and on 32-bit Arm Linux in
+  Thumb state the Thumb-2 one agrees with the processor, QEMU in CI, on about 160 instructions of
+  the DSP extension and of data processing that sets the flags.
+- `leakage` injects more kinds of fault: skips of several instructions in a row, results set to a
+  value, flipped bits in the data of loads and stores, and flipped bits of an instruction as it
+  is fetched, several in one run with `Program::call_with_faults`. `Program::set_step_limit`
+  bounds a run, so that a campaign spends little on the hangs that its faults make. `tvla` no
+  longer keeps every run in memory, which made the suite of leakage tests take up to 3.8 GB: a
+  test of two shares on the Cortex-M0 now takes 34 MB and half a second.
+- `fault::Verdict::and` combines two verdicts so that no single fault in it turns a failed one into
+  a pass, and `fault::release` copies a secret only for a verdict that passed, such as a signature
+  after its verification, and zeros otherwise, through four masks so that no single fault in it
+  lets the secret out. Their campaigns in the simulation find no fault on data that does, on any
+  core (docs/testing.md).
+- On RV32 the gadgets whose compiled Rust leaked in the simulation run in assembly (`mask::riscv`):
+  the addition, the AND and the conversions of Boolean shares with two and three shares, and
+  modulo `Q` the reduction, both products and the conversion from Boolean shares. So do the steps
+  of the shuffle and its choices. On 32-bit Arm and RV32 each share modulo `Q` expands into
+  Boolean shares in assembly, which the conversion to Boolean shares with three shares needed on
+  RV32 with the extensions of bit manipulation.
+- CI runs the leakage and fault tests of `leakage` on six builds: the Cortex-M0, M3, M4 and M33,
+  and RV32 plain and with the bit manipulation of the Hazard3 of the RP2350. Every masked gadget
+  and the shuffle pass on all six at first order, and with three shares at second order.
+- The Valgrind self-test runs `Verdict::and` and `fault::release` on secret bytes.
+
+### Fixed
+
+- `fault::eq_slices` against the faults that the new models inject. Both loops reloaded the
+  pointers from the same two slots of the stack, and the compiler merged both lengths into one
+  register, so that a single fault could make both checks read the same string: a flipped bit of
+  a stored pointer, the skip of two stores, or an instruction turned into another one, 13 faults
+  of the new models on the Cortex-M0, none of the two models that 0.1.8 to 0.1.11 checked. Each
+  check now has copies of its own of both pointers and both lengths, and the parts of the first
+  check wait in memory while the second runs. No single fault on data makes it pass on any of
+  the six builds. A flipped bit of an instruction can still turn it into a branch or a store that
+  rewrites an input, which compiled code cannot rule out: on Thumb-2 one or two of 28,020 do.
+- The masked shuffle leaked its last choice on the Cortex-M3, M4 and M33 (|t| 71 in the model of
+  the transitions): the compiler computed the two shares of the choice into one register in turn.
+  Each share is now stored by a block that clears its register.
+
 ## [0.1.11] - 2026-12-13
 
 ### Added

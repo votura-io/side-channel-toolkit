@@ -1,11 +1,11 @@
 [package]
 name = "side-channel-toolkit"
-version = "0.1.11"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["Votura <contact@votura.io>"]
 license = "Apache-2.0"
-description = "Defences and checks against side channels in cryptographic code: constant-time selection, comparison and table lookup, Arm's data-independent timing for the length of a computation, the hooks of a constant-time check under Valgrind, a check of compiled code, timing tests, and the wiping of secrets from memory"
+description = "Defences and checks against side channels and faults in cryptographic code: constant-time selection, comparison and table lookup, masking and shuffling, countermeasures to faults, Arm's data-independent timing for the length of a computation, the hooks of a constant-time check under Valgrind, a check of compiled code, timing tests, a simulation of the power and the faults of compiled code for microcontrollers, and the wiping of secrets from memory"
 repository = "https://github.com/votura-io/side-channel-toolkit"
 documentation = "https://docs.rs/side-channel-toolkit"
 readme = "README.md"

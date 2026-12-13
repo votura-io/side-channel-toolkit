@@ -18,7 +18,7 @@ crate gives you building blocks that avoid these leaks, and tools that check for
 |---|---|
 | [`ct`] | Constant-time selection, comparison, swap and table lookup |
 | [`dit`] | Arm's data-independent timing (DIT) for the length of a computation |
-| [`fault`] | A comparison that a single injected fault cannot turn into a pass |
+| [`fault`] | A comparison, a combination of checks and a release of secrets that a single injected fault cannot turn into a pass |
 | [`mask`] | Boolean and arithmetic masking of any order, modulo 2^k and modulo a prime for lattice schemes, against power and electromagnetic analysis |
 | [`ctgrind`] | Marks secrets for a constant-time check under Valgrind or MemorySanitizer |
 | [`shuffle`] | A random order for independent operations, drawn masked |
@@ -26,7 +26,7 @@ crate gives you building blocks that avoid these leaks, and tools that check for
 | [`wipe`] | Wipes secrets from memory and the stack, and locks memory out of swap |
 | [`zkt`] | Whether a RISC-V processor has Zkt, its promise of data-independent latency |
 | [`asmcheck`] | Finds branches, addresses and divisions that depend on secrets in compiled code |
-| [`leakage`] | Simulates the power that compiled Cortex-M0 code leaks, and tests it for leaks |
+| [`leakage`] | Simulates the power and the faults of compiled Cortex-M and RV32 code, and tests it for leaks |
 | [`timing`] | Timing tests in the style of dudect |
 
 The crate is `no_std` and depends only on `zeroize` by default.
@@ -35,7 +35,7 @@ The crate is `no_std` and depends only on `zeroize` by default.
 
 ```toml
 [dependencies]
-side-channel-toolkit = "0.1.11"
+side-channel-toolkit = "0.2"
 ```
 
 ```rust
@@ -99,11 +99,13 @@ Functions whose names start with the `--clean` prefix must have no finding, and 
 **On the clock.** `timing::Test` times an operation on a fixed input against random ones and
 reports the smallest difference it could have missed, never a bare pass.
 
-**In simulation.** `leakage` runs a function of a program built for the Cortex-M0 on an
-interpreter, models the power of every instruction, and compares a fixed secret against random
-ones at every instruction, as laboratories do with measured traces. It also injects faults, a
-skipped instruction or a flipped bit, to check a countermeasure. It found the leaks that this
-crate's masking and masked shuffle had in compiled Rust, which their assembly now avoids.
+**In simulation.** `leakage` runs a function of a program built for a Cortex-M0, M3, M4, M7 or
+M33 or for RV32 on an interpreter, models the power of every instruction, and compares a fixed
+secret against random ones at every instruction, as laboratories do with measured traces. It
+also injects faults, skipped instructions and flipped bits in results, loads, stores and
+instructions, to check a countermeasure. It found the leaks that this crate's masking and masked
+shuffle had in compiled Rust, which their assembly now avoids, and the faults that the first
+hardened comparison did not withstand.
 
 Each module's documentation says what its check finds and what it cannot see.
 
@@ -118,7 +120,7 @@ Each module's documentation says what its check finds and what it cannot see.
 | `ctgrind` | no | Valgrind's client requests behind `ctgrind` |
 | `asmcheck` | no | The module `asmcheck` and the binary `ct-asmcheck` |
 | `timing` | no | The module `timing` |
-| `leakage` | no | The module `leakage`, a simulation of compiled Cortex-M0 code |
+| `leakage` | no | The module `leakage`, a simulation of compiled Cortex-M and RV32 code |
 | `rayon` | no | `dit::pool`, a rayon thread pool whose threads run with DIT |
 | `subtle` | no | Conversions between `ct::Mask` and `subtle::Choice` |
 | `ctutils` | no | Conversions between `ct::Mask` and `ctutils::Choice` (Rust 1.87) |
@@ -133,8 +135,8 @@ Each module's documentation says what its check finds and what it cannot see.
 | `wipe::stack_depth` | x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x |
 | `wipe::Locked` | Unix and Windows |
 | `ct-asmcheck` reads | x86-64 and AArch64 in ELF and Mach-O, 32-bit Arm (A32, Thumb) and RISC-V in ELF |
-| `mask` gadgets and the `shuffle` drawing in assembly | 32-bit Arm: with two shares, with three for AND, the addition, the product and the conversion from Boolean shares modulo a prime, and with any number for the operations on each share modulo a prime. Rust elsewhere |
-| `leakage` simulates | Cortex-M0 (ARMv6-M) programs |
+| `mask` gadgets and the `shuffle` drawing in assembly | 32-bit Arm: with two shares, with three for AND, the addition, the product and the conversion from Boolean shares modulo a prime, and with any number for the operations on each share modulo a prime. RV32: the gadgets whose compiled Rust leaked, with two and three shares. Rust elsewhere |
+| `leakage` simulates | Programs for ARMv6-M, ARMv7-M, ARMv7E-M and ARMv8-M Mainline (Cortex-M0 to M33) and RV32 with M, A, C and bit manipulation |
 
 ## How it is tested
 
@@ -145,8 +147,11 @@ must catch, so a check that stopped working fails the build. The tests also run 
 five microcontrollers and on 32-bit Arm, RISC-V 64, PowerPC 64 and s390x Linux, and natively on
 32-bit x86. The masking gadgets, modulo 2^k and modulo a prime, also pass a probing check on
 every value of their randomness or a sample of it, as does the drawing of a shuffle, and both a
-simulation of their compiled Cortex-M0 code. The comparison of `fault` passes a campaign of every
-single fault in its compiled code.
+simulation of their compiled code for the Cortex-M0, M3, M4 and M33 and for RV32. The
+countermeasures of `fault` pass a campaign of every single fault on data in their compiled code
+for the same processors. The interpreters of the simulation run 20 functions compiled for each
+target to the results that the host computes, and the Thumb-2 one agrees with QEMU on every
+instruction of the DSP extension.
 
 Nothing has run on a real microcontroller or RISC-V processor yet. See
 [`docs/testing.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/docs/testing.md)

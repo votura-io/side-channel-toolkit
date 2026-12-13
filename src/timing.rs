@@ -737,6 +737,7 @@ fn measure<I>(
 
 /// The order of a statistic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Order {
     /// Welch's t-test on the measurements: a difference of the means.
     First,
