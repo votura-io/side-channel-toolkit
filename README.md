@@ -148,10 +148,10 @@ five microcontrollers and on 32-bit Arm, RISC-V 64, PowerPC 64 and s390x Linux, 
 32-bit x86. The masking gadgets, modulo 2^k and modulo a prime, also pass a probing check on
 every value of their randomness or a sample of it, as does the drawing of a shuffle, and both a
 simulation of their compiled code for the Cortex-M0, M3, M4 and M33 and for RV32. The
-countermeasures of `fault` pass a campaign of every single fault on data in their compiled code
-for the same processors. The interpreters of the simulation run 20 functions compiled for each
-target to the results that the host computes, and the Thumb-2 one agrees with QEMU on every
-instruction of the DSP extension.
+countermeasures of `fault` pass a campaign of every single fault on data and every condition taken
+the other way in their compiled code for the same processors. The interpreters of the simulation
+run 20 functions compiled for each target to the results that the host computes, and the Thumb-2
+one agrees with QEMU on every instruction of the DSP extension.
 
 Nothing has run on a real microcontroller or RISC-V processor yet. See
 [`docs/testing.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/docs/testing.md)
@@ -165,7 +165,7 @@ known length in `fault`, each with a comment that says why it is sound.
 
 ## Status
 
-Version 0.1, not audited. The API may change between minor versions before 1.0. The minimum
+Version 0.2, not audited. The API may change between minor versions before 1.0. The minimum
 supported Rust version is 1.85, and raising it is a minor change. Changes are listed in the
 [changelog](https://github.com/votura-io/side-channel-toolkit/blob/main/CHANGELOG.md). Report
 vulnerabilities as
