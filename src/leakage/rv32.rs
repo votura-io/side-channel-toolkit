@@ -2,7 +2,7 @@
 //! and reporting what each instruction reads and writes.
 //!
 //! It covers RV32I and the extensions that the build attributes of the program list among M (or
-//! Zmmul), A, C, Zcb, Zba, Zbb, Zbc, Zbs, Zbkb, Zbkc, Zbkx and Zicond, as the unprivileged
+//! Zmmul), A, C, Zcb, Zcmp, Zba, Zbb, Zbc, Zbs, Zbkb, Zbkc, Zbkx and Zicond, as the unprivileged
 //! specification (version 20240411) and the Zc and bit manipulation specifications define them.
 //! An instruction of an extension that the program does not list is an error, as on the processor,
 //! which traps on it. The floating-point instructions, the control and status registers, `ecall`
@@ -30,6 +30,7 @@ pub(crate) struct Extensions {
     pub zbkc: bool,
     pub zbkx: bool,
     pub zicond: bool,
+    pub zcmp: bool,
 }
 
 impl Extensions {
@@ -50,6 +51,7 @@ impl Extensions {
             zbkc: true,
             zbkx: true,
             zicond: true,
+            zcmp: true,
         }
     }
 
@@ -115,6 +117,7 @@ impl Extensions {
                 "zbkc" => e.zbkc = true,
                 "zbkx" => e.zbkx = true,
                 "zicond" => e.zicond = true,
+                "zcmp" => e.zcmp = true,
                 // Others that a program may list: what the interpreter meets of them is
                 // unsupported or undefined.
                 _ => {}
@@ -254,6 +257,93 @@ impl Rv32 {
         Ok(target)
     }
 
+    /// Zcmp: CM.PUSH and CM.POP of `ra` and the saved registers, CM.POPRET and CM.POPRETZ, which
+    /// also return, and CM.MVSA01 and CM.MVA01S, which move `a0` and `a1` to and from two saved
+    /// registers. The registers go to and from the stack one word at a time in the order of the
+    /// specification, `s11` down to `s2`, then `s1`, `s0` and `ra`, from the top of the frame down.
+    /// Returns the address of the next instruction.
+    fn zcmp(&mut self, bus: &mut Bus, pc: u32, c: u32) -> Result<u32, Stop> {
+        const ORDER: [usize; 13] = [27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 9, 8, 1];
+        let undefined = Stop::Undefined(pc, c);
+        let next = pc.wrapping_add(2);
+        match (c >> 10) & 7 {
+            // CM.MVSA01 and CM.MVA01S, the registers s0 to s7 by three bits.
+            0b011 => {
+                let saved = |r: u32| {
+                    if r < 2 {
+                        8 + r as usize
+                    } else {
+                        16 + r as usize
+                    }
+                };
+                let (r1, r2) = (saved((c >> 7) & 7), saved((c >> 2) & 7));
+                match (c >> 5) & 3 {
+                    0b01 if r1 != r2 => {
+                        let (a0, a1) = (self.x[10], self.x[11]);
+                        self.set(bus, r1, a0);
+                        self.set(bus, r2, a1);
+                    }
+                    0b11 => {
+                        let (v1, v2) = (self.x[r1], self.x[r2]);
+                        self.set(bus, 10, v1);
+                        self.set(bus, 11, v2);
+                    }
+                    _ => return Err(undefined),
+                }
+                Ok(next)
+            }
+            // CM.PUSH and CM.POP, then CM.POPRETZ and CM.POPRET.
+            0b110 | 0b111 => {
+                let rlist = (c >> 4) & 15;
+                if rlist < 4 || (c >> 8) & 1 != 0 {
+                    return Err(undefined);
+                }
+                // ra and s0 to s(saved - 1), the frame rounded up to 16 bytes, plus 16 for each
+                // step of the immediate.
+                let saved = if rlist == 15 {
+                    12
+                } else {
+                    (rlist - 4) as usize
+                };
+                let listed = |x: usize| match x {
+                    1 => true,
+                    8 | 9 => x - 8 < saved,
+                    _ => x - 16 < saved,
+                };
+                let frame = (4 * (saved as u32 + 1)).next_multiple_of(16) + 16 * ((c >> 2) & 3);
+                let sp = self.x[2];
+                // Bits 10 and 9: CM.PUSH, CM.POP, CM.POPRETZ, CM.POPRET.
+                let kind = (c >> 9) & 3;
+                if kind == 0 {
+                    let mut address = sp.wrapping_sub(4);
+                    for x in ORDER.into_iter().filter(|&x| listed(x)) {
+                        self.store(bus, address, 4, self.x[x])?;
+                        address = address.wrapping_sub(4);
+                    }
+                    self.set(bus, 2, sp.wrapping_sub(frame));
+                    return Ok(next);
+                }
+                let mut address = sp.wrapping_add(frame).wrapping_sub(4);
+                for x in ORDER.into_iter().filter(|&x| listed(x)) {
+                    let value = self.load(bus, address, 4)?;
+                    self.set(bus, x, value);
+                    address = address.wrapping_sub(4);
+                }
+                if kind == 2 {
+                    self.set(bus, 10, 0);
+                }
+                self.set(bus, 2, sp.wrapping_add(frame));
+                if kind == 1 {
+                    Ok(next)
+                } else {
+                    self.jump(self.x[1] & !1)
+                }
+            }
+            // CM.JT and CM.JALT of Zcmt, and reserved encodings.
+            _ => Err(undefined),
+        }
+    }
+
     /// A floating-point instruction: unsupported where the program has floating point, and
     /// undefined where it has none.
     fn float(&self, pc: u32, bits: u32) -> Stop {
@@ -302,7 +392,7 @@ impl Rv32 {
             }
             // Branches.
             0x63 => {
-                let taken = match f3 {
+                let holds = match f3 {
                     0 => a == b,
                     1 => a != b,
                     4 => (a as i32) < (b as i32),
@@ -311,7 +401,7 @@ impl Rv32 {
                     7 => a >= b,
                     _ => return Err(undefined),
                 };
-                if !taken {
+                if !bus.decide(holds) {
                     return Ok(next);
                 }
                 let imm = sext(
@@ -453,14 +543,14 @@ impl Rv32 {
                 (0x14, 4) if ext.zbkx => xperm(a, b, 8),
                 // Zicond: CZERO.EQZ, CZERO.NEZ.
                 (0x07, 5) if ext.zicond => {
-                    if b == 0 {
+                    if bus.decide(b == 0) {
                         0
                     } else {
                         a
                     }
                 }
                 (0x07, 7) if ext.zicond => {
-                    if b != 0 {
+                    if bus.decide(b != 0) {
                         0
                     } else {
                         a
@@ -651,7 +741,7 @@ impl Rv32 {
             }
             // C.BEQZ, C.BNEZ.
             (1, 6 | 7) => {
-                if (self.x[rs3] == 0) == (f3 == 6) {
+                if bus.decide((self.x[rs3] == 0) == (f3 == 6)) {
                     return self.jump(pc.wrapping_add(cb(c)));
                 }
             }
@@ -689,6 +779,8 @@ impl Rv32 {
                 let imm = (((c >> 9) & 15) << 2) | (((c >> 7) & 3) << 6);
                 self.store(bus, self.x[2].wrapping_add(imm), 4, self.x[rs2])?;
             }
+            // Zcmp, in the encodings of C.FSDSP, which a processor with Zcmp does not have.
+            (2, 5) if ext.zcmp => return self.zcmp(bus, pc, c),
             // C.FLDSP, C.FLWSP, C.FSDSP, C.FSWSP.
             (2, 1 | 3 | 5 | 7) => return Err(self.float(pc, c)),
             _ => return Err(undefined),
@@ -743,6 +835,7 @@ impl Core for Rv32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::leakage::bus::{Memory, Region};
 
     #[test]
     fn architecture_strings() {
@@ -753,6 +846,14 @@ mod tests {
         let e = Extensions::parse("rv32i2p1_m2p0_a2p1_c2p0_zba1p0_zbb1p0_zbs1p0_zbkb1p0_zcb1p0")
             .unwrap();
         assert!(e.zba && e.zbb && e.zbs && e.zbkb && e.zcb && !e.zbc);
+        // rustc 1.100 for -C target-cpu=rp2350-hazard3.
+        let e = Extensions::parse(concat!(
+            "rv32i2p1_m2p0_a2p1_c2p0_b1p0_zicsr2p0_zifencei2p0_zmmul1p0_zaamo1p0_zalrsc1p0_zca1p0",
+            "_zcb1p0_zcmp1p0_zba1p0_zbb1p0_zbkb1p0_zbs1p0"
+        ))
+        .unwrap();
+        assert!(e.m && e.a && e.c && e.zcb && e.zcmp && e.zba && e.zbb && e.zbkb && e.zbs);
+        assert!(!e.zbc && !e.zicond && !e.f);
         assert!(Extensions::parse("rv64imac").is_none());
         assert!(Extensions::parse("rv32e2p0_c2p0").is_none());
     }
@@ -771,5 +872,120 @@ mod tests {
         assert_eq!(xperm(0x7654_3210, 0x0000_0123, 4), 0x0000_0123);
         assert_eq!(xperm(0x4433_2211, 0x0001_0203, 8), 0x1122_3344);
         assert_eq!(xperm(0x4433_2211, 0x0000_00ff, 8), 0x1111_1100);
+    }
+
+    /// RV32 with every extension and `code` at 0x1000, run for `steps` instructions, the one at
+    /// `turned` taking its condition the other way. Returns the processor and the condition that
+    /// each instruction took.
+    fn run_turned(
+        code: &[u16],
+        steps: usize,
+        turned: usize,
+    ) -> (Rv32, std::vec::Vec<Option<bool>>) {
+        let bytes = code.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let mut bus = Bus::new(Memory {
+            regions: std::vec![Region {
+                start: 0x1000,
+                bytes,
+                writable: false,
+            }],
+        });
+        let mut core = Rv32::new(Extensions::all(), 0x1000, &[], 0x2000_1000, 0xffff_fff0);
+        let conditions = (0..steps)
+            .map(|k| {
+                bus.begin(None, None);
+                if k == turned {
+                    bus.invert();
+                }
+                core.step(&mut bus, 0).unwrap();
+                bus.condition
+            })
+            .collect();
+        (core, conditions)
+    }
+
+    #[test]
+    fn zcmp_pushes_moves_and_pops() {
+        let code: [u16; 7] = [
+            0xb872, // cm.push {ra, s0-s2}, -16
+            0xac26, // cm.mvsa01 s0, s1
+            0xad62, // cm.mva01s s2, s0
+            0xbe72, // cm.popret {ra, s0-s2}, 16
+            0xb8fe, // cm.push {ra, s0-s11}, -112
+            0xba42, // cm.pop {ra}, 16
+            0xbc56, // cm.popretz {ra, s0}, 32
+        ];
+        let bytes = code.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let mut bus = Bus::new(Memory {
+            regions: std::vec![
+                Region {
+                    start: 0x1000,
+                    bytes,
+                    writable: false,
+                },
+                Region {
+                    start: 0x2000_0000,
+                    bytes: std::vec![0; 0x1000],
+                    writable: true,
+                },
+            ],
+        });
+        let top = 0x2000_1000;
+        let mut core = Rv32::new(Extensions::all(), 0x1000, &[0xa0, 0xa1], top, 0x1008);
+        (core.x[8], core.x[9], core.x[18]) = (0x50, 0x51, 0x52);
+        fn step(core: &mut Rv32, bus: &mut Bus) {
+            bus.begin(None, None);
+            core.step(bus, 0).unwrap();
+        }
+        let word = |bus: &Bus, address: u32| bus.memory.read(address, 4).unwrap();
+        // s2 goes highest, then s1, s0 and ra, and sp moves down by the frame.
+        step(&mut core, &mut bus);
+        assert_eq!(core.x[2], top - 16);
+        for (offset, value) in [(4, 0x52), (8, 0x51), (12, 0x50), (16, 0x1008)] {
+            assert_eq!(word(&bus, top - offset), value);
+        }
+        step(&mut core, &mut bus);
+        assert_eq!((core.x[8], core.x[9]), (0xa0, 0xa1));
+        step(&mut core, &mut bus);
+        assert_eq!((core.x[10], core.x[11]), (0x52, 0xa0));
+        // The pop restores s0 to s2 and ra, moves sp back and returns to ra, the next push.
+        step(&mut core, &mut bus);
+        assert_eq!((core.x[8], core.x[9], core.x[18]), (0x50, 0x51, 0x52));
+        assert_eq!((core.x[2], core.pc()), (top, 0x1008));
+        // Thirteen registers make a frame of 64 bytes, and the immediate adds 48: s11 goes to the
+        // top word and ra, thirteenth, 52 bytes below the top.
+        step(&mut core, &mut bus);
+        assert_eq!(core.x[2], top - 112);
+        assert_eq!((word(&bus, top - 40), word(&bus, top - 52)), (0x52, 0x1008));
+        // cm.pop {ra}, 16 takes ra from the top word of its frame of 16 bytes, never written.
+        step(&mut core, &mut bus);
+        assert_eq!((core.x[1], core.x[2]), (0, top - 96));
+        // cm.popretz {ra, s0}, 32 zeroes a0 and returns to the ra it pops, here 0.
+        core.x[10] = 7;
+        step(&mut core, &mut bus);
+        assert_eq!((core.x[10], core.x[2], core.pc()), (0, top - 64, 0));
+    }
+
+    #[test]
+    fn a_fault_turns_a_condition() {
+        // li a0, 1 then beqz a0 over the next instruction then li a1, 1 then li a1, 2, in their
+        // 32-bit encodings: turned, the BEQ branches.
+        let branch = [
+            0x0513, 0x0010, 0x0463, 0x0005, 0x0593, 0x0010, 0x0593, 0x0020,
+        ];
+        let (core, conditions) = run_turned(&branch, 3, 1);
+        assert_eq!(conditions, [None, Some(true), None]);
+        assert_eq!(core.x[11], 2);
+        let (core, _) = run_turned(&branch, 3, usize::MAX);
+        assert_eq!(core.x[11], 1);
+        // c.beqz s0 over the next instruction, s0 being zero, then c.li a1, 1 then c.li a1, 2:
+        // turned, it goes on.
+        let (core, conditions) = run_turned(&[0xc011, 0x4585, 0x4589], 2, 0);
+        assert_eq!(conditions, [Some(false), None]);
+        assert_eq!(core.x[11], 1);
+        // li a0, 1 then czero.eqz a2, a0, a1, a1 being zero: turned, it keeps a0.
+        let (core, conditions) = run_turned(&[0x0513, 0x0010, 0x5633, 0x0eb5], 2, 1);
+        assert_eq!(conditions, [None, Some(false)]);
+        assert_eq!(core.x[12], 1);
     }
 }

@@ -278,8 +278,8 @@ jobs:
           RUSTFLAGS: ${{ matrix.rustflags }}
 
   # The leakage simulation: the masking gadgets, the shuffle and the countermeasures to faults,
-  # compiled for the Cortex-M0, M3, M4 and M33 and for RV32, plain and with the bit manipulation of
-  # the Hazard3 of the RP2350 (embedded/leakage), run on the interpreters of `leakage`. They must
+  # compiled for the Cortex-M0, M3, M4 and M33 and for RV32, plain and for the Hazard3 of the
+  # RP2350 (embedded/leakage), run on the interpreters of `leakage`. They must
   # compute what the host computes, show no leak where they are masked and the leaks of their twins
   # in the clear, and no single fault on data may turn a failed check into a pass.
   leakage:
@@ -294,7 +294,7 @@ jobs:
           - target: thumbv8m.main-none-eabihf
           - target: riscv32imc-unknown-none-elf
           - target: riscv32imac-unknown-none-elf
-            rustflags: -C target-feature=+zba,+zbb,+zbs,+zbkb
+            rustflags: -C target-cpu=rp2350-hazard3
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master

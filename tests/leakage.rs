@@ -535,6 +535,7 @@ fn model(fault: &Fault) -> &'static str {
         Fault::Load { .. } => "flip of a bit loaded",
         Fault::Store { .. } => "flip of a bit stored",
         Fault::Instruction { .. } => "flip of a bit of an instruction",
+        Fault::Condition { .. } => "condition taken the other way",
         _ => "other",
     }
 }
@@ -542,7 +543,8 @@ fn model(fault: &Fault) -> &'static str {
 /// Every single fault of every model at the steps of `clean` whose instructions lie in `range`,
 /// each with the address of its instruction: skips of one to three instructions in a row, a flip
 /// of each bit of each register, load and store of the instruction, its results reset to zero and
-/// set to all ones, and a flip of each bit of the instruction as it is fetched.
+/// set to all ones, a flip of each bit of the instruction as it is fetched, and its condition taken
+/// the other way where it has one.
 fn single_faults(clean: &Run, range: &std::ops::Range<u32>) -> Vec<(Fault, u32)> {
     let mut faults = Vec::new();
     for (step, s) in clean.steps.iter().enumerate() {
@@ -590,6 +592,9 @@ fn single_faults(clean: &Run, range: &std::ops::Range<u32>) -> Vec<(Fault, u32)>
         }
         for bit in 0..8 * s.size {
             add(Fault::Instruction { step, bit });
+        }
+        if s.condition.is_some() {
+            add(Fault::Condition { step });
         }
     }
     faults

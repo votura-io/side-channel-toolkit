@@ -14,13 +14,13 @@
 //!
 //! [`Program::call_with_faults`] runs a call with faults injected ([`Fault`]): instructions
 //! skipped, one or several in a row, results with a bit flipped or set to a value, bits flipped in
-//! the data of a load or a store, and bits flipped in an instruction as it is fetched, which turns
-//! it into another instruction or into none. A campaign injects every fault of a model at every
-//! step of a run and counts the outcomes, as `tests/leakage.rs` does for the comparisons of
-//! [`fault`](crate::fault). An access that the processor would fault on, an instruction that the
-//! architecture does not have and a branch that leaves the instruction set end a run as an error,
-//! the crash of a real processor, as does a run longer than [`Program::set_step_limit`] allows,
-//! its hang.
+//! the data of a load or a store, bits flipped in an instruction as it is fetched, which turns it
+//! into another instruction or into none, and conditions taken the other way, which send a branch
+//! the wrong way. A campaign injects every fault of a model at every step of a run and counts the
+//! outcomes, as `tests/leakage.rs` does for the comparisons of [`fault`](crate::fault). An access
+//! that the processor would fault on, an instruction that the architecture does not have and a
+//! branch that leaves the instruction set end a run as an error, the crash of a real processor, as
+//! does a run longer than [`Program::set_step_limit`] allows, its hang.
 //!
 //! What it shows: whether the compiled code, instruction by instruction, handles a value that
 //! depends on a secret in a way that these models see, and whether a fault of these models turns
@@ -99,7 +99,7 @@ pub enum Isa {
     /// `thumbv8m.main-none-eabihf`), with the DSP extension where the file says so.
     Armv8MMain,
     /// RV32I with the extensions that the file lists, among those that the interpreter runs: M,
-    /// A, C, Zba, Zbb, Zbc, Zbs, Zbkb, Zbkc, Zbkx, Zcb and Zicond
+    /// A, C, Zba, Zbb, Zbc, Zbs, Zbkb, Zbkc, Zbkx, Zcb, Zcmp and Zicond
     /// (`riscv32imc-unknown-none-elf` and its kin).
     Rv32,
 }
@@ -194,6 +194,11 @@ pub struct Step {
     /// Its length in bytes, 2 or 4, as memory holds it: the bits that a fault on its fetch can
     /// flip.
     pub size: u32,
+    /// The condition it took, if it has one: whether a conditional branch, `cbz` or `cbnz`
+    /// branched, whether an instruction in an IT block ran, whether a branch of RV32 branched or
+    /// `czero.eqz` or `czero.nez` zeroed. `None` for an instruction without a condition, and for
+    /// one in an IT block whose condition always holds. [`Fault::Condition`] turns it.
+    pub condition: Option<bool>,
     /// What it read and wrote.
     pub events: Vec<Event>,
 }
@@ -267,6 +272,16 @@ pub enum Fault {
         step: usize,
         /// The bit, 0 to 31.
         bit: u32,
+    },
+    /// The instruction takes its condition the other way, as a glitch on the flags or on a
+    /// comparison can make it: a conditional branch, `cbz` or `cbnz` branches where it would go
+    /// on and goes on where it would branch, an instruction in an IT block runs where its
+    /// condition fails and does nothing where it holds, and `czero.eqz` or `czero.nez` zeroes where
+    /// it would not and the other way round. It changes nothing on an instruction without a
+    /// condition: the steps it applies to are those whose [`Step::condition`] is not `None`.
+    Condition {
+        /// The index of the instruction in the run.
+        step: usize,
     },
 }
 
@@ -598,14 +613,19 @@ impl Program {
         faults: &[Fault],
     ) -> Result<Run, Error> {
         let mut steps = Vec::new();
-        let (result, memory, placed) =
-            self.run(function, args, faults, |address, size, events| {
+        let (result, memory, placed) = self.run(
+            function,
+            args,
+            faults,
+            |address, size, condition, events| {
                 steps.push(Step {
                     address,
                     size,
+                    condition,
                     events: events.to_vec(),
                 });
-            })?;
+            },
+        )?;
         let ram = &memory.regions.last().expect("the RAM").bytes;
         let buffers = placed
             .iter()
@@ -618,15 +638,15 @@ impl Program {
         })
     }
 
-    /// Runs a call, handing each instruction's address and events to `each`. Returns the result,
-    /// the memory, and where the bytes of the arguments are in the RAM.
+    /// Runs a call, handing each instruction's address, length, condition and events to `each`.
+    /// Returns the result, the memory, and where the bytes of the arguments are in the RAM.
     #[allow(clippy::type_complexity)]
     fn run(
         &self,
         function: &str,
         args: &[Arg],
         faults: &[Fault],
-        each: impl FnMut(u32, u32, &[Event]),
+        each: impl FnMut(u32, u32, Option<bool>, &[Event]),
     ) -> Result<(u32, Memory, Vec<(usize, usize)>), Error> {
         let entry = self
             .symbol(function)
@@ -695,7 +715,7 @@ impl Program {
         mut core: C,
         memory: Memory,
         faults: &[Fault],
-        mut each: impl FnMut(u32, u32, &[Event]),
+        mut each: impl FnMut(u32, u32, Option<bool>, &[Event]),
     ) -> Result<(u32, Memory), Error> {
         let mut bus = Bus::new(memory);
         let mut k = 0usize;
@@ -710,9 +730,11 @@ impl Program {
             let address = core.pc();
             let size = core.size(&bus).map_err(|stop| stopped(function, stop))?;
             let (mut skip, mut load, mut store, mut corrupt) = (false, None, None, 0u32);
+            let mut invert = false;
             for fault in faults {
                 match *fault {
                     Fault::Skip { step, count } if k >= step && k - step < count => skip = true,
+                    Fault::Condition { step } if step == k => invert = true,
                     Fault::Load { step, bit } if step == k => {
                         load = Some(((bit / 32) as usize, 1 << (bit % 32)));
                     }
@@ -726,6 +748,9 @@ impl Program {
                 }
             }
             bus.begin(load, store);
+            if invert {
+                bus.invert();
+            }
             let outcome = if skip {
                 core.skip(&bus)
             } else {
@@ -753,7 +778,7 @@ impl Program {
                     _ => {}
                 }
             }
-            each(address, size, &bus.events);
+            each(address, size, bus.condition, &bus.events);
             k += 1;
         }
         Ok((core.result(), bus.memory))
@@ -809,7 +834,7 @@ pub fn tvla(
             let first = run == 0 && class == 0;
             let mut i = 0usize;
             let mut differ = false;
-            program.run(function, &args, &[], |address, _, events| {
+            program.run(function, &args, &[], |address, _, _, events| {
                 if first {
                     addresses.push(address);
                     for c in 0..2 {

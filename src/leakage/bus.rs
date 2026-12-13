@@ -89,6 +89,10 @@ pub(crate) struct Bus {
     store_fault: Option<(usize, u32)>,
     loads: usize,
     stores: usize,
+    /// A fault on the condition of this instruction: it takes its condition the other way.
+    invert: bool,
+    /// The condition that the instruction took, if it has one.
+    pub condition: Option<bool>,
 }
 
 impl Bus {
@@ -100,6 +104,8 @@ impl Bus {
             store_fault: None,
             loads: 0,
             stores: 0,
+            invert: false,
+            condition: None,
         }
     }
 
@@ -114,6 +120,21 @@ impl Bus {
         self.store_fault = store_fault;
         self.loads = 0;
         self.stores = 0;
+        self.invert = false;
+        self.condition = None;
+    }
+
+    /// A fault on the condition of the instruction in progress, after [`Bus::begin`].
+    pub(crate) fn invert(&mut self) {
+        self.invert = true;
+    }
+
+    /// The condition of the instruction, `holds` as the processor computed it: what the
+    /// instruction takes, turned the other way by a fault, and recorded.
+    pub(crate) fn decide(&mut self, holds: bool) -> bool {
+        let taken = holds != self.invert;
+        self.condition = Some(taken);
+        taken
     }
 
     /// The 16 bits of an instruction at `address`. A fetch is not an event: the models see what

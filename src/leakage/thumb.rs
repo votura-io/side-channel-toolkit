@@ -256,6 +256,12 @@ impl Thumb {
         }
     }
 
+    /// Whether the instruction runs on `cond`: what the bus decides of it, unless it always holds.
+    fn decide(&self, bus: &mut Bus, cond: u32) -> bool {
+        let holds = self.condition(cond);
+        if cond >= 14 { holds } else { bus.decide(holds) }
+    }
+
     /// ITAdvance: the next instruction of an IT block.
     fn advance(&mut self) {
         if self.it & 7 == 0 {
@@ -544,7 +550,7 @@ impl Thumb {
                     }
                     let offset = (((op >> 9) & 1) << 6) | (((op >> 3) & 31) << 1);
                     let nonzero = op & (1 << 11) != 0;
-                    if (self.r[r(op & 7)] != 0) == nonzero {
+                    if bus.decide((self.r[r(op & 7)] != 0) == nonzero) {
                         next = pcv.wrapping_add(offset);
                     }
                 }
@@ -648,7 +654,7 @@ impl Thumb {
                     _ if in_it => return Err(undefined),
                     _ => {}
                 }
-                if self.condition(cond) {
+                if self.decide(bus, cond) {
                     next = pcv.wrapping_add(sign_extend(op & 0xff, 8) << 1);
                 }
             }
@@ -765,7 +771,7 @@ impl Thumb {
             let cond = (hw1 >> 6) & 15;
             let imm =
                 (s << 20) | (j2 << 19) | (j1 << 18) | ((hw1 & 0x3f) << 12) | ((hw2 & 0x7ff) << 1);
-            return Ok(if self.condition(cond) {
+            return Ok(if self.decide(bus, cond) {
                 next.wrapping_add(sign_extend(imm, 21))
             } else {
                 next
@@ -1670,7 +1676,7 @@ impl Core for Thumb {
             self.r[PC] = pc.wrapping_add(2);
             return Ok(());
         }
-        let passed = !in_it || self.condition(self.it >> 4);
+        let passed = !in_it || self.decide(bus, self.it >> 4);
         let next = if !passed {
             pc.wrapping_add(if wide { 4 } else { 2 })
         } else if wide {
@@ -1864,6 +1870,47 @@ mod tests {
         assert_eq!(m.it, 0);
         run(&mut m, &mut bus, 1);
         assert!(!m.z, "an ADDS after the block sets them");
+    }
+
+    /// Runs `steps` instructions, the one at `turned` taking its condition the other way, and
+    /// returns the condition that each took.
+    fn run_turned(
+        core: &mut Thumb,
+        bus: &mut Bus,
+        steps: usize,
+        turned: usize,
+    ) -> std::vec::Vec<Option<bool>> {
+        (0..steps)
+            .map(|k| {
+                bus.begin(None, None);
+                if k == turned {
+                    bus.invert();
+                }
+                core.step(bus, 0).unwrap();
+                bus.condition
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_fault_turns_a_condition() {
+        // movs r0, #1 then cmp r0, #1 then beq +2 (to the movs r1, #2) then movs r1, #1
+        // then movs r1, #2: turned, the BEQ goes on to the movs r1, #1.
+        let (mut m, mut bus) = machine(V6, &[0x2001, 0x2801, 0xd000, 0x2101, 0x2102]);
+        let conditions = run_turned(&mut m, &mut bus, 4, 2);
+        assert_eq!(conditions, [None, None, Some(false), None]);
+        assert_eq!(m.r[1], 1);
+        // movs r0, #1 then cbz r0 over the next instruction then movs r1, #1 then movs r1, #2:
+        // turned, the CBZ branches.
+        let (mut m, mut bus) = machine(V7EM, &[0x2001, 0xb100, 0x2101, 0x2102]);
+        assert_eq!(run_turned(&mut m, &mut bus, 3, 1), [None, Some(true), None]);
+        assert_eq!(m.r[1], 2);
+        // movs r0, #1 then cmp r0, #1 then ite eq then moveq r1, #5 then movne r1, #6: turned,
+        // the MOVEQ does nothing, and the MOVNE does nothing on its own condition.
+        let (mut m, mut bus) = machine(V7EM, &[0x2001, 0x2801, 0xbf0c, 0x2105, 0x2106]);
+        let conditions = run_turned(&mut m, &mut bus, 5, 3);
+        assert_eq!(conditions, [None, None, None, Some(false), Some(false)]);
+        assert_eq!(m.r[1], 0);
     }
 
     #[test]
