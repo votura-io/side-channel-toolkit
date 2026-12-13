@@ -4,8 +4,9 @@
 //! whose output is marked as secret too, on every word type and modulo ML-KEM's, ML-DSA's and
 //! Falcon's moduli, with two and three shares, and
 //! Memcheck must report nothing: the gadgets neither branch on their shares nor use them as
-//! addresses. It also draws a shuffled order from secret random words and compares secret bytes
-//! with `fault::eq_slices`, which must not either. `mask-leaky` runs three leaky twins, a branch
+//! addresses. It also draws a shuffled order from secret random words, compares secret bytes with
+//! `fault::eq_slices`, combines the verdicts with `Verdict::and` and releases secret bytes on them
+//! with `fault::release`, none of which may either. `mask-leaky` runs three leaky twins, a branch
 //! on a Boolean share, a reduction modulo q that branches on a share and a load at an address
 //! made from a share modulo q, and Memcheck must report each of them.
 
@@ -177,8 +178,22 @@ pub(crate) fn clean() {
         ctgrind::declassify(fault::eq_slices(&tag, &tag.clone()).code()) == fault::Verdict::PASS
     );
     assert!(ctgrind::declassify(fault::eq_slices(&tag, &other).code()) != fault::Verdict::PASS);
+    // Their combination, and the release of a secret on each verdict: neither the verdicts nor
+    // the secret are branched on, and only the results are declassified.
+    let passed = fault::eq_slices(&tag, &tag.clone());
+    let failed = fault::eq_slices(&tag, &other);
+    assert!(ctgrind::declassify(passed.and(passed).code()) == fault::Verdict::PASS);
+    assert!(ctgrind::declassify(passed.and(failed).code()) != fault::Verdict::PASS);
+    let mut released = [0u8; 32];
+    fault::release(passed, &tag, &mut released);
+    ctgrind::public(&mut released);
+    assert_eq!(released, [0x3c; 32]);
+    fault::release(failed, &tag, &mut released);
+    ctgrind::public(&mut released);
+    assert_eq!(released, [0; 32]);
     println!(
-        "clean: {cases} masked gadget results on secret shares, {modular_cases} modulo q, a shuffle of 16, and two fault-hardened comparisons"
+        "clean: {cases} masked gadget results on secret shares, {modular_cases} modulo q, \
+         a shuffle of 16, two fault-hardened comparisons, their combination and two releases"
     );
 }
 

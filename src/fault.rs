@@ -1,17 +1,22 @@
-//! Fault countermeasures: checks that a single fault cannot turn into a pass.
+//! Fault countermeasures: checks that a single fault cannot turn into a pass, and the release of a
+//! secret that a single fault cannot let out.
 //!
 //! An attacker who glitches the clock or the supply of a chip, or shines a laser on it, can make
-//! it skip an instruction or flip a bit of a result. The target is usually a check: a comparison
-//! of a tag, a signature verification, a PIN. A plain comparison returns a `bool`, one bit that a
-//! single fault can flip, and an `if` on it, one branch that a fault can skip.
+//! it skip instructions, flip a bit of a result, of a value on its way to or from memory, or of an
+//! instruction as it is fetched. The target is usually a check: a comparison of a tag, a signature
+//! verification, a PIN. A plain comparison returns a `bool`, one bit that a single fault can flip,
+//! and an `if` on it, one branch that a fault can skip.
 //!
-//! [`eq_slices`] compares two byte strings in two separate loops, with loads of their own, counts
-//! the bytes each loop compared, and returns a [`Verdict`]: [`Verdict::PASS`], a 32-bit code with
-//! 16 bits set, only if both comparisons say equal and both counts match the length of the other
-//! string. Each of the four checks contributes a part of the code, chosen so that no set of failed
-//! checks gives the pass code again and every set changes it by at least 12 bits, and every value
-//! passes through a barrier that the compiler may neither merge with another nor remove, since
-//! two computations that the compiler merges are no longer two.
+//! [`eq_slices`] compares two byte strings in two separate loops, each with copies of its own of
+//! both pointers and both lengths and loads of its own, counts the bytes each loop compared, and
+//! returns a [`Verdict`]: [`Verdict::PASS`], a 32-bit code with 16 bits set, only if both
+//! comparisons say equal and both counts match the length of the other string. Each of the four
+//! checks contributes a part of the code, chosen so that no set of failed checks gives the pass
+//! code again and every set changes it by at least 12 bits, and every value passes through a
+//! barrier that the compiler may neither merge with another nor remove, since two computations
+//! that the compiler merges are no longer two. [`Verdict::and`] combines two verdicts the same way,
+//! and [`release`] copies a secret only for a verdict that passed, such as a signature only after
+//! its verification.
 //!
 //! ```
 //! use side_channel_toolkit::fault;
@@ -24,21 +29,24 @@
 //!
 //! What it does not do: the caller still branches on the verdict, and a fault can skip that
 //! branch. Check the verdict again on the path that acts on the pass, so that one skipped branch
-//! is not enough, and act on the code itself where the code allows it, such as by mixing it into
-//! a key. The comparison takes the time of the full length whatever the bytes, as
-//! [`ct::Mask::eq_slices`](crate::ct::Mask::eq_slices) does, and its operands are only as safe
-//! from faults as the code that computed them.
+//! is not enough, act on the code itself where the code allows it, such as by mixing it into a
+//! key, or let [`release`] act on it. The comparison takes the time of the full length whatever
+//! the bytes, as [`ct::Mask::eq_slices`](crate::ct::Mask::eq_slices) does, and its operands are
+//! only as safe from faults as the code that computed them.
 //!
-//! The simulation of the compiled code (`leakage`, on the Cortex-M0) injects every single fault
-//! into a comparison of unequal 16-byte strings: a skip of each instruction, and a flip of each
-//! bit of each result, 15,840 faults a run. None in [`eq_slices`] makes it pass, while the plain
-//! comparison of [`ct`](crate::ct) passes under 86 to 107 of its 4,356. Three faults in the
-//! caller's moves of the arguments make it pass, by making both lengths zero or both pointers
-//! equal, which is the limit above. Getting there took three rounds of the simulation: a verdict
-//! made by XOR of a failure mask into the pass code passed when that XOR was skipped, two failed
-//! checks whose parts were complements cancelled out, and the compiler merged two barriers on
-//! the two lengths into one and computed the verdict of empty strings in advance, on a path that a
-//! skipped comparison reached.
+//! The simulation of the compiled code (`leakage`, `tests/leakage.rs`), on the Cortex-M0, M3, M4
+//! and M33 and on RV32, injects every single fault of its models into each function: skips of one
+//! to three instructions in a row, a flip of each bit of each register, load and store of each
+//! instruction, its results reset to zero and set to all ones, and a flip of each bit of each
+//! instruction as it is fetched, about 28,000 faults in a comparison of unequal 16-byte strings.
+//! No fault on data makes [`eq_slices`] or [`Verdict::and`] pass, or makes the output of
+//! [`release`] depend on the secret, on any of them, while the plain comparison of
+//! [`ct`](crate::ct) passes under 328 of its 7,688 on the Cortex-M0. A flipped bit of an
+//! instruction can turn it into a branch, which skips any part of a function, or into a store
+//! that rewrites an input, and compiled code cannot rule that out: on Thumb-2 one or two of the
+//! 28,020 such faults make [`eq_slices`] pass, and docs/testing.md lists each. Faults in the
+//! caller's moves of the arguments can make the comparison pass too, by making both lengths zero
+//! or both pointers equal, which is the limit above.
 
 use crate::barrier;
 use crate::ct::Mask;
@@ -91,24 +99,188 @@ fn part(i: usize, passed: Mask) -> u32 {
     barrier::opaque_u32(passed.select(PASSED[i], PASSED[i] ^ FAILED[i]))
 }
 
+/// What the second comparison of a code with the pass code adds to both: the second comparison
+/// is of `code ^ OTHER` with `PASS ^ OTHER`, a computation of its own.
+const OTHER: u32 = 0x5f37_59df;
+
+/// Two copies of a code in registers of their own, the first through a barrier and the second
+/// loaded from memory, so that a fault on the register of one reaches one comparison only.
+#[inline(always)]
+fn copies(code: u32) -> (u32, u32) {
+    let first = barrier::opaque_u32(code);
+    // SAFETY: a read of a local variable.
+    let second = barrier::opaque_u32(unsafe { core::ptr::read_volatile(&code) });
+    (first, second)
+}
+
+/// The two comparisons of a code with the pass code, made apart.
+#[inline(always)]
+fn comparisons(code: u32) -> (Mask, Mask) {
+    let (first, second) = copies(code);
+    (
+        Mask::eq(first, barrier::opaque_u32(Verdict::PASS)),
+        Mask::eq(
+            barrier::opaque_u32(second ^ OTHER),
+            barrier::opaque_u32(Verdict::PASS ^ OTHER),
+        ),
+    )
+}
+
+impl Verdict {
+    /// Whether both checks passed: [`Verdict::PASS`] if both did, a failure otherwise, which a
+    /// single fault in this function does not turn into a pass.
+    ///
+    /// Each verdict gives two parts of the code, from two comparisons with the pass code made
+    /// apart, so that a fault that fixes one comparison of a failed verdict leaves the other, whose
+    /// part keeps the code at least 12 bits from the pass code. A failed verdict stays failed
+    /// whatever it is combined with, and two failures do not cancel out, as they would if the
+    /// codes were combined by XOR.
+    ///
+    /// ```
+    /// use side_channel_toolkit::fault;
+    ///
+    /// let tag = [7u8; 16];
+    /// let both = fault::eq_slices(&tag, &[7u8; 16]).and(fault::eq_slices(&[1, 2], &[1, 2]));
+    /// assert!(both.passed());
+    /// assert!(!fault::eq_slices(&tag, &[8u8; 16]).and(both).passed());
+    /// ```
+    #[must_use]
+    pub fn and(self, other: Verdict) -> Verdict {
+        let (a1, a2) = comparisons(self.0);
+        let (b1, b2) = comparisons(other.0);
+        let code = part(0, a1) ^ part(1, a2) ^ part(2, b1) ^ part(3, b2);
+        Verdict(barrier::opaque_u32(code))
+    }
+}
+
+/// All ones if `code` is the pass code and zero otherwise, from a comparison of its own: by
+/// arithmetic on the difference with the pass code, both salted with `salt`, so that two masks
+/// share no constant and no register, as two selections between the same two constants would.
+/// Each step goes through a barrier and takes only immediates: the compiler recognizes the
+/// arithmetic of a test for zero and turns it into such a selection, and it keeps a constant
+/// such as -1 in one register for all the masks.
+#[inline(always)]
+fn pass_mask(code: u32, salt: u32) -> u32 {
+    let difference = barrier::opaque_u32(code ^ salt) ^ barrier::opaque_u32(Verdict::PASS ^ salt);
+    let negated = barrier::opaque_u32(difference.wrapping_neg());
+    // The top bit is set unless the difference is zero, and the arithmetic shift spreads it.
+    let spread = barrier::opaque_u32(difference | negated);
+    let failed = barrier::opaque_u32(((spread as i32) >> 31) as u32);
+    barrier::opaque_u32(!failed)
+}
+
+/// Copies `secret` to `out` if `verdict` passed, and writes zeros to `out` if it failed: what acts
+/// on a check, such as the release of a signature only after its verification, or of decrypted
+/// data only after the check of its tag.
+///
+/// Every byte goes through four masks, all ones only for the pass code, each from a comparison of
+/// its own copy of the code. A single fault in this function can spoil one mask, drop the AND
+/// with one and overwrite the register of another, as an instruction turned into another one by
+/// a flipped bit can, or skip up to three instructions in a row, three ANDs, and a mask is left
+/// that clears the byte: nothing of the secret reaches `out` when the verdict failed. The bytes of
+/// the secret pass one at a time through a register, as they must to be copied, and the
+/// simulation (`tests/leakage.rs`) checks that no single fault of its models makes `out` depend on
+/// the secret when the verdict failed. What it does not do: guard the pointers. A fault in the
+/// caller that points `secret` at other data, or `out` elsewhere, is beyond it, as are faults on
+/// the code that computed the verdict.
+///
+/// ```
+/// use side_channel_toolkit::fault;
+///
+/// let signature = [9u8; 32];
+/// let mut out = [0u8; 32];
+/// fault::release(fault::eq_slices(&[1, 2], &[1, 2]), &signature, &mut out);
+/// assert_eq!(out, signature);
+/// fault::release(fault::eq_slices(&[1, 2], &[1, 3]), &signature, &mut out);
+/// assert_eq!(out, [0; 32]);
+/// ```
+///
+/// # Panics
+///
+/// If `secret` and `out` differ in length.
+pub fn release(verdict: Verdict, secret: &[u8], out: &mut [u8]) {
+    assert_eq!(
+        secret.len(),
+        out.len(),
+        "fault::release: the secret and the output differ in length"
+    );
+    let (first, second) = copies(verdict.0);
+    // SAFETY: reads of a local variable.
+    let (third, fourth) = unsafe {
+        (
+            barrier::opaque_u32(core::ptr::read_volatile(&verdict.0)),
+            barrier::opaque_u32(core::ptr::read_volatile(&verdict.0)),
+        )
+    };
+    let m1 = pass_mask(first, 0x3c96_5a0f);
+    let m2 = pass_mask(second, 0xa50f_c369);
+    let m3 = pass_mask(third, 0x0ff0_96c3);
+    let m4 = pass_mask(fourth, 0x6c3a_e55a);
+    for (o, &s) in out.iter_mut().zip(secret) {
+        let x = barrier::opaque_u32(u32::from(s) & m1);
+        let x = barrier::opaque_u32(x & m2);
+        let x = barrier::opaque_u32(x & m3);
+        *o = barrier::opaque_u32(x & m4) as u8;
+    }
+}
+
+/// A copy of a word that the compiler can tie neither to the word nor to another copy: it goes
+/// through a barrier whose input differs for each `salt`, and the compiler merges two barriers
+/// only when their inputs are the same.
+#[inline(always)]
+fn copy(x: usize, salt: usize) -> usize {
+    barrier::opaque(x ^ salt) ^ salt
+}
+
+/// The salts of the copies of the operands of [`eq_slices`], one for each copy.
+const SALTS: [usize; 8] = [
+    0x5a5a_c3c3,
+    0xa5a5_3c3c,
+    0x0ff0_6996,
+    0xf00f_9669,
+    0x3c3c_a5a5,
+    0xc3c3_5a5a,
+    0x6996_0ff0,
+    0x9669_f00f,
+];
+
 /// Whether `a` and `b` are equal, as a [`Verdict`] that a single fault cannot turn into a pass. The
 /// lengths are public, and unequal lengths fail at once.
 pub fn eq_slices(a: &[u8], b: &[u8]) -> Verdict {
-    if a.len() != b.len() {
+    // The test of the lengths goes through a barrier, so that the compiler does not learn that
+    // they are equal, which would let it merge them into one register below.
+    if barrier::opaque(a.len() ^ b.len()) != 0 {
         return Verdict(!Verdict::PASS);
     }
-    // Each check gets the length through a barrier of its own, so that the compiler cannot
-    // specialize the code for a length, such as a path for empty strings whose verdict it knows
-    // in advance, which a fault on a branch could reach.
-    let (n1, n2) = (barrier::opaque(a.len()), barrier::opaque(b.len()));
+    // Each check has copies of its own of both pointers and both lengths, so that a fault on a
+    // copy, on its register or on its slot on the stack reaches one check only. Each length
+    // also goes through a barrier so that the compiler cannot specialize the code for a length,
+    // such as a path for empty strings whose verdict it knows in advance, which a fault on a
+    // branch could reach.
+    let pointer = |s: &[u8], salt: usize| s.as_ptr().map_addr(|p| copy(p, salt));
+    let (a1, b1) = (pointer(a, SALTS[0]), pointer(b, SALTS[1]));
+    let (n1, m1) = (copy(a.len(), SALTS[2]), copy(b.len(), SALTS[3]));
+    let (a2, b2) = (pointer(a, SALTS[4]), pointer(b, SALTS[5]));
+    let (n2, m2) = (copy(b.len(), SALTS[6]), copy(a.len(), SALTS[7]));
     // First check: the OR of the differences, zero if equal.
     let mut differ = 0u32;
     let mut first = 0usize;
     for i in 0..n1 {
-        // SAFETY: `i` is below `n1`, the common length, and the reads are of bytes.
-        let (x, y) = unsafe { (*a.as_ptr().add(i), *b.as_ptr().add(i)) };
+        // SAFETY: `i` is below `n1`, the length of both, and the reads are of bytes.
+        let (x, y) = unsafe { (*a1.add(i), *b1.add(i)) };
         differ = barrier::opaque_u32(differ | (u32::from(x) ^ u32::from(y)));
         first = barrier::opaque(first + 1);
+    }
+    // The first check gives its parts of the code at once, the count of the loop against a copy
+    // of the length of the other string, so that a loop cut short by a fault fails. They wait in
+    // memory: volatile writes, which the compiler may not move past the volatile loads of the
+    // second check, so that no value of the first check is in a register while the second runs,
+    // where one faulted instruction could reach both.
+    let mut parts = [0u32; 2];
+    // SAFETY: writes to a local array.
+    unsafe {
+        core::ptr::write_volatile(&mut parts[0], part(0, Mask::eq(differ, 0)));
+        core::ptr::write_volatile(&mut parts[1], part(2, Mask::eq(first, m1)));
     }
     // Second check, with loads of its own, so that one faulted load reaches one check only: the
     // AND of the agreements, 0xff if equal.
@@ -116,21 +288,18 @@ pub fn eq_slices(a: &[u8], b: &[u8]) -> Verdict {
     let mut second = 0usize;
     for i in 0..n2 {
         // SAFETY: as above, with `n2`.
-        let (x, y) = unsafe {
-            (
-                a.as_ptr().add(i).read_volatile(),
-                b.as_ptr().add(i).read_volatile(),
-            )
-        };
+        let (x, y) = unsafe { (a2.add(i).read_volatile(), b2.add(i).read_volatile()) };
         agree = barrier::opaque_u32(agree & (!(u32::from(x) ^ u32::from(y)) & 0xff));
         second = barrier::opaque(second + 1);
     }
-    // Each check gives its part of the code, the count of each loop against the length of the
-    // other, through yet another barrier, so that a loop cut short by a fault fails.
-    let code = part(0, Mask::eq(differ, 0))
-        ^ part(1, Mask::eq(agree, 0xff))
-        ^ part(2, Mask::eq(first, barrier::opaque(b.len())))
-        ^ part(3, Mask::eq(second, barrier::opaque(a.len())));
+    // SAFETY: reads of the local array.
+    let (p0, p2) = unsafe {
+        (
+            core::ptr::read_volatile(&parts[0]),
+            core::ptr::read_volatile(&parts[1]),
+        )
+    };
+    let code = p0 ^ part(1, Mask::eq(agree, 0xff)) ^ p2 ^ part(3, Mask::eq(second, m2));
     Verdict(barrier::opaque_u32(code))
 }
 
@@ -157,6 +326,27 @@ mod tests {
                 "failures {set:#06b} change {} bits",
                 change.count_ones()
             );
+        }
+    }
+
+    /// A fault on the XOR of the parts can leave some out: no XOR of some of the parts, with any
+    /// set of failed checks, gives the pass code, and every one is at least 10 bits from it.
+    #[test]
+    fn some_parts_stay_far_from_the_pass_code() {
+        for failed in 0u32..16 {
+            for set in 1u32..16 {
+                if failed == 0 && set == 15 {
+                    continue;
+                }
+                let code = (0..4).filter(|i| set & (1 << i) != 0).fold(0, |acc, i| {
+                    acc ^ PASSED[i] ^ if failed & (1 << i) != 0 { FAILED[i] } else { 0 }
+                });
+                let distance = (code ^ Verdict::PASS).count_ones();
+                assert!(
+                    distance >= 10,
+                    "parts {set:#06b}, failed {failed:#06b}: {distance} bits"
+                );
+            }
         }
     }
 
