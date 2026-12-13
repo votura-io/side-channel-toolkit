@@ -1576,7 +1576,7 @@ fn step(
         match calls.follow(target, entry) {
             Some(summary) => {
                 returns_secret = summary.returns_secret;
-                inherited.extend(summary.findings.iter().cloned());
+                inherited.extend(summary.findings.values().cloned());
             }
             None => found.push(Kind::Call),
         }
@@ -1687,7 +1687,7 @@ impl<'r, 'a> Calls<'r, 'a> {
             let rv64 = self.rv64;
             let mut summary = analyze(callee.code, callee.address, rv64, self, &key.1);
             self.active.pop();
-            for f in &mut summary.findings {
+            for f in summary.findings.values_mut() {
                 f.instruction = format!("{} (in {})", f.instruction, super::demangle(callee.name));
             }
             self.done.insert(key.clone(), summary);
@@ -1803,13 +1803,9 @@ pub(super) fn analyze(
         let (next, kinds, inherited) = advance(offset, st);
         let instruction = inst.map(|i| i.text).unwrap_or_default();
         for kind in kinds {
-            summary.findings.push(Finding {
-                address: pc,
-                instruction: instruction.clone(),
-                kind,
-            });
+            summary.add(pc, kind, || instruction.clone());
         }
-        summary.findings.extend(inherited);
+        summary.inherit(inherited);
         next
     });
     summary

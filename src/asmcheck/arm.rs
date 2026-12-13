@@ -911,7 +911,7 @@ fn step(
         match calls.follow(target, callee_thumb, entry) {
             Some(summary) => {
                 returns_secret = summary.returns_secret;
-                inherited.extend(summary.findings.iter().cloned());
+                inherited.extend(summary.findings.values().cloned());
             }
             None => found.push(Kind::Call),
         }
@@ -1482,7 +1482,7 @@ impl<'r, 'a> Calls<'r, 'a> {
             self.active.push(target);
             let mut summary = analyze(callee.code, callee.address, thumb, self, &key.2);
             self.active.pop();
-            for f in &mut summary.findings {
+            for f in summary.findings.values_mut() {
                 f.instruction = format!("{} (in {})", f.instruction, super::demangle(callee.name));
             }
             self.done.insert(key.clone(), summary);
@@ -1998,13 +1998,9 @@ pub(super) fn analyze(
             };
             if let Some(summary) = report {
                 for kind in kinds {
-                    summary.findings.push(Finding {
-                        address: pc,
-                        instruction: text.clone(),
-                        kind,
-                    });
+                    summary.add(pc, kind, || text.clone());
                 }
-                summary.findings.extend(inherited);
+                summary.inherit(inherited);
             }
             successors.retain(|&s| s < n);
             match (successors.as_slice(), &narrowing) {

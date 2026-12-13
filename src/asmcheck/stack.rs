@@ -2,7 +2,10 @@
 //! secret, which registers and spilled words hold an address on the stack, and where it points.
 //!
 //! Offsets count from the stack pointer at entry. The frame of the function lies below 0, the
-//! caller's frame and the arguments that it passed on the stack above.
+//! caller's frame and the arguments that it passed on the stack above. A function that aligns its
+//! stack pointer down to a multiple of a power of two moves it by an amount that the analysis does
+//! not know, less than that power: the offsets then count from the aligned stack pointer as if it
+//! had not moved, and what the analysis knew of the stack before may lie that much higher.
 //!
 //! An address on the stack is known exactly, as one of a few exact places (an address plus an
 //! index whose values the analysis knows), or from below: one stepped up in a loop by a constant
@@ -97,6 +100,20 @@ impl Place {
             },
             Place::From(k) => Place::From(k + d),
             Place::Anywhere => Place::Anywhere,
+        }
+    }
+
+    /// The place up to `by` bytes further, by an amount that the analysis does not know. A place
+    /// known from below stays so.
+    pub(super) fn spread(self, by: i64) -> Place {
+        match self.offsets() {
+            Some(offsets) => Place::of(
+                offsets
+                    .into_iter()
+                    .flat_map(|o| (0..=by).map(move |d| o + d)),
+            )
+            .unwrap_or(Place::Anywhere),
+            None => self,
         }
     }
 
@@ -320,6 +337,9 @@ pub(super) struct Stack {
     incoming_secret: bool,
     /// Where those bytes start: 0, or 8 on x86-64, past the return address.
     incoming_from: i64,
+    /// How far above 0 the stack pointer at entry may lie, once the function aligned its stack
+    /// pointer: the frame ends between 0 and this.
+    top: i64,
 }
 
 impl Stack {
@@ -360,7 +380,7 @@ impl Stack {
         // registers.
         let (t_lo, t_hi) = match (self.secret_all, self.secret_from) {
             (true, _) => (i64::MIN, i64::MAX),
-            (false, Some(f)) => (f, 0),
+            (false, Some(f)) => (f, self.top),
             (false, None) => return false,
         };
         let (a, b) = (lo.max(t_lo), hi.min(t_hi));
@@ -370,7 +390,7 @@ impl Stack {
     /// Whether some byte from offset `k` up, within the frame if `k` lies in it, may hold a
     /// secret.
     fn secret_from_up(&self, k: i64) -> bool {
-        let top = if k < 0 { 0 } else { i64::MAX };
+        let top = if k < 0 { self.top } else { i64::MAX };
         self.secret_all
             || self.secret.intersects(k, top)
             || (k < 0 && self.secret_from.is_some())
@@ -546,34 +566,35 @@ impl Stack {
     /// write through them, through the addresses spilled to the stack, which it may find among its
     /// arguments on the stack, and through any address that escaped.
     pub(super) fn call(&mut self, passed: &[Place], word: i64) {
-        let mut reach: Vec<Place> = passed.to_vec();
-        reach.extend(self.pointers.values().copied());
-        if self.escaped {
-            reach.push(Place::Anywhere);
+        let reach: Vec<Option<i64>> = passed
+            .iter()
+            .chain(self.pointers.values())
+            .copied()
+            .chain(self.escaped.then_some(Place::Anywhere))
+            .map(Place::lowest)
+            .collect();
+        if reach.is_empty() {
+            return;
         }
-        let reaches = !reach.is_empty();
-        for p in reach {
-            match p.lowest() {
-                Some(k) => {
-                    self.taint(k);
-                    for (&slot, q) in self.pointers.iter_mut() {
-                        if slot + word > k {
-                            *q = Place::Anywhere;
-                        }
-                    }
-                }
-                None => {
-                    self.secret_all = true;
-                    for q in self.pointers.values_mut() {
-                        *q = Place::Anywhere;
-                    }
-                }
+        for &k in &reach {
+            match k {
+                Some(k) => self.taint(k),
+                None => self.secret_all = true,
             }
         }
-        if reaches {
-            // The callee may leave an address that it got where the caller loads it from later.
-            self.escaped = true;
+        // The words that a write through one of the places reaches, all at once: from the lowest
+        // up, or every word if one place may be anywhere.
+        let lowest = reach
+            .into_iter()
+            .reduce(|a, b| a.zip(b).map(|(a, b)| a.min(b)))
+            .flatten();
+        for (&slot, q) in self.pointers.iter_mut() {
+            if lowest.is_none_or(|k| slot + word > k) {
+                *q = Place::Anywhere;
+            }
         }
+        // The callee may leave an address that it got where the caller loads it from later.
+        self.escaped = true;
     }
 
     /// Joins the stack of another path into this one.
@@ -589,6 +610,31 @@ impl Stack {
         join_places(&mut self.pointers, &other.pointers);
         self.escaped |= other.escaped;
         self.incoming_secret |= other.incoming_secret;
+        self.top = self.top.max(other.top);
+    }
+
+    /// The stack after the function aligns its stack pointer down by up to `by` bytes, an amount
+    /// that the analysis does not know. Offsets count from the aligned stack pointer as if it had
+    /// not moved, so that the words the function addresses from it stay apart, and what the
+    /// analysis knew of the stack before may lie up to `by` bytes higher: a secret byte reaches
+    /// `by` bytes further up, a saved word stays saved if it does wherever it lies, and the
+    /// addresses spilled before go where the analysis does not follow them.
+    pub(super) fn realign(&mut self, by: i64) {
+        let mut secret = Bytes::default();
+        for (&lo, &hi) in &self.secret.0 {
+            secret.insert(lo, hi + by);
+        }
+        self.secret = secret;
+        let mut saved = Bytes::default();
+        for (&lo, &hi) in &self.saved.0 {
+            saved.insert(lo + by, hi);
+        }
+        self.saved = saved;
+        if !self.pointers.is_empty() {
+            self.pointers.clear();
+            self.escaped = true;
+        }
+        self.top += by;
     }
 }
 
@@ -752,5 +798,81 @@ mod tests {
         let mut st = Stack::entry(false, 0);
         st.call(&[], 8);
         assert!(!st.any_secret(), "a call that gets no address on the stack");
+        // Each spilled address lets the callee write from its place up, over the words that
+        // hold the others, and an address above the frame lets it write everywhere.
+        let mut st = Stack::entry(false, 0);
+        st.store(
+            Some(Place::At(-40)),
+            8,
+            false,
+            Some(Place::At(-16)),
+            8,
+            false,
+            false,
+        );
+        st.store(
+            Some(Place::At(-8)),
+            8,
+            false,
+            Some(Place::At(-48)),
+            8,
+            false,
+            false,
+        );
+        st.call(&[], 8);
+        assert!(st.secret_at(-48, 8) && !st.secret_at(-56, 8));
+        for slot in [-40, -8] {
+            assert_eq!(
+                st.load(Some(Place::At(slot)), 8, 8, false).1,
+                Some(Place::Anywhere)
+            );
+        }
+        st.call(&[Place::At(16)], 8);
+        assert!(st.secret_at(-56, 8));
+    }
+
+    #[test]
+    fn a_realigned_stack_moves_what_it_knew_up() {
+        assert_eq!(
+            Place::At(-8).spread(31),
+            Place::Range {
+                lo: -8,
+                hi: 23,
+                step: 1
+            }
+        );
+        assert_eq!(Place::From(-16).spread(31), Place::From(-16));
+        assert_eq!(Place::At(0).spread(127), Place::From(0), "too many places");
+        // A secret word may lie up to 31 bytes higher, and nowhere lower.
+        let mut st = Stack::entry(false, 8);
+        st.store(Some(Place::At(-16)), 8, true, None, 8, false, false);
+        st.store(Some(Place::At(-48)), 32, false, None, 8, true, false);
+        st.store(
+            Some(Place::At(-88)),
+            8,
+            false,
+            Some(Place::At(-8)),
+            8,
+            false,
+            false,
+        );
+        st.realign(31);
+        assert!(st.secret_at(-16, 8) && st.secret_at(15, 8));
+        assert!(!st.secret_at(23, 8) && !st.secret_at(-24, 8));
+        // A store through an address known from below reaches the saved words that may have
+        // moved, but not a byte saved wherever it lies.
+        st.store(Some(Place::From(-64)), 4, true, None, 8, false, false);
+        assert!(st.secret_at(-20, 4) && !st.secret_at(-17, 1));
+        // The address spilled before goes where the analysis does not follow it.
+        assert_eq!(
+            st.load(Some(Place::At(-88)), 8, 8, false).1,
+            Some(Place::Anywhere)
+        );
+        // The frame may now reach up to 31: a store from below reaches that far, and no further.
+        let mut st = Stack::entry(false, 8);
+        st.store(Some(Place::From(-80)), 4, true, None, 8, false, false);
+        assert!(!st.secret_at(0, 4));
+        st.realign(31);
+        assert!(st.secret_at(24, 4) && !st.secret_at(31, 4));
     }
 }

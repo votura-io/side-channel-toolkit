@@ -73,12 +73,14 @@
 //!   compared changes, and on AArch64 also in their copies made by `mov`. It keeps the passes of a
 //!   loop apart, up to 1,024 states at the head of a block, by their exact addresses on the stack
 //!   and the values of their counters, then by their addresses alone, so that an address stepped
-//!   with a counter stays exact, and two exact
-//!   addresses compare as their offsets do, so that a loop that steps a pointer to the end of its
-//!   array stops there. With more than 16,384 states in a function, every head keeps one. An
-//!   address plus an index of unknown value may point anywhere on the stack: a secret stored there
-//!   makes the whole stack secret, a cause of false findings in loops over arrays on the stack that
-//!   it cannot bound. A call that gets an address on the stack may write from there up.
+//!   with a counter stays exact, and two exact addresses compare as their offsets do, so that a
+//!   loop that steps a pointer to the end of its array stops there. With more than 16,384 states
+//!   in a function, every head keeps one. An address plus an index of unknown value may point
+//!   anywhere on the stack: a secret stored there makes the whole stack secret, a cause of false
+//!   findings in loops over arrays on the stack that it cannot bound. A call that gets an address
+//!   on the stack may write from there up. On x86-64 a function that aligns its stack pointer
+//!   down, as `and rsp, -32` does, keeps the words that it addresses from it apart, and what the
+//!   checker knew of the stack before may lie up to 31 bytes higher.
 //! - It assumes that a function writes no stack object out of its bounds: no store through a
 //!   computed address reaches the words where the function saved a register that it restores, its
 //!   return address among them.
@@ -195,8 +197,31 @@ struct Callee<'a> {
 /// What a function reveals, with the functions that it calls, and whether it may return a secret.
 #[derive(Clone, Default)]
 struct Summary {
-    findings: Vec<Finding>,
+    /// The findings by address and kind, one of each however many states of the analysis reach
+    /// the instruction and however many paths of calls lead to it: the first that it meets.
+    findings: BTreeMap<(u64, Kind), Finding>,
     returns_secret: bool,
+}
+
+impl Summary {
+    /// Adds a finding of `kind` at `address`, with the instruction that `text` gives, unless the
+    /// summary has one.
+    fn add(&mut self, address: u64, kind: Kind, text: impl FnOnce() -> String) {
+        self.findings
+            .entry((address, kind))
+            .or_insert_with(|| Finding {
+                address,
+                instruction: text(),
+                kind,
+            });
+    }
+
+    /// Adds the findings of a callee that the summary does not have.
+    fn inherit(&mut self, findings: Vec<Finding>) {
+        for f in findings {
+            self.findings.entry((f.address, f.kind)).or_insert(f);
+        }
+    }
 }
 
 /// A function of the compiler's runtime that an object file calls without its code, which the
@@ -338,7 +363,7 @@ fn check_with<'a>(
     pointer: &dyn Fn(u64) -> Option<u64>,
     helper: &Helpers<'_>,
 ) -> Vec<Finding> {
-    let mut findings = match arch {
+    let findings = match arch {
         Arch::X86_64 => {
             x86_64::analyze(
                 code,
@@ -379,9 +404,7 @@ fn check_with<'a>(
             .findings
         }
     };
-    findings.sort_by_key(|f| (f.address, f.kind));
-    findings.dedup();
-    findings
+    findings.into_values().collect()
 }
 
 /// Checks the functions of an object file, an executable or a library whose symbol or demangled
@@ -574,4 +597,47 @@ pub fn check_object(
     }
     functions.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(functions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_summary_has_one_finding_of_a_kind_at_an_address() {
+        // Every state of the analysis that reaches an instruction finds it again, and so does
+        // every path of calls that leads to it: the first finding stays.
+        let mut summary = Summary::default();
+        summary.add(0x10, Kind::Address, || "mov rax,[rcx]".into());
+        summary.add(0x10, Kind::Address, || unreachable!("formatted again"));
+        summary.inherit(Vec::from([
+            Finding {
+                address: 0x10,
+                instruction: "mov rax,[rcx] (in g)".into(),
+                kind: Kind::Address,
+            },
+            Finding {
+                address: 0x20,
+                instruction: "jne 0x30 (in g)".into(),
+                kind: Kind::Branch,
+            },
+        ]));
+        summary.inherit(Vec::from([Finding {
+            address: 0x20,
+            instruction: "jne 0x30 (in g) (in h)".into(),
+            kind: Kind::Branch,
+        }]));
+        let findings: Vec<(u64, String)> = summary
+            .findings
+            .into_values()
+            .map(|f| (f.address, f.instruction))
+            .collect();
+        assert_eq!(
+            findings,
+            [
+                (0x10, "mov rax,[rcx]".into()),
+                (0x20, "jne 0x30 (in g)".into())
+            ]
+        );
+    }
 }

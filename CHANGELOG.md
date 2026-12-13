@@ -90,6 +90,20 @@ countermeasures to faults, and the masking gains the assembly that RV32 needed.
   value made the whole frame secret, including the saved pointer to the output. The zero register
   now holds 0 in every operand, and a branch also narrows the registers that `mov` copied from the
   one it compares, or into it, while neither changes, at the width of the copy.
+- `asmcheck` reported false findings on x86-64 in functions that align their stack pointer, as
+  LLVM compiles one that spills 32-byte vectors: `and rsp, -32` after the pushes of the prologue,
+  72 and 73 findings in two of voleith's probes for macOS with AVX2. The checker lost the stack
+  pointer there, and every load from the stack after it counted as secret, including that of the
+  pointer to the output that the function had spilled. The offsets now count from the aligned
+  stack pointer, and what the checker knew of the stack before may lie up to 31 bytes higher.
+- `asmcheck` kept a finding once for each state of the analysis that reached its instruction, and
+  the findings of a callee once for each call and each state there, so that they multiplied up the
+  calls: one of voleith's probes built with the run-time detection of x86-64 features had
+  1,107,218 findings with 0.1.10, and with 0.1.11, whose loops run pass by pass, the check of
+  another grew past 1.5 GB of memory within a second. A function now has one finding of a kind at
+  an address, with the first path of calls that leads to it, and the whole file takes 0.7 GB, with
+  the verdicts of 0.1.10. A call also marks what the callee may write in one pass over the
+  addresses spilled to the stack, not in one for each of them.
 
 ## [0.1.11] - 2026-12-13
 

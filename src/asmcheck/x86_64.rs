@@ -234,6 +234,19 @@ impl State {
         }
     }
 
+    /// The state after the function aligns its stack pointer down by up to `by` bytes, an amount
+    /// that it does not know: the offsets count from the aligned stack pointer as if it had not
+    /// moved, and the addresses on the stack that registers hold may point up to `by` bytes
+    /// higher. The values of the words spilled before are no longer known by their offset. The
+    /// `and` that aligns it sets the flags, so that they hold no comparison of a word.
+    fn realign(&mut self, by: i64) {
+        for p in self.places.values_mut() {
+            *p = p.spread(by);
+        }
+        self.stack.realign(by);
+        self.slot_values.clear();
+    }
+
     /// What the state knows exactly, by which the analysis keeps states apart: the stack pointer,
     /// the registers and spilled words of one value, and the addresses at an exact place.
     fn key(&self) -> Key {
@@ -507,7 +520,7 @@ fn step(
         match calls.follow(target, entry) {
             Some(summary) => {
                 returns_secret = summary.returns_secret;
-                inherited.extend(summary.findings.iter().cloned());
+                inherited.extend(summary.findings.values().cloned());
             }
             None => found.push(Kind::Call),
         }
@@ -742,6 +755,18 @@ fn step(
                 Some(Place::At(s)) => Some(s + 8),
                 _ => None,
             };
+        }
+        // `and rsp, -32`: the stack pointer aligned down by up to 31 bytes, an amount that the
+        // analysis does not know. The offsets count from it from then on, as if it had not moved.
+        Mnemonic::And if op0 == Register::RSP => {
+            let by = immediate(1)
+                .and_then(i64::checked_neg)
+                .filter(|&a| a > 0 && a.count_ones() == 1)
+                .map(|a| a - 1);
+            match (st.rsp, by) {
+                (Some(_), Some(by)) => st.realign(by),
+                _ => st.rsp = None,
+            }
         }
         Mnemonic::Sub | Mnemonic::Add if op0 == Register::RSP => {
             st.rsp = match (st.rsp, immediate(1)) {
@@ -1223,7 +1248,7 @@ impl<'r, 'a> Calls<'r, 'a> {
             self.active.push(target);
             let mut summary = analyze(callee.code, callee.address, self, &key.1);
             self.active.pop();
-            for f in &mut summary.findings {
+            for f in summary.findings.values_mut() {
                 f.instruction =
                     std::format!("{} (in {})", f.instruction, super::demangle(callee.name));
             }
@@ -1320,15 +1345,13 @@ pub(super) fn analyze(
         }
         let (next, kinds, inherited) = advance(i, st);
         for kind in kinds {
-            let mut instruction = String::new();
-            formatter.format(x, &mut instruction);
-            summary.findings.push(Finding {
-                address: x.ip(),
-                instruction,
-                kind,
+            summary.add(x.ip(), kind, || {
+                let mut instruction = String::new();
+                formatter.format(x, &mut instruction);
+                instruction
             });
         }
-        summary.findings.extend(inherited);
+        summary.inherit(inherited);
         next
     });
     summary
