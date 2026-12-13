@@ -4,6 +4,7 @@
 //! address a few exact places on the stack, where an index of unknown value could point anywhere.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::vec::Vec;
 
 /// The values that a register or a word may hold.
 pub(super) type Values = BTreeSet<i64>;
@@ -63,6 +64,58 @@ pub(super) fn sign_extend(v: i64, size: usize) -> i64 {
         4 => i64::from(v as i32),
         _ => v,
     }
+}
+
+/// The registers that hold a copy of another register, while neither changed: each with the
+/// register that it copied and the size of the copy, so that it holds `truncate(source, size)`.
+pub(super) type Moves = BTreeMap<u16, (u16, usize)>;
+
+/// Narrows along `moves` after a branch narrowed the values of `loc`: a copy of `loc` keeps the
+/// values of `loc` as the size of the copy holds them, the register that `loc` copied keeps the
+/// values whose copy `loc` may hold, and so on from each register narrowed. The registers
+/// narrowed, `loc` first, or `None` if one is left with no value, which only a path that the code
+/// never takes can do.
+pub(super) fn narrow_moves(
+    values: &mut BTreeMap<u16, Values>,
+    moves: &Moves,
+    loc: u16,
+) -> Option<Vec<u16>> {
+    let mut narrowed = Vec::from([loc]);
+    let mut next = 0;
+    while let Some(&r) = narrowed.get(next) {
+        next += 1;
+        let Some(held) = values.get(&r).cloned() else {
+            continue;
+        };
+        for (&copy, &(source, size)) in moves {
+            let (other, kept): (u16, Values) = if source == r && !narrowed.contains(&copy) {
+                let image: Values = held.iter().map(|&x| truncate(x, size)).collect();
+                let kept = match values.get(&copy) {
+                    Some(old) => old.intersection(&image).copied().collect(),
+                    None => image,
+                };
+                (copy, kept)
+            } else if copy == r && !narrowed.contains(&source) {
+                let Some(old) = values.get(&source) else {
+                    continue;
+                };
+                let kept = old
+                    .iter()
+                    .copied()
+                    .filter(|&x| held.contains(&truncate(x, size)))
+                    .collect();
+                (source, kept)
+            } else {
+                continue;
+            };
+            if kept.is_empty() {
+                return None;
+            }
+            values.insert(other, kept);
+            narrowed.push(other);
+        }
+    }
+    Some(narrowed)
 }
 
 /// The condition of a conditional branch on a comparison of a value `a` with `b`.
@@ -232,6 +285,47 @@ mod tests {
             ..Comparison::with(0u16, 1, 1)
         };
         assert_eq!(test.narrow(&flag, Cond::Eq, true), None);
+    }
+
+    #[test]
+    fn a_branch_narrows_the_copies_of_a_register() {
+        let set = |v: &[i64]| -> Values { v.iter().copied().collect() };
+        // `mov x16, x12` after a branch left the counter x12 below 16: the copy too.
+        let mut values = BTreeMap::from([(12, set(&[1, 2, 15])), (16, set(&[1, 2, 15, 16]))]);
+        let moves = Moves::from([(16, (12, 8))]);
+        assert_eq!(
+            narrow_moves(&mut values, &moves, 12),
+            Some(Vec::from([12, 16]))
+        );
+        assert_eq!(values[&16], set(&[1, 2, 15]));
+        // `mov w16, w12` of a register with high bits: the copy holds the low 32 bits, which
+        // equal values alone would leave out.
+        let high = 0x1_0000_0005;
+        let mut values = BTreeMap::from([(12, set(&[high])), (16, set(&[5, 7]))]);
+        let moves = Moves::from([(16, (12, 4))]);
+        assert_eq!(
+            narrow_moves(&mut values, &moves, 12),
+            Some(Vec::from([12, 16]))
+        );
+        assert_eq!(values[&16], set(&[5]));
+        // A branch on the copy narrows the register copied, to the values whose low 32 bits the
+        // copy may hold, and that register's other copy in turn.
+        let mut values = BTreeMap::from([
+            (12, set(&[5, high, 9])),
+            (16, set(&[5])),
+            (17, set(&[5, 9])),
+        ]);
+        let moves = Moves::from([(16, (12, 4)), (17, (12, 8))]);
+        assert_eq!(
+            narrow_moves(&mut values, &moves, 16),
+            Some(Vec::from([16, 12, 17]))
+        );
+        assert_eq!(values[&12], set(&[5, high]));
+        assert_eq!(values[&17], set(&[5]));
+        // A copy left with no value: a path that the code never takes.
+        let mut values = BTreeMap::from([(12, set(&[16])), (16, set(&[15]))]);
+        let moves = Moves::from([(16, (12, 8))]);
+        assert_eq!(narrow_moves(&mut values, &moves, 12), None);
     }
 
     #[test]

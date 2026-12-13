@@ -18,7 +18,9 @@ use yaxpeax_arm::armv8::a64::{
 
 use super::blocks::{Analysis, Key, Next};
 use super::stack::{Place, Stack, join_places};
-use super::values::{self, Comparison, Cond, Values, join_value_maps, sign_extend, truncate};
+use super::values::{
+    self, Comparison, Cond, Moves, Values, join_value_maps, sign_extend, truncate,
+};
 use super::{Callee, Finding, Helper, Helpers, Kind, Summary};
 
 /// The registers that carry arguments in the AAPCS64, those that carry results, and those that a
@@ -72,6 +74,9 @@ struct State {
     /// The registers that hold the word that they were loaded from, by its offset, while neither
     /// changed: a branch that narrows the values of one narrows those of the other.
     copies: BTreeMap<u16, i64>,
+    /// The registers that `mov` copied another register into, while neither changed: a branch
+    /// that narrows the values of one narrows those of the other.
+    moves: Moves,
 }
 
 impl State {
@@ -120,6 +125,7 @@ impl State {
             self.addresses = None;
         }
         self.copies.retain(|r, o| other.copies.get(r) == Some(o));
+        self.moves.retain(|r, m| other.moves.get(r) == Some(m));
         *self != before
     }
 
@@ -174,8 +180,8 @@ impl State {
     }
 
     /// Forgets what the analysis knows of the value of `r`, written. Where the flags hold a
-    /// comparison of its values, those values move to [`COMPARED`], which the comparison then names,
-    /// so that a branch on the flags still goes the one way that they allow.
+    /// comparison of its values, those values move to [`COMPARED`], which the comparison then
+    /// names, so that a branch on the flags still goes the one way that they allow.
     fn forget_value(&mut self, r: u16) {
         if let Some(c) = self.compared.as_mut().filter(|c| c.loc == r) {
             match self.values.get(&r).cloned() {
@@ -188,6 +194,8 @@ impl State {
         }
         self.values.remove(&r);
         self.copies.remove(&r);
+        self.moves
+            .retain(|&copy, &mut (source, _)| copy != r && source != r);
     }
 
     /// Forgets what the flags held, as they change.
@@ -666,6 +674,9 @@ fn step(
                     if let Some(v) = computed_values.clone() {
                         st.values.insert(r, v);
                     }
+                    if let Some(source) = moved_from(name, ops).filter(|&s| s != r) {
+                        st.moves.insert(r, (source, size_of(d)));
+                    }
                 }
                 None => {}
             }
@@ -792,7 +803,9 @@ fn size_of(op: &Operand) -> usize {
 /// shifted or extended.
 fn operand_values(st: &State, op: &Operand) -> Option<Values> {
     match *op {
-        Operand::Register(_, 31) => Some(Values::from([0])),
+        // The zero register, also shifted or extended, as yaxpeax-arm gives the second source of
+        // `orr`, `add` and the like: `mov xd, xzr` is `orr xd, xzr, xzr, lsl #0`.
+        Operand::Register(_, 31) | Operand::RegShift(_, _, _, 31) => Some(Values::from([0])),
         Operand::Register(size, n) | Operand::RegisterOrSP(size, n) if n < 31 => {
             st.values.get(&n).map(|v| {
                 v.iter()
@@ -1010,13 +1023,28 @@ fn refine(st: &State, inst: &Instruction, taken: bool) -> Option<State> {
     };
     let kept = cmp.narrow(values, cond, taken)?;
     let mut out = st.clone();
-    if let Some(&o) = st.copies.get(&cmp.loc) {
-        if let Some(entry) = out.slot_values.get_mut(&o) {
-            entry.1 = kept.clone();
+    out.values.insert(cmp.loc, kept);
+    // The registers that copy it or that it copies, and the words that they were loaded from.
+    for r in values::narrow_moves(&mut out.values, &out.moves, cmp.loc)? {
+        if let (Some(&o), Some(v)) = (out.copies.get(&r), out.values.get(&r)) {
+            if let Some(entry) = out.slot_values.get_mut(&o) {
+                entry.1 = v.clone();
+            }
         }
     }
-    out.values.insert(cmp.loc, kept);
     Some(out)
+}
+
+/// The register that `mov xd, xn` copies, which yaxpeax-arm gives as `orr xd, xzr, xn, lsl #0`.
+fn moved_from(name: &str, ops: &[Operand]) -> Option<u16> {
+    match (name, ops.get(1)?, ops.get(2)?) {
+        (
+            "ORR",
+            Operand::Register(_, 31),
+            Operand::Register(_, s) | Operand::RegShift(ShiftStyle::LSL, 0, _, s),
+        ) if *s < 31 => Some(*s),
+        _ => None,
+    }
 }
 
 /// Where the result of `name` on `ops` points on the stack, for an instruction other than a load

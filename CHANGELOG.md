@@ -81,6 +81,15 @@ countermeasures to faults, and the masking gains the assembly that RV32 needed.
 - The masked shuffle leaked its last choice on the Cortex-M3, M4 and M33 (|t| 71 in the model of
   the transitions): the compiler computed the two shares of the choice into one register in turn.
   Each share is now stored by a block that clears its register.
+- `asmcheck` reported false findings on AArch64 since 0.1.11 in loops whose counter starts at
+  `mov xd, xzr` or moves back from its increment (`add x12, x16, #1`, `cmp x12, #0x10`, then
+  `mov x16, x12` before `b.ne`), as rustc 1.100 compiles voleith's AES for arm64 Linux. The zero
+  register shifted by nothing, which is how yaxpeax-arm gives the source of that `mov`, had no
+  known value, and a branch narrowed the increment but not the counter copied from it. The
+  counter then grew past its array on the stack, and the store of a secret at an index of unknown
+  value made the whole frame secret, including the saved pointer to the output. The zero register
+  now holds 0 in every operand, and a branch also narrows the registers that `mov` copied from the
+  one it compares, or into it, while neither changes, at the width of the copy.
 
 ## [0.1.11] - 2026-12-13
 

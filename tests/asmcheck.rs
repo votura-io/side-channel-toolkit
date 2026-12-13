@@ -1077,6 +1077,53 @@ fn a64_a_comparison_outlives_its_register() {
     assert_eq!(a64(&code), []);
 }
 
+/// A counter set by `mov x2, xzr`, which yaxpeax-arm gives as an `orr` of the zero register
+/// shifted by nothing, starts at 0 as one set by `mov x2, #0` does.
+#[test]
+fn a64_a_counter_from_the_zero_register() {
+    let code = [
+        0xd10103ff, // 0: sub sp, sp, #0x40
+        0xf9001fe1, // 4: str x1, [sp, #0x38]
+        0xf9400000, // 8: ldr x0, [x0]
+        0xaa1f03e2, // c: mov x2, xzr
+        0xf8227be0, // 10: str x0, [sp, x2, lsl #3]
+        0x91000442, // 14: add x2, x2, #0x1
+        0xf100105f, // 18: cmp x2, #0x4
+        0x54ffffa1, // 1c: b.ne 0x10
+        0xf9401fe1, // 20: ldr x1, [sp, #0x38]
+        0xf9400021, // 24: ldr x1, [x1]
+        0x910103ff, // 28: add sp, sp, #0x40
+        0xd65f03c0, // 2c: ret
+    ];
+    assert_eq!(a64(&code), []);
+}
+
+/// A counter that the loop moves back from its increment, which the flags compared, as rustc
+/// 1.100 makes the loops of voleith's AES: the branch narrows the copy with the increment. The
+/// counter starts at 0 or 1, so the states at the head of the loop are joined, and without the
+/// narrowing the counter would grow past the array to the public pointer above it.
+#[test]
+fn a64_a_counter_moved_back_from_its_increment() {
+    let code = [
+        0xd10083ff, // 0: sub sp, sp, #0x20
+        0xf9000fe1, // 4: str x1, [sp, #0x18]
+        0x39400000, // 8: ldrb w0, [x0]
+        0xd2800029, // c: mov x9, #0x1
+        0xf100005f, // 10: cmp x2, #0x0
+        0x9a9f1130, // 14: csel x16, x9, xzr, ne
+        0x9100060c, // 18: add x12, x16, #0x1
+        0x38306be0, // 1c: strb w0, [sp, x16]
+        0xf100419f, // 20: cmp x12, #0x10
+        0xaa0c03f0, // 24: mov x16, x12
+        0x54ffff81, // 28: b.ne 0x18
+        0xf9400fe1, // 2c: ldr x1, [sp, #0x18]
+        0xf9400021, // 30: ldr x1, [x1]
+        0x910083ff, // 34: add sp, sp, #0x20
+        0xd65f03c0, // 38: ret
+    ];
+    assert_eq!(a64(&code), []);
+}
+
 /// The end of the array in a word on the stack, as rustc spills it.
 #[test]
 fn x86_a_pointer_loop_stops_at_the_end_of_its_array() {
