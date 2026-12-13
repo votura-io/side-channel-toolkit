@@ -416,6 +416,16 @@ fn locked_reports_a_refusal() {
     );
 }
 
+/// The forks and the count of locked kilobytes take turns. A child shares the pages of its
+/// parent until one of them writes, and `/proc/self/smaps` counts a shared page in `Locked` by
+/// the parent's share of it, so while one child lives, four locked pages show 8 kB.
+#[cfg(all(
+    feature = "lock",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+static FORKS: Mutex<()> = Mutex::new(());
+
 /// On Linux the pages of a `Locked` buffer are locked and left out of core dumps, as
 /// `/proc/self/smaps` shows, and those of a vector are neither.
 #[cfg(all(
@@ -425,6 +435,7 @@ fn locked_reports_a_refusal() {
 ))]
 #[test]
 fn locked_pages_are_locked_and_left_out_of_core_dumps() {
+    let _turn = FORKS.lock().unwrap_or_else(|e| e.into_inner());
     let locked = wipe::Locked::zeroed(3 * 4096 + 1).expect("four pages locked");
     let (kb, flags) = smaps(locked.as_ptr() as usize);
     assert!(kb * 1024 >= locked.len(), "{kb} kB locked");
@@ -476,6 +487,7 @@ fn locked_wipe_on_fork_gives_a_child_zeros() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn read_in_a_child(bytes: &[u8]) -> i32 {
+    let _turn = FORKS.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the child only reads memory and calls `_exit`, which a child may do after the fork
     // of a process with other threads, and the parent waits for it.
     unsafe {
