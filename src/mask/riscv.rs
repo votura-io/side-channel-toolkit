@@ -1,7 +1,8 @@
 //! Gadgets in assembly for RV32, the RISC-V of microcontrollers, where the compiled Rust leaks in
 //! the simulation of `leakage`, or where a change elsewhere made it leak: the addition of two
 //! Boolean shares, the conversions of Boolean shares to arithmetic shares and to shares modulo
-//! `Q`, the reduction modulo `Q`, and the products modulo `Q` of two and of three shares.
+//! `Q`, the reduction modulo `Q`, the sums and differences modulo `Q`, the products modulo `Q` of
+//! two and of three shares, and the select that ends the Boolean addition modulo `Q`.
 //!
 //! RV32 has 31 registers, more than the gadgets need, and its compiled gadgets leak less than
 //! those of the Cortex-M0: the AND, the conversion of arithmetic shares to Boolean ones, and the
@@ -10,9 +11,13 @@
 //! products of an AND into one register in turn, a leak of `x & y` at |t| 312 in the model of the
 //! bits that each write flips. The conversions to arithmetic shares and to shares modulo `Q`
 //! leaked at |t| 401 and 73 in the same model, and the product with three shares lost the second
-//! order, two of its shares in one register in turn at |t| 86 in the test of pairs. Here each
-//! share keeps registers of its own, and every register is cleared before it takes a value that is
-//! not computed from its own share, as in `mask::arm`.
+//! order, two of its shares in one register in turn at |t| 86 in the test of pairs. Later, built
+//! for the Hazard3 of the RP2350, whose compressed instructions change the choices of the register
+//! allocator, the AND of the select that ends the conversion to Boolean shares leaked too, and at
+//! 20,000 runs a class the sums and differences modulo `Q` with three shares lost the second order
+//! on plain RV32, a leak too weak for 5,000. Here each share keeps registers of its own, and every
+//! register is cleared before it takes a value that is not computed from its own share, as in
+//! `mask::arm`.
 //!
 //! RV32I instructions only, and the product modulo `Q` with those of M: `mul` and `mulhu`.
 
@@ -94,6 +99,24 @@ elsewhere! {
     #[inline(always)]
     pub(super) fn add3(_: &[u32], _: &[u32], _: &mut impl FnMut() -> u64) -> Option<[u32; 3]> {
         None
+    }
+
+    /// No assembly here.
+    #[inline(always)]
+    pub(super) fn mod_add<const Q: u32, const SUB: bool>(_: &u32, _: &u32, _: &mut u32) -> bool {
+        false
+    }
+
+    /// No assembly here.
+    #[inline(always)]
+    pub(super) fn select_sign(_: &[u32], _: &[u32], _: &mut impl FnMut() -> u64) -> Option<[u32; 2]> {
+        None
+    }
+
+    /// No assembly here.
+    #[inline(always)]
+    pub(super) fn mod_add_in_place<const Q: u32, const SUB: bool>(_: &mut u32, _: &u32) -> bool {
+        false
     }
 
     /// No assembly here.
@@ -1098,11 +1121,219 @@ macro_rules! clear {
     };
 }
 
+/// The caller-saved registers that a block of one share uses or may find a share in, cleared: the
+/// temporaries, and the argument registers from `a3` on.
+#[cfg(all(
+    target_arch = "riscv32",
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+))]
+macro_rules! clear_caller_saved {
+    () => {
+        concat!(
+            "li t0, 0\n",
+            "li t1, 0\n",
+            "li t2, 0\n",
+            "li t3, 0\n",
+            "li t4, 0\n",
+            "li t5, 0\n",
+            "li t6, 0\n",
+            "li a3, 0\n",
+            "li a4, 0\n",
+            "li a5, 0\n",
+            "li a6, 0\n",
+            "li a7, 0\n",
+        )
+    };
+}
+
+riscv! {
+/// The sum modulo `Q` of the residues at `x` and `y`, or with `SUB` their difference, into `out`,
+/// as `mask::arm::mod_add`: on the words where they are, in registers of their own, cleared before
+/// and after with every other caller-saved register, where the caller may have left a share. The
+/// sums and differences of `Modular` and its refresh call it for each share in turn. In Rust they
+/// corrected the shares one after the other in one register: a pair of three shares at |t| 7.85 at
+/// 20,000 runs a class, and with two shares |t| 5.98 at 5,000 once the reduction cleared more
+/// registers.
+#[inline(always)]
+pub(super) fn mod_add<const Q: u32, const SUB: bool>(x: &u32, y: &u32, out: &mut u32) -> bool {
+    // SAFETY: references are valid.
+    unsafe { mod_add_raw::<Q, SUB>(x, y, out) };
+    true
+}
+
+/// The same, with `z` both an operand and the result.
+#[inline(always)]
+pub(super) fn mod_add_in_place<const Q: u32, const SUB: bool>(z: &mut u32, y: &u32) -> bool {
+    let z = core::ptr::from_mut(z);
+    // SAFETY: `z` comes from a reference, valid for a read and a write.
+    unsafe { mod_add_raw::<Q, SUB>(z, y, z) };
+    true
+}
+
+/// The last step of the Boolean addition modulo `q` of two shares, `gadget::add_mod_bool`, as the
+/// last block of `mask::arm::mod_to_bool`: `t ^ ((s ^ t) & m)` for the Boolean shares `s` of a sum
+/// and `t` of the sum minus `q`, and the sign `m` of `t` spread over the word, refreshed with one
+/// random word, by the AND with another, which keeps `s` where it is below `q`. Every value goes
+/// into a register of its own, cleared before, and the cross products of the AND meet its random
+/// word before each other. Compiled for the Hazard3, the AND in Rust put its second result into
+/// the register of its first, a write whose flipped bits were `(s ^ t) & m` in the clear (|t| 72
+/// in the model of the transitions).
+#[inline(always)]
+pub(super) fn select_sign(s: &[u32], t: &[u32], rng: &mut impl FnMut() -> u64) -> Option<[u32; 2]> {
+    debug_assert!(s.len() >= 2 && t.len() >= 2);
+    let context: [u32; 2] = [rng() as u32, rng() as u32];
+    let mut out = [0u32; 2];
+    // SAFETY: the block reads the two words of the context and two words at `s` and at `t`, writes
+    // two at `out`, all valid, and declares every register it changes.
+    unsafe {
+        core::arch::asm!(
+            "li t0, 0",
+            "li t1, 0",
+            "li t2, 0",
+            "li t3, 0",
+            "li t4, 0",
+            "li t5, 0",
+            "li t6, 0",
+            "li a4, 0",
+            "li a5, 0",
+            "li a6, 0",
+            "li a7, 0",
+            // Share 0: t0 in t0, m0 = sign(t0) ^ refresh in t1, d0 = s0 ^ t0 in t3.
+            "lw t0, 0(a2)",
+            "srai t1, t0, 31",
+            "lw t2, 0(a0)",
+            "xor t1, t1, t2",
+            "lw t3, 0(a1)",
+            "xor t3, t3, t0",
+            // Share 1: t1 in t4, m1 in t5, d1 in t6.
+            "lw t4, 4(a2)",
+            "srai t5, t4, 31",
+            "xor t5, t5, t2",
+            "lw t6, 4(a1)",
+            "xor t6, t6, t4",
+            "li t2, 0",
+            // The cross term r ^ d0 m1 ^ d1 m0 in a5, the random word first.
+            "lw a4, 4(a0)",
+            "and a5, t3, t5",
+            "xor a5, a5, a4",
+            "and a6, t6, t1",
+            "xor a5, a5, a6",
+            "li a6, 0",
+            // z0 = d0 m0 ^ r in a7, z1 = d1 m1 ^ cross in a6, then out = t ^ z.
+            "and a7, t3, t1",
+            "xor a7, a7, a4",
+            "and a6, t6, t5",
+            "xor a6, a6, a5",
+            "xor a7, a7, t0",
+            "xor a6, a6, t4",
+            "sw a7, 0(a3)",
+            "sw a6, 4(a3)",
+            clear_caller_saved!(),
+            in("a0") context.as_ptr(),
+            in("a1") s.as_ptr(),
+            in("a2") t.as_ptr(),
+            inout("a3") out.as_mut_ptr() => _,
+            out("t0") _,
+            out("t1") _,
+            out("t2") _,
+            out("t3") _,
+            out("t4") _,
+            out("t5") _,
+            out("t6") _,
+            out("a4") _,
+            out("a5") _,
+            out("a6") _,
+            out("a7") _,
+            options(nostack),
+        );
+    }
+    Some(out)
+}
+
+/// [`mod_add`] on pointers, for residues below `Q`: `x + y - Q`, or `x - y`, with `Q` added back
+/// where it is negative.
+///
+/// # Safety
+/// `x` and `y` are valid for a read of a word, and `out` for a write.
+#[inline(always)]
+unsafe fn mod_add_raw<const Q: u32, const SUB: bool>(x: *const u32, y: *const u32, out: *mut u32) {
+    // SAFETY: the blocks read the words at `x` and `y` and write the word at `out`, valid by the
+    // caller's promise, and declare every register they change.
+    unsafe {
+        if SUB {
+            core::arch::asm!(
+                clear_caller_saved!(),
+                "lw t0, 0(a0)",
+                "lw t1, 0(a1)",
+                "sub t0, t0, t1",
+                "li t1, {q}",
+                "srai t2, t0, 31",
+                "and t2, t2, t1",
+                "add t0, t0, t2",
+                "sw t0, 0(a2)",
+                clear_caller_saved!(),
+                q = const Q,
+                in("a0") x,
+                in("a1") y,
+                in("a2") out,
+                out("t0") _,
+                out("t1") _,
+                out("t2") _,
+                out("t3") _,
+                out("t4") _,
+                out("t5") _,
+                out("t6") _,
+                out("a3") _,
+                out("a4") _,
+                out("a5") _,
+                out("a6") _,
+                out("a7") _,
+                options(nostack),
+            );
+        } else {
+            core::arch::asm!(
+                clear_caller_saved!(),
+                "lw t0, 0(a0)",
+                "lw t1, 0(a1)",
+                "add t0, t0, t1",
+                "li t1, {q}",
+                "sub t0, t0, t1",
+                "srai t2, t0, 31",
+                "and t2, t2, t1",
+                "add t0, t0, t2",
+                "sw t0, 0(a2)",
+                clear_caller_saved!(),
+                q = const Q,
+                in("a0") x,
+                in("a1") y,
+                in("a2") out,
+                out("t0") _,
+                out("t1") _,
+                out("t2") _,
+                out("t3") _,
+                out("t4") _,
+                out("t5") _,
+                out("t6") _,
+                out("a3") _,
+                out("a4") _,
+                out("a5") _,
+                out("a6") _,
+                out("a7") _,
+                options(nostack),
+            );
+        }
+    }
+}
+}
+
 multiply! {
 /// `x` modulo `Q`, into `out`: the reduction of Barrett of `Residue::reduce`, on the word where it
 /// is, in registers of its own, every one cleared before and after, as `mask::arm::mod_reduce`.
 /// The reductions of the shares of `Modular::from_shares` in Rust shared registers between the
-/// shares, at |t| 137 in the test of pairs with three shares.
+/// shares, at |t| 137 in the test of pairs with three shares. The block also clears the
+/// caller-saved registers that it does not use: built for the Hazard3, `from_shares` left a share
+/// of its input in `a6` across the block, dead, and then moved the other share, reduced, into it
+/// (|t| 50 in the model of the transitions).
 #[inline(always)]
 pub(super) fn mod_reduce<const Q: u32>(x: &u32, out: &mut u32) -> bool {
     type R<const Q: u32> = super::modular::Residue<Q>;
@@ -1146,6 +1377,13 @@ pub(super) fn mod_reduce<const Q: u32>(x: &u32, out: &mut u32) -> bool {
             "li t3, 0",
             "li t4, 0",
             "li t5, 0",
+            // The registers that the block does not use, where the caller may have left a share.
+            "li t6, 0",
+            "li a3, 0",
+            "li a4, 0",
+            "li a5, 0",
+            "li a6, 0",
+            "li a7, 0",
             slo = const R::<Q>::BITS - 1,
             sh = const R::<Q>::SHIFT,
             shc = const 32 - R::<Q>::SHIFT,
@@ -1158,6 +1396,12 @@ pub(super) fn mod_reduce<const Q: u32>(x: &u32, out: &mut u32) -> bool {
             out("t3") _,
             out("t4") _,
             out("t5") _,
+            out("t6") _,
+            out("a3") _,
+            out("a4") _,
+            out("a5") _,
+            out("a6") _,
+            out("a7") _,
             options(nostack),
         );
     }

@@ -68,6 +68,14 @@ pub trait Ring: Copy {
     fn mask_arith_to_bool2(_: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
         None
     }
+
+    /// The last step of [`add_mod_bool`] with two shares in assembly, likewise: `t ^ ((s ^ t) & m)`
+    /// for the sign `m` of `t` spread over the word, refreshed with one random word, by the AND
+    /// with another.
+    #[inline(always)]
+    fn mask_select_sign2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
+        None
+    }
 }
 
 /// The operations of the gadgets modulo `q` on one share, a value in `0..q`. Every result is a new
@@ -504,6 +512,11 @@ pub(crate) fn add_mod_bool<W: Ring, const N: usize>(
     let mut minus_q = [W::MASK_ZERO; N];
     minus_q[0] = W::mask_public(0u64.wrapping_sub(q));
     let t = add_bool(&s, &minus_q, rng);
+    if N == 2 {
+        if let Some(z) = W::mask_select_sign2(&s, &t, rng) {
+            return core::array::from_fn(|i| z[i]);
+        }
+    }
     let top = W::mask_bits() - 1;
     let negative = refresh_bool(&map(&t, |w| w.mask_shr(top).mask_neg()), rng);
     let keep = and(&xor(&s, &t), &negative, rng);

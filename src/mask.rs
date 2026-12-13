@@ -234,6 +234,15 @@ macro_rules! fast {
         fn mask_arith_to_bool2(a: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
             arm::arith_to_bool(a, rng)
         }
+
+        #[inline(always)]
+        fn mask_select_sign2(
+            s: &[Self],
+            t: &[Self],
+            rng: &mut impl FnMut() -> u64,
+        ) -> Option<[Self; 2]> {
+            riscv::select_sign(s, t, rng)
+        }
     };
 }
 

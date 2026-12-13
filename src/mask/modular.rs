@@ -220,13 +220,14 @@ impl<const Q: u32, const N: usize> Modular<Q, N> {
     }
 
     /// The shares of `x` and `y` added, or with `SUB` subtracted, share by share, into `out`: in
-    /// assembly on 32-bit Arm, which reads each share where it is and writes each result into its
-    /// place. Each operation builds its result in the one masking it returns, since the compiler
+    /// assembly on 32-bit Arm and RV32, which reads each share where it is and writes each result
+    /// into its place. Each operation builds its result in the one masking it returns, since the compiler
     /// moved a masking from one place to another through one register on the Cortex-M0.
     #[inline(always)]
     fn add_sub_into<const SUB: bool>(x: &[u32; N], y: &[u32; N], out: &mut [u32; N]) {
         for ((a, b), z) in x.iter().zip(y).zip(out.iter_mut()) {
-            if !super::arm::mod_add::<Q, SUB>(a, b, z) {
+            if !super::arm::mod_add::<Q, SUB>(a, b, z) && !super::riscv::mod_add::<Q, SUB>(a, b, z)
+            {
                 let (a, b) = (Residue::<Q>(*a), Residue::<Q>(*b));
                 *z = if SUB { a.zq_sub(b) } else { a.zq_add(b) }.0;
             }
@@ -296,7 +297,7 @@ impl<const Q: u32, const N: usize> Modular<Q, N> {
     #[cfg_attr(target_arch = "arm", inline(never))]
     #[cfg_attr(not(target_arch = "arm"), inline)]
     pub fn refresh(&self, rng: &mut impl FnMut() -> u64) -> Self {
-        if !super::arm::ASM {
+        if !(super::arm::ASM || super::riscv::ASM) {
             return Self::of(gadget::refresh_mod(&self.residues(), rng));
         }
         // In assembly, `gadget::refresh_mod` on the shares where they are: a copy of each into
@@ -307,8 +308,12 @@ impl<const Q: u32, const N: usize> Modular<Q, N> {
             for j in i + 1..N {
                 let r = Residue::<Q>::zq_random(rng).0;
                 let (head, tail) = out.shares.split_at_mut(j);
-                super::arm::mod_add_in_place::<Q, false>(&mut head[i], &r);
-                super::arm::mod_add_in_place::<Q, true>(&mut tail[0], &r);
+                if !super::arm::mod_add_in_place::<Q, false>(&mut head[i], &r) {
+                    super::riscv::mod_add_in_place::<Q, false>(&mut head[i], &r);
+                }
+                if !super::arm::mod_add_in_place::<Q, true>(&mut tail[0], &r) {
+                    super::riscv::mod_add_in_place::<Q, true>(&mut tail[0], &r);
+                }
             }
         }
         out
