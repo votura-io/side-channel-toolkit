@@ -34,12 +34,15 @@
 //! the AND of the swap and 10 for each of two zero tests on 32-bit words. A permutation of 16
 //! draws 2,896 random words in all, one of 8 draws 764, and the cost grows with the square of `N`.
 //!
-//! On 32-bit Arm, the Cortex-M above all, the steps of the drawing run in assembly with every
-//! register chosen by hand, as the gadgets of [`mask`](crate::mask) do. Compiled from Rust, the
-//! drawing passed the simulation of `leakage` in the Hamming weight of its values, but the
-//! compiler copied the two shares of a result through one register, and the bits that flipped were
-//! those of the result. In assembly, the drawing of 4 compiled for the Cortex-M0 leaks neither
-//! values nor transitions at 50,000 runs a class, and a drawing of 16 runs 97,080 instructions.
+//! On 32-bit Arm, the Cortex-M above all, and on RV32, the steps of the drawing run in assembly
+//! with every register chosen by hand, as the gadgets of [`mask`](crate::mask) do, and each share
+//! of a choice is stored by a block that clears its register, computed there too on RV32. Compiled
+//! from Rust, the drawing passed the simulation of `leakage` in the Hamming weight of its values,
+//! but the compiler copied the two shares of a result through one register, and on Thumb-2 and RV32
+//! the two shares of a choice, and the bits that flipped were those of the result or the choice. In
+//! assembly, the drawing of 4 leaks neither values nor transitions on the Cortex-M0, M3, M4 and M33
+//! and on RV32, at 50,000 runs a class on the Cortex-M0, and a drawing of 16 runs 97,080
+//! instructions there.
 //!
 //! # What it does not do
 //!
@@ -59,7 +62,8 @@
 //! of choices, so each choice has a probability within `N / 2^64` of exactly uniform. The masking
 //! has two shares, order 1: an attacker who combines two values of the drawing, such as the two
 //! shares of a choice, learns the choice. The tests check the masking in the model of probing, on
-//! the code itself, and in the simulation of the power of the code compiled for the Cortex-M0.
+//! the code itself, and in the simulation of the power of the code compiled for the Cortex-M and
+//! RV32.
 
 use crate::mask::gadget::{self, Ring};
 
@@ -77,6 +81,27 @@ macro_rules! arm {
 
 arm! {
     mod arm;
+}
+
+/// Items for RV32, outside Miri, MemorySanitizer and the portable build, where the steps of the
+/// drawing run in assembly.
+macro_rules! riscv {
+    ($($item:item)*) => {$(
+        #[cfg(all(
+            target_arch = "riscv32",
+            not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+        ))]
+        $item
+    )*};
+}
+
+riscv! {
+    mod riscv;
+    use riscv as asm;
+}
+
+arm! {
+    use arm as asm;
 }
 
 /// Fails to compile for a permutation whose indices, and the sums of the choices, do not fit the
@@ -109,18 +134,33 @@ impl<const N: usize> Permutation<N> {
         fits!();
         let mut choices = [[0u32; 2]; N];
         for (i, choice) in choices.iter_mut().enumerate().skip(1).rev() {
-            *choice = [pick(rng(), i), pick(rng(), i)];
+            #[cfg(all(
+                any(target_arch = "arm", target_arch = "riscv32"),
+                not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+            ))]
+            {
+                let [first, second] = choice;
+                asm::share(first, rng(), i);
+                asm::share(second, rng(), i);
+            }
+            #[cfg(not(all(
+                any(target_arch = "arm", target_arch = "riscv32"),
+                not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+            )))]
+            {
+                *choice = [pick(rng(), i), pick(rng(), i)];
+            }
         }
         let mut p = Self {
             shares: masked_identity(rng),
         };
         #[cfg(all(
-            target_arch = "arm",
+            any(target_arch = "arm", target_arch = "riscv32"),
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         ))]
-        arm::steps(&mut p.shares, &choices, rng);
+        asm::steps(&mut p.shares, &choices, rng);
         #[cfg(not(all(
-            target_arch = "arm",
+            any(target_arch = "arm", target_arch = "riscv32"),
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         )))]
         steps(&mut p.shares, &choices, rng);
@@ -145,6 +185,15 @@ impl<const N: usize> Permutation<N> {
 
 /// A share of the choice of the step of `i`: the high half of the product of a random word with
 /// the number of choices, in `0..=i`, uniform to within `(i + 1) / 2^64`.
+#[cfg_attr(
+    all(
+        target_arch = "riscv32",
+        target_feature = "m",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable)),
+        not(test)
+    ),
+    allow(dead_code)
+)]
 fn pick(word: u64, i: usize) -> u32 {
     ((u128::from(word) * (i as u128 + 1)) >> 64) as u32
 }
@@ -177,10 +226,11 @@ fn masked_identity<W: Ring, const N: usize>(rng: &mut impl FnMut() -> u64) -> [[
 /// zero exactly when the sum is `c`. The entry at `k` is the one at `j` exactly when one of the
 /// zero tests for `c = k` and `c = k + i + 1` passes, and at most one can, so their XOR is the
 /// mask of the swap. The swap adds `mask & (entry ^ last)` to the entry and to the picked entry,
-/// which then holds the entry at `j`. On 32-bit Arm, `arm::steps` does the same in assembly.
+/// which then holds the entry at `j`. On 32-bit Arm and RV32, `arm::steps` and `riscv::steps` do
+/// the same in assembly.
 #[cfg_attr(
     all(
-        target_arch = "arm",
+        any(target_arch = "arm", target_arch = "riscv32"),
         not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable)),
         not(test)
     ),

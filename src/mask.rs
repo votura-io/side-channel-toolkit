@@ -77,7 +77,8 @@
 //! written and cannot merge two shares of a secret into one value. It does not keep the register
 //! allocator from loading one share into a register that held the other, whose flipped bits are
 //! those of the secret, which a processor leaks in its power. The simulation of the compiled code
-//! (`leakage`, on the Cortex-M0) found exactly that in the addition and the conversions in Rust.
+//! (`leakage`) found exactly that in the addition and the conversions in Rust on the Cortex-M0,
+//! and in others on RV32.
 //!
 //! So on 32-bit Arm, the Cortex-M above all, AND, the addition and both conversions of `u32` with
 //! two shares run in assembly with every register chosen by hand: the shares come in and go out
@@ -164,12 +165,24 @@
 //! finds no instruction that depends on two shares of an input, in either model, in any gadget
 //! (docs/testing.md).
 //!
+//! On RV32 the gadgets whose compiled Rust leaked in the simulation run in assembly as well
+//! (`src/mask/riscv.rs`): the addition, the AND and the conversions of Boolean shares with two and
+//! three shares, and modulo `Q` the reduction, both products and the conversion from Boolean
+//! shares, with the instructions of RV32I and the multiplications of M. The others keep their
+//! order in Rust there, but a change to one gadget moved the compiler's registers in another more
+//! than once, so the simulation runs in CI on every core it knows: the Cortex-M0, M3, M4 and M33,
+//! and RV32 plain and with the bit manipulation of the Hazard3. On all of them no gadget leaks a
+//! value or a transition at first order, and none of three shares an instruction that depends on
+//! two shares (docs/testing.md). On other architectures the gadgets are Rust, and no simulation
+//! checks them.
+//!
 //! The shares are wiped when a masking is dropped, with the feature `zeroize`
 //! ([`wipe::ENABLED`](crate::wipe::ENABLED)).
 
 mod arm;
 pub(crate) mod gadget;
 mod modular;
+mod riscv;
 
 #[cfg(test)]
 mod check;
@@ -189,7 +202,7 @@ use crate::barrier;
 
 /// Implements [`Ring`] for each type, every result through the barrier `$hide` on the type `$h`
 /// that holds it.
-/// The gadgets in assembly that a type has: those of [`arm`] for `u32`.
+/// The gadgets in assembly that a type has: those of [`arm`] and [`riscv`] for `u32`.
 macro_rules! fast {
     (u32) => {
         #[inline(always)]
@@ -199,22 +212,22 @@ macro_rules! fast {
 
         #[inline(always)]
         fn mask_and3(a: &[Self], b: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
-            arm::and3(a, b, rng)
+            arm::and3(a, b, rng).or_else(|| riscv::and3(a, b, rng))
         }
 
         #[inline(always)]
         fn mask_add2(x: &[Self], y: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-            arm::add(x, y, rng)
+            arm::add(x, y, rng).or_else(|| riscv::add(x, y, rng))
         }
 
         #[inline(always)]
         fn mask_add3(x: &[Self], y: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
-            arm::add3(x, y, rng)
+            arm::add3(x, y, rng).or_else(|| riscv::add3(x, y, rng))
         }
 
         #[inline(always)]
         fn mask_bool_to_arith2(x: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-            arm::bool_to_arith(x, rng)
+            arm::bool_to_arith(x, rng).or_else(|| riscv::bool_to_arith(x, rng))
         }
 
         #[inline(always)]

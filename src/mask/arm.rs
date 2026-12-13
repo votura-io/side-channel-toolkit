@@ -169,6 +169,12 @@ elsewhere! {
 
     /// No assembly here.
     #[inline(always)]
+    pub(super) fn expand3(_: &u32, _: &mut impl FnMut() -> u64) -> Option<[u32; 3]> {
+        None
+    }
+
+    /// No assembly here.
+    #[inline(always)]
     pub(super) fn mod_to_bool<const Q: u32>(
         _: &[u32],
         _: &mut impl FnMut() -> u64,
@@ -882,6 +888,48 @@ fn add_into(x: &[u32], y: &[u32], rng: &mut impl FnMut() -> u64, out: &mut [u32;
             out("r12") _,
         );
     }
+}
+
+/// The word at `x`, a share modulo `Q`, expanded into three Boolean shares and refreshed as
+/// `gadget::refresh_bool` refreshes `[x, 0, 0]`, with its three random words in its order:
+/// `[x ^ r01 ^ r02, r01 ^ r12, r02 ^ r12]`. The share is read where it is into a register cleared
+/// before and masked there, so that no register holds two shares of one secret in turn: on RV32
+/// with the extensions of bit manipulation, rustc loaded two of them into one register in turn.
+#[inline(always)]
+pub(super) fn expand3(x: &u32, rng: &mut impl FnMut() -> u64) -> Option<[u32; 3]> {
+    let r = [rng() as u32, rng() as u32, rng() as u32];
+    let mut out = [0u32; 3];
+    // SAFETY: the block reads the word at `x` and three at `r`, writes three at `out`, all valid,
+    // and declares every register it changes.
+    unsafe {
+        core::arch::asm!(
+            "movs r3, #0",
+            "movs r4, #0",
+            "movs r5, #0",
+            "ldr r3, [r0]",
+            "ldr r4, [r1]",
+            "eors r3, r4",
+            "ldr r5, [r1, #4]",
+            "eors r3, r5",
+            "str r3, [r2]",
+            "movs r3, #0",
+            "ldr r3, [r1, #8]",
+            "eors r4, r3",
+            "str r4, [r2, #4]",
+            "eors r5, r3",
+            "str r5, [r2, #8]",
+            "movs r3, #0",
+            "movs r4, #0",
+            "movs r5, #0",
+            in("r0") core::ptr::from_ref(x),
+            in("r1") r.as_ptr(),
+            in("r2") out.as_mut_ptr(),
+            out("r3") _,
+            out("r4") _,
+            out("r5") _,
+        );
+    }
+    Some(out)
 }
 
 /// Arithmetic shares of the value of the Boolean shares `x`, by the method of Goubin (CHES 2001)

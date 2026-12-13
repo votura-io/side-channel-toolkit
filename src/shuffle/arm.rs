@@ -282,6 +282,32 @@ fn end(step: &Step, entry: &mut [u32; 2]) {
     }
 }
 
+/// Stores a share of a choice at `slot` and clears the register that held it, so that the register
+/// does not go from one share of a choice to the other. The compiler computed the two shares of the
+/// last choice, the top bits of two words, into one register in turn on Thumb-2, whose bits that
+/// flipped were those of the choice itself, at |t| 71 in the model of the bits that each write
+/// flips.
+#[inline(always)]
+pub(super) fn put(slot: &mut u32, share: u32) {
+    // SAFETY: the block stores a word at `slot`, valid for writes, and clears r0, which it
+    // declares as written.
+    unsafe {
+        core::arch::asm!(
+            "str r0, [r1]",
+            "movs r0, #0",
+            inout("r0") share => _,
+            in("r1") slot as *mut u32,
+            options(nostack),
+        );
+    }
+}
+
+/// A share of the choice of the step of `i`, `pick(word, i)`, stored at `slot` by [`put`].
+#[inline(always)]
+pub(super) fn share(slot: &mut u32, word: u64, i: usize) {
+    put(slot, super::pick(word, i));
+}
+
 /// The steps of the drawing on `order`, which holds the identity in two Boolean shares: the same
 /// computation as `shuffle::steps`, with the random words drawn in the same order.
 pub(super) fn steps<const N: usize>(

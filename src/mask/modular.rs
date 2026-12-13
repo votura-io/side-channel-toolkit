@@ -54,11 +54,11 @@ impl<const Q: u32> Residue<Q> {
         Residue(out)
     }
 
-    /// The word at `x` modulo `Q`, into `out`: in assembly on 32-bit Arm, which reads the word
-    /// where it is, so that the reductions of two shares meet in no register.
+    /// The word at `x` modulo `Q`, into `out`: in assembly on 32-bit Arm and RV32, which reads the
+    /// word where it is, so that the reductions of two shares meet in no register.
     #[inline(always)]
     fn reduce_into(x: &u32, out: &mut u32) {
-        if !super::arm::mod_reduce::<Q>(x, out) {
+        if !super::arm::mod_reduce::<Q>(x, out) && !super::riscv::mod_reduce::<Q>(x, out) {
             *out = barrier::u32(Self::reduce(u64::from(*x)));
         }
     }
@@ -126,12 +126,21 @@ impl<const Q: u32> Zq for Residue<Q> {
 
     #[inline(always)]
     fn zq_mul2(a: &[Self], b: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-        super::arm::mod_mul::<Q>(Self::words(a), Self::words(b), rng).map(|z| z.map(Residue))
+        super::arm::mod_mul::<Q>(Self::words(a), Self::words(b), rng)
+            .or_else(|| super::riscv::mod_mul::<Q>(Self::words(a), Self::words(b), rng))
+            .map(|z| z.map(Residue))
     }
 
     #[inline(always)]
     fn zq_mul3(a: &[Self], b: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
-        super::arm::mod_mul3::<Q>(Self::words(a), Self::words(b), rng).map(|z| z.map(Residue))
+        super::arm::mod_mul3::<Q>(Self::words(a), Self::words(b), rng)
+            .or_else(|| super::riscv::mod_mul3::<Q>(Self::words(a), Self::words(b), rng))
+            .map(|z| z.map(Residue))
+    }
+
+    #[inline(always)]
+    fn zq_expand3(share: &Self, rng: &mut impl FnMut() -> u64) -> Option<[u32; 3]> {
+        super::arm::expand3(&share.0, rng).or_else(|| super::riscv::expand3(&share.0, rng))
     }
 
     #[inline(always)]
@@ -318,10 +327,10 @@ impl<T: Word, const N: usize> Boolean<T, N> {
     #[cfg_attr(target_arch = "arm", inline(never))]
     #[cfg_attr(not(target_arch = "arm"), inline)]
     pub fn to_modular<const Q: u32>(&self, rng: &mut impl FnMut() -> u64) -> Modular<Q, N> {
-        if N == 2 && super::arm::ASM {
-            // On 32-bit Arm, each bit in assembly, `gadget::bool_to_mod` with two shares: the
-            // bytes of each share that hold the bit are read where they are, and the shares modulo
-            // `Q` grow in their places.
+        if N == 2 && (super::arm::ASM || super::riscv::ASM) {
+            // On 32-bit Arm and RV32, each bit in assembly, `gadget::bool_to_mod` with two shares:
+            // the bytes of each share that hold the bit are read where they are, and the shares
+            // modulo `Q` grow in their places.
             let mut out = Modular::<Q, N> { shares: [0; N] };
             let size = core::mem::size_of::<T>();
             let share0 = self.shares.as_ptr().cast::<u8>();
@@ -336,18 +345,16 @@ impl<T: Word, const N: usize> Boolean<T, N> {
                 // SAFETY: `byte` is below the size of a share, and the shares are two words of
                 // `T` in a row, so both bytes are in `self.shares`, and `out.shares` has two words.
                 unsafe {
-                    super::arm::bit_to_mod_step::<Q>(
-                        share0.add(byte),
-                        share0.add(size + byte),
-                        j % 8,
-                        r,
-                        out.shares.as_mut_ptr(),
-                    );
+                    let (x0, x1) = (share0.add(byte), share0.add(size + byte));
+                    let acc = out.shares.as_mut_ptr();
+                    if !super::arm::bit_to_mod_step::<Q>(x0, x1, j % 8, r, acc) {
+                        super::riscv::bit_to_mod_step::<Q>(x0, x1, j % 8, r, acc);
+                    }
                 }
             }
             return out;
         }
-        if N == 3 && super::arm::ASM {
+        if N == 3 && (super::arm::ASM || super::riscv::ASM) {
             // Likewise with three shares, four random values for each bit, drawn in the order of
             // `gadget::bit_to_mod`.
             let mut out = Modular::<Q, N> { shares: [0; N] };
@@ -365,14 +372,15 @@ impl<T: Word, const N: usize> Boolean<T, N> {
                 // `T` in a row, so the three bytes are in `self.shares`, and `out.shares` has three
                 // words.
                 unsafe {
-                    super::arm::bit_to_mod_step3::<Q>(
+                    let x = [
                         share0.add(byte),
                         share0.add(size + byte),
                         share0.add(2 * size + byte),
-                        j % 8,
-                        r,
-                        out.shares.as_mut_ptr(),
-                    );
+                    ];
+                    let acc = out.shares.as_mut_ptr();
+                    if !super::arm::bit_to_mod_step3::<Q>(x[0], x[1], x[2], j % 8, r, acc) {
+                        super::riscv::bit_to_mod_step3::<Q>(x[0], x[1], x[2], j % 8, r, acc);
+                    }
                 }
             }
             return out;

@@ -105,6 +105,13 @@ pub(crate) trait Zq: Copy {
         None
     }
 
+    /// The share expanded into three Boolean shares, in assembly where the type has it: the
+    /// share read where it is, so that no register holds two shares of one secret in turn.
+    #[inline(always)]
+    fn zq_expand3(_: &Self, _: &mut impl FnMut() -> u64) -> Option<[Self::Word; 3]> {
+        None
+    }
+
     /// [`mod_to_bool`] of two shares in assembly, likewise.
     #[inline(always)]
     fn zq_to_bool2(_: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self::Word; 2]> {
@@ -516,10 +523,22 @@ pub(crate) fn mod_to_bool<F: Zq, const N: usize>(
         }
     }
     let q = F::zq_modulus();
-    let mut b = expand(a[0].zq_to_word(), rng);
-    for &share in &a[1..] {
-        let y = expand(share.zq_to_word(), rng);
+    let mut b = expand_share(&a[0], rng);
+    for share in &a[1..] {
+        let y = expand_share(share, rng);
         b = add_mod_bool(&b, &y, q, rng);
     }
     b
+}
+
+/// A share modulo `q` expanded into a Boolean masking of its own, with three shares in assembly
+/// where the type has it ([`Zq::zq_expand3`]).
+#[inline(always)]
+fn expand_share<F: Zq, const N: usize>(share: &F, rng: &mut impl FnMut() -> u64) -> [F::Word; N] {
+    if N == 3 {
+        if let Some(z) = F::zq_expand3(share, rng) {
+            return core::array::from_fn(|i| z[i]);
+        }
+    }
+    expand(share.zq_to_word(), rng)
 }
