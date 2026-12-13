@@ -32,6 +32,11 @@ case "$target" in
             SIDE_CHANNEL_TOOLKIT_EXPECT_ZKT=0 \
             cargo test --locked --target "$target" --all-features --test zkt || exit 1
         ;;
+    thumbv7neon-unknown-linux-gnueabihf)
+        # Thumb state: the interpreter of `leakage` is checked against the processor.
+        RUSTFLAGS="${RUSTFLAGS:-} --cfg side_channel_toolkit_thumb" \
+            cargo test --locked --target "$target" --all-features || exit 1
+        ;;
     *)
         cargo test --locked --target "$target" --all-features || exit 1
         ;;

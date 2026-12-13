@@ -1,0 +1,775 @@
+//! An interpreter of RV32, the 32-bit RISC-V of microcontrollers, for running a compiled function
+//! and reporting what each instruction reads and writes.
+//!
+//! It covers RV32I and the extensions that the build attributes of the program list among M (or
+//! Zmmul), A, C, Zcb, Zba, Zbb, Zbc, Zbs, Zbkb, Zbkc, Zbkx and Zicond, as the unprivileged
+//! specification (version 20240411) and the Zc and bit manipulation specifications define them.
+//! An instruction of an extension that the program does not list is an error, as on the processor,
+//! which traps on it. The floating-point instructions, the control and status registers, `ecall`
+//! and `ebreak` stop a run as unsupported. Accesses trap where a microcontroller traps: outside
+//! memory, a store to read-only memory, and an access that is not aligned to its width, which
+//! the specification lets a processor trap on and most microcontrollers do.
+
+use super::Core;
+use super::bus::{Bus, Stop};
+
+/// The extensions of a program.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Extensions {
+    pub m: bool,
+    pub zmmul: bool,
+    pub a: bool,
+    pub f: bool,
+    pub c: bool,
+    pub zcb: bool,
+    pub zba: bool,
+    pub zbb: bool,
+    pub zbc: bool,
+    pub zbs: bool,
+    pub zbkb: bool,
+    pub zbkc: bool,
+    pub zbkx: bool,
+    pub zicond: bool,
+}
+
+impl Extensions {
+    /// Every extension that the interpreter runs.
+    pub(crate) fn all() -> Self {
+        Self {
+            m: true,
+            zmmul: true,
+            a: true,
+            f: false,
+            c: true,
+            zcb: true,
+            zba: true,
+            zbb: true,
+            zbc: true,
+            zbs: true,
+            zbkb: true,
+            zbkc: true,
+            zbkx: true,
+            zicond: true,
+        }
+    }
+
+    /// The extensions of an architecture string such as `rv32i2p1_m2p0_c2p0_zmmul1p0_zca1p0` or
+    /// `rv32imac`. `None` for another base than RV32I.
+    pub(crate) fn parse(arch: &str) -> Option<Self> {
+        let arch = arch.to_ascii_lowercase();
+        let mut tokens = arch.strip_prefix("rv32")?.split('_');
+        let mut e = Self::default();
+        let mut base = None;
+        // The first token: the base and single-letter extensions, each with a version or none.
+        let first = tokens.next()?.as_bytes();
+        let mut i = 0;
+        while i < first.len() {
+            let letter = first[i];
+            if !letter.is_ascii_alphabetic() {
+                return None;
+            }
+            i += 1;
+            while i < first.len() && first[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i + 1 < first.len() && first[i] == b'p' && first[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < first.len() && first[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if base.is_none() {
+                base = Some(letter);
+            }
+            e.letter(letter);
+        }
+        if !matches!(base, Some(b'i' | b'g')) {
+            return None;
+        }
+        for token in tokens {
+            // A version at the end: digits, then `p` and digits.
+            let name = token.trim_end_matches(|c: char| c.is_ascii_digit());
+            let name = match name.strip_suffix('p') {
+                Some(rest)
+                    if rest.ends_with(|c: char| c.is_ascii_digit()) && name.len() < token.len() =>
+                {
+                    rest.trim_end_matches(|c: char| c.is_ascii_digit())
+                }
+                _ => name,
+            };
+            if name.len() == 1 {
+                e.letter(name.as_bytes()[0]);
+                continue;
+            }
+            match name {
+                "zmmul" => e.zmmul = true,
+                "zaamo" | "zalrsc" => e.a = true,
+                "zca" => e.c = true,
+                "zcb" => e.zcb = true,
+                "zcf" | "zcd" | "zfinx" | "zdinx" => e.f = true,
+                "zba" => e.zba = true,
+                "zbb" => e.zbb = true,
+                "zbc" => e.zbc = true,
+                "zbs" => e.zbs = true,
+                "zbkb" => e.zbkb = true,
+                "zbkc" => e.zbkc = true,
+                "zbkx" => e.zbkx = true,
+                "zicond" => e.zicond = true,
+                // Others that a program may list: what the interpreter meets of them is
+                // unsupported or undefined.
+                _ => {}
+            }
+        }
+        Some(e)
+    }
+
+    fn letter(&mut self, letter: u8) {
+        match letter {
+            b'm' => self.m = true,
+            b'a' => self.a = true,
+            b'f' | b'd' | b'q' => self.f = true,
+            b'c' => self.c = true,
+            b'g' => {
+                self.m = true;
+                self.a = true;
+                self.f = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn multiply(&self) -> bool {
+        self.m || self.zmmul
+    }
+}
+
+/// The registers and the program counter.
+pub(crate) struct Rv32 {
+    x: [u32; 32],
+    pc: u32,
+    ext: Extensions,
+    /// Whether a reservation of `lr.w` is open.
+    reserved: bool,
+}
+
+/// The low `bits` bits of `value`, sign-extended.
+fn sext(value: u32, bits: u32) -> u32 {
+    let shift = 32 - bits;
+    (((value << shift) as i32) >> shift) as u32
+}
+
+/// The carry-less product of `a` and `b`.
+fn clmul(a: u32, b: u32) -> u64 {
+    (0..32).fold(0u64, |acc, i| {
+        if (b >> i) & 1 != 0 {
+            acc ^ (u64::from(a) << i)
+        } else {
+            acc
+        }
+    })
+}
+
+/// `xperm4` and `xperm8`: each lane of `b`, of `bits` bits, picks a lane of `a`, or zero beyond
+/// the lanes.
+fn xperm(a: u32, b: u32, bits: u32) -> u32 {
+    let lanes = 32 / bits;
+    let mask = (1u32 << bits) - 1;
+    (0..lanes).fold(0, |acc, i| {
+        let index = (b >> (bits * i)) & mask;
+        if index < lanes {
+            acc | (((a >> (bits * index)) & mask) << (bits * i))
+        } else {
+            acc
+        }
+    })
+}
+
+/// The offset of `c.j` and `c.jal`.
+fn cj(c: u32) -> u32 {
+    let imm = (((c >> 12) & 1) << 11)
+        | (((c >> 11) & 1) << 4)
+        | (((c >> 9) & 3) << 8)
+        | (((c >> 8) & 1) << 10)
+        | (((c >> 7) & 1) << 6)
+        | (((c >> 6) & 1) << 7)
+        | (((c >> 3) & 7) << 1)
+        | (((c >> 2) & 1) << 5);
+    sext(imm, 12)
+}
+
+/// The offset of `c.beqz` and `c.bnez`.
+fn cb(c: u32) -> u32 {
+    let imm = (((c >> 12) & 1) << 8)
+        | (((c >> 10) & 3) << 3)
+        | (((c >> 5) & 3) << 6)
+        | (((c >> 3) & 3) << 1)
+        | (((c >> 2) & 1) << 5);
+    sext(imm, 9)
+}
+
+impl Rv32 {
+    /// A processor about to run the function at `entry`, with `args` in `a0` on.
+    pub(crate) fn new(ext: Extensions, entry: u32, args: &[u32], sp: u32, ra: u32) -> Self {
+        let mut x = [0u32; 32];
+        x[10..10 + args.len()].copy_from_slice(args);
+        x[1] = ra;
+        x[2] = sp;
+        Self {
+            x,
+            pc: entry,
+            ext,
+            reserved: false,
+        }
+    }
+
+    fn set(&mut self, bus: &mut Bus, rd: usize, value: u32) {
+        if rd != 0 {
+            let old = self.x[rd];
+            self.x[rd] = value;
+            bus.register(rd as u8, old, value);
+        }
+    }
+
+    fn load(&self, bus: &mut Bus, address: u32, width: u32) -> Result<u32, Stop> {
+        if address % width != 0 {
+            return Err(Stop::Alignment(address));
+        }
+        bus.load(address, width)
+    }
+
+    fn store(&self, bus: &mut Bus, address: u32, width: u32, value: u32) -> Result<(), Stop> {
+        if address % width != 0 {
+            return Err(Stop::Alignment(address));
+        }
+        bus.store(address, width, value)
+    }
+
+    /// A jump or a taken branch: its target must be aligned to the instructions, 2 bytes with C
+    /// and 4 without.
+    fn jump(&self, target: u32) -> Result<u32, Stop> {
+        let align = if self.ext.c { 2 } else { 4 };
+        if target % align != 0 {
+            return Err(Stop::State(target));
+        }
+        Ok(target)
+    }
+
+    /// A floating-point instruction: unsupported where the program has floating point, and
+    /// undefined where it has none.
+    fn float(&self, pc: u32, bits: u32) -> Stop {
+        if self.ext.f {
+            Stop::Unsupported(pc, bits)
+        } else {
+            Stop::Undefined(pc, bits)
+        }
+    }
+
+    /// A 32-bit instruction. Returns the address of the next one.
+    fn full(&mut self, bus: &mut Bus, pc: u32, w: u32) -> Result<u32, Stop> {
+        let next = pc.wrapping_add(4);
+        let undefined = Stop::Undefined(pc, w);
+        let opcode = w & 0x7f;
+        let rd = ((w >> 7) & 31) as usize;
+        let f3 = (w >> 12) & 7;
+        let rs1 = ((w >> 15) & 31) as usize;
+        let rs2 = ((w >> 20) & 31) as usize;
+        let f7 = w >> 25;
+        let (a, b) = (self.x[rs1], self.x[rs2]);
+        let imm_i = sext(w >> 20, 12);
+        let imm_s = sext(((w >> 25) << 5) | ((w >> 7) & 31), 12);
+        let ext = self.ext;
+        let x = match opcode {
+            // LUI, AUIPC.
+            0x37 => w & 0xffff_f000,
+            0x17 => pc.wrapping_add(w & 0xffff_f000),
+            // JAL, JALR.
+            0x6f => {
+                let imm = sext(
+                    ((w >> 31) << 20)
+                        | (((w >> 12) & 0xff) << 12)
+                        | (((w >> 20) & 1) << 11)
+                        | (((w >> 21) & 0x3ff) << 1),
+                    21,
+                );
+                let target = self.jump(pc.wrapping_add(imm))?;
+                self.set(bus, rd, next);
+                return Ok(target);
+            }
+            0x67 if f3 == 0 => {
+                let target = self.jump(a.wrapping_add(imm_i) & !1)?;
+                self.set(bus, rd, next);
+                return Ok(target);
+            }
+            // Branches.
+            0x63 => {
+                let taken = match f3 {
+                    0 => a == b,
+                    1 => a != b,
+                    4 => (a as i32) < (b as i32),
+                    5 => (a as i32) >= (b as i32),
+                    6 => a < b,
+                    7 => a >= b,
+                    _ => return Err(undefined),
+                };
+                if !taken {
+                    return Ok(next);
+                }
+                let imm = sext(
+                    ((w >> 31) << 12)
+                        | (((w >> 7) & 1) << 11)
+                        | (((w >> 25) & 0x3f) << 5)
+                        | (((w >> 8) & 15) << 1),
+                    13,
+                );
+                return self.jump(pc.wrapping_add(imm));
+            }
+            // Loads.
+            0x03 => {
+                let address = a.wrapping_add(imm_i);
+                match f3 {
+                    0 => sext(self.load(bus, address, 1)?, 8),
+                    1 => sext(self.load(bus, address, 2)?, 16),
+                    2 => self.load(bus, address, 4)?,
+                    4 => self.load(bus, address, 1)?,
+                    5 => self.load(bus, address, 2)?,
+                    _ => return Err(undefined),
+                }
+            }
+            // Stores.
+            0x23 => {
+                let width = match f3 {
+                    0 => 1,
+                    1 => 2,
+                    2 => 4,
+                    _ => return Err(undefined),
+                };
+                self.store(bus, a.wrapping_add(imm_s), width, b)?;
+                return Ok(next);
+            }
+            // Operations with an immediate.
+            0x13 => {
+                let shamt = rs2 as u32;
+                match (f3, f7) {
+                    (0, _) => a.wrapping_add(imm_i),
+                    (2, _) => u32::from((a as i32) < (imm_i as i32)),
+                    (3, _) => u32::from(a < imm_i),
+                    (4, _) => a ^ imm_i,
+                    (6, _) => a | imm_i,
+                    (7, _) => a & imm_i,
+                    (1, 0x00) => a << shamt,
+                    (5, 0x00) => a >> shamt,
+                    (5, 0x20) => ((a as i32) >> shamt) as u32,
+                    // Zbb: CLZ, CTZ, CPOP, SEXT.B, SEXT.H.
+                    (1, 0x30) if ext.zbb => match shamt {
+                        0 => a.leading_zeros(),
+                        1 => a.trailing_zeros(),
+                        2 => a.count_ones(),
+                        4 => sext(a & 0xff, 8),
+                        5 => sext(a & 0xffff, 16),
+                        _ => return Err(undefined),
+                    },
+                    // Zbs: BCLRI, BSETI, BINVI, BEXTI.
+                    (1, 0x24) if ext.zbs => a & !(1 << shamt),
+                    (1, 0x14) if ext.zbs => a | (1 << shamt),
+                    (1, 0x34) if ext.zbs => a ^ (1 << shamt),
+                    (5, 0x24) if ext.zbs => (a >> shamt) & 1,
+                    // Zbb and Zbkb: RORI, REV8. Zbb: ORC.B. Zbkb: BREV8, ZIP, UNZIP.
+                    (5, 0x30) if ext.zbb || ext.zbkb => a.rotate_right(shamt),
+                    (5, 0x34) if shamt == 0x18 && (ext.zbb || ext.zbkb) => a.swap_bytes(),
+                    (5, 0x14) if shamt == 0x07 && ext.zbb => (0..4).fold(0, |acc, i| {
+                        if (a >> (8 * i)) & 0xff != 0 {
+                            acc | (0xff << (8 * i))
+                        } else {
+                            acc
+                        }
+                    }),
+                    (5, 0x34) if shamt == 0x07 && ext.zbkb => (0..4).fold(0, |acc, i| {
+                        acc | (u32::from(((a >> (8 * i)) as u8).reverse_bits()) << (8 * i))
+                    }),
+                    (1, 0x04) if shamt == 0x0f && ext.zbkb => (0..16).fold(0, |acc, i| {
+                        acc | (((a >> i) & 1) << (2 * i)) | (((a >> (i + 16)) & 1) << (2 * i + 1))
+                    }),
+                    (5, 0x04) if shamt == 0x0f && ext.zbkb => (0..16).fold(0, |acc, i| {
+                        acc | (((a >> (2 * i)) & 1) << i) | (((a >> (2 * i + 1)) & 1) << (i + 16))
+                    }),
+                    _ => return Err(undefined),
+                }
+            }
+            // Operations on registers.
+            0x33 => match (f7, f3) {
+                (0x00, 0) => a.wrapping_add(b),
+                (0x20, 0) => a.wrapping_sub(b),
+                (0x00, 1) => a << (b & 31),
+                (0x00, 2) => u32::from((a as i32) < (b as i32)),
+                (0x00, 3) => u32::from(a < b),
+                (0x00, 4) => a ^ b,
+                (0x00, 5) => a >> (b & 31),
+                (0x20, 5) => ((a as i32) >> (b & 31)) as u32,
+                (0x00, 6) => a | b,
+                (0x00, 7) => a & b,
+                // M and Zmmul: the multiplications. M: the divisions.
+                (0x01, 0) if ext.multiply() => a.wrapping_mul(b),
+                (0x01, 1) if ext.multiply() => {
+                    ((i64::from(a as i32) * i64::from(b as i32)) >> 32) as u32
+                }
+                (0x01, 2) if ext.multiply() => ((i64::from(a as i32) * i64::from(b)) >> 32) as u32,
+                (0x01, 3) if ext.multiply() => ((u64::from(a) * u64::from(b)) >> 32) as u32,
+                (0x01, 4) if ext.m => match b {
+                    0 => u32::MAX,
+                    _ => (a as i32).wrapping_div(b as i32) as u32,
+                },
+                (0x01, 5) if ext.m => a.checked_div(b).unwrap_or(u32::MAX),
+                (0x01, 6) if ext.m => match b {
+                    0 => a,
+                    _ => (a as i32).wrapping_rem(b as i32) as u32,
+                },
+                (0x01, 7) if ext.m => a.checked_rem(b).unwrap_or(a),
+                // Zba: SH1ADD, SH2ADD, SH3ADD.
+                (0x10, 2 | 4 | 6) if ext.zba => (a << (f3 / 2)).wrapping_add(b),
+                // Zbb and Zbkb: XNOR, ORN, ANDN, ROL, ROR.
+                (0x20, 4) if ext.zbb || ext.zbkb => !(a ^ b),
+                (0x20, 6) if ext.zbb || ext.zbkb => a | !b,
+                (0x20, 7) if ext.zbb || ext.zbkb => a & !b,
+                (0x30, 1) if ext.zbb || ext.zbkb => a.rotate_left(b & 31),
+                (0x30, 5) if ext.zbb || ext.zbkb => a.rotate_right(b & 31),
+                // Zbb: MIN, MINU, MAX, MAXU, and ZEXT.H, which is PACK with x0.
+                (0x05, 4) if ext.zbb => (a as i32).min(b as i32) as u32,
+                (0x05, 5) if ext.zbb => a.min(b),
+                (0x05, 6) if ext.zbb => (a as i32).max(b as i32) as u32,
+                (0x05, 7) if ext.zbb => a.max(b),
+                (0x04, 4) if ext.zbkb || ext.zbb && rs2 == 0 => (b << 16) | (a & 0xffff),
+                (0x04, 7) if ext.zbkb => ((b & 0xff) << 8) | (a & 0xff),
+                // Zbs: BCLR, BSET, BINV, BEXT.
+                (0x24, 1) if ext.zbs => a & !(1 << (b & 31)),
+                (0x14, 1) if ext.zbs => a | (1 << (b & 31)),
+                (0x34, 1) if ext.zbs => a ^ (1 << (b & 31)),
+                (0x24, 5) if ext.zbs => (a >> (b & 31)) & 1,
+                // Zbc and Zbkc: CLMUL, CLMULH. Zbc: CLMULR.
+                (0x05, 1) if ext.zbc || ext.zbkc => clmul(a, b) as u32,
+                (0x05, 3) if ext.zbc || ext.zbkc => (clmul(a, b) >> 32) as u32,
+                (0x05, 2) if ext.zbc => (clmul(a, b) >> 31) as u32,
+                // Zbkx: XPERM4, XPERM8.
+                (0x14, 2) if ext.zbkx => xperm(a, b, 4),
+                (0x14, 4) if ext.zbkx => xperm(a, b, 8),
+                // Zicond: CZERO.EQZ, CZERO.NEZ.
+                (0x07, 5) if ext.zicond => {
+                    if b == 0 {
+                        0
+                    } else {
+                        a
+                    }
+                }
+                (0x07, 7) if ext.zicond => {
+                    if b != 0 {
+                        0
+                    } else {
+                        a
+                    }
+                }
+                _ => return Err(undefined),
+            },
+            // FENCE, FENCE.I.
+            0x0f if f3 <= 1 => return Ok(next),
+            // ECALL, EBREAK, the control and status registers, WFI.
+            0x73 => return Err(Stop::Unsupported(pc, w)),
+            // A: LR.W, SC.W and the atomic operations on words.
+            0x2f if f3 == 2 && ext.a => {
+                if a % 4 != 0 {
+                    return Err(Stop::Alignment(a));
+                }
+                match w >> 27 {
+                    0x02 => {
+                        if rs2 != 0 {
+                            return Err(undefined);
+                        }
+                        let x = self.load(bus, a, 4)?;
+                        self.reserved = true;
+                        x
+                    }
+                    0x03 => {
+                        let status = if self.reserved {
+                            self.store(bus, a, 4, b)?;
+                            0
+                        } else {
+                            1
+                        };
+                        self.reserved = false;
+                        status
+                    }
+                    op => {
+                        let old = self.load(bus, a, 4)?;
+                        let new = match op {
+                            0x01 => b,
+                            0x00 => old.wrapping_add(b),
+                            0x04 => old ^ b,
+                            0x0c => old & b,
+                            0x08 => old | b,
+                            0x10 => (old as i32).min(b as i32) as u32,
+                            0x14 => (old as i32).max(b as i32) as u32,
+                            0x18 => old.min(b),
+                            0x1c => old.max(b),
+                            _ => return Err(undefined),
+                        };
+                        self.store(bus, a, 4, new)?;
+                        old
+                    }
+                }
+            }
+            // Floating point: loads, stores, fused multiply-adds, operations.
+            0x07 | 0x27 | 0x43 | 0x47 | 0x4b | 0x4f | 0x53 => return Err(self.float(pc, w)),
+            _ => return Err(undefined),
+        };
+        self.set(bus, rd, x);
+        Ok(next)
+    }
+
+    /// A 16-bit instruction of C and Zcb. Returns the address of the next one.
+    fn compressed(&mut self, bus: &mut Bus, pc: u32, c: u32) -> Result<u32, Stop> {
+        let next = pc.wrapping_add(2);
+        let undefined = Stop::Undefined(pc, c);
+        let ext = self.ext;
+        let op = c & 3;
+        let f3 = (c >> 13) & 7;
+        // The full registers, and the registers x8 to x15 of three bits.
+        let rd = ((c >> 7) & 31) as usize;
+        let rs2 = ((c >> 2) & 31) as usize;
+        let rd3 = 8 + ((c >> 2) & 7) as usize;
+        let rs3 = 8 + ((c >> 7) & 7) as usize;
+        let imm6 = sext((((c >> 12) & 1) << 5) | ((c >> 2) & 31), 6);
+        let shamt = (((c >> 12) & 1) << 5) | ((c >> 2) & 31);
+        if c == 0 {
+            return Err(undefined);
+        }
+        match (op, f3) {
+            // C.ADDI4SPN.
+            (0, 0) => {
+                let imm = (((c >> 7) & 15) << 6)
+                    | (((c >> 11) & 3) << 4)
+                    | (((c >> 5) & 1) << 3)
+                    | (((c >> 6) & 1) << 2);
+                if imm == 0 {
+                    return Err(undefined);
+                }
+                self.set(bus, rd3, self.x[2].wrapping_add(imm));
+            }
+            // C.LW, C.SW.
+            (0, 2 | 6) => {
+                let imm = (((c >> 10) & 7) << 3) | (((c >> 6) & 1) << 2) | (((c >> 5) & 1) << 6);
+                let address = self.x[rs3].wrapping_add(imm);
+                if f3 == 2 {
+                    let x = self.load(bus, address, 4)?;
+                    self.set(bus, rd3, x);
+                } else {
+                    self.store(bus, address, 4, self.x[rd3])?;
+                }
+            }
+            // Zcb: C.LBU, C.LHU, C.LH, C.SB, C.SH.
+            (0, 4) if ext.zcb => {
+                let byte = (((c >> 5) & 1) << 1) | ((c >> 6) & 1);
+                let half = ((c >> 5) & 1) << 1;
+                let base = self.x[rs3];
+                match ((c >> 10) & 7, (c >> 6) & 1) {
+                    (0, _) => {
+                        let x = self.load(bus, base.wrapping_add(byte), 1)?;
+                        self.set(bus, rd3, x);
+                    }
+                    (1, signed) => {
+                        let x = self.load(bus, base.wrapping_add(half), 2)?;
+                        let x = if signed == 1 { sext(x, 16) } else { x };
+                        self.set(bus, rd3, x);
+                    }
+                    (2, _) => self.store(bus, base.wrapping_add(byte), 1, self.x[rd3])?,
+                    (3, 0) => self.store(bus, base.wrapping_add(half), 2, self.x[rd3])?,
+                    _ => return Err(undefined),
+                }
+            }
+            // C.FLD, C.FLW, C.FSD, C.FSW.
+            (0, 1 | 3 | 5 | 7) => return Err(self.float(pc, c)),
+            // C.ADDI, C.NOP.
+            (1, 0) => self.set(bus, rd, self.x[rd].wrapping_add(imm6)),
+            // C.JAL, C.J.
+            (1, 1 | 5) => {
+                let target = self.jump(pc.wrapping_add(cj(c)))?;
+                if f3 == 1 {
+                    self.set(bus, 1, next);
+                }
+                return Ok(target);
+            }
+            // C.LI.
+            (1, 2) => self.set(bus, rd, imm6),
+            // C.ADDI16SP, C.LUI.
+            (1, 3) => {
+                if rd == 2 {
+                    let imm = sext(
+                        (((c >> 12) & 1) << 9)
+                            | (((c >> 3) & 3) << 7)
+                            | (((c >> 5) & 1) << 6)
+                            | (((c >> 2) & 1) << 5)
+                            | (((c >> 6) & 1) << 4),
+                        10,
+                    );
+                    if imm == 0 {
+                        return Err(undefined);
+                    }
+                    self.set(bus, 2, self.x[2].wrapping_add(imm));
+                } else {
+                    let imm = sext((((c >> 12) & 1) << 17) | (((c >> 2) & 31) << 12), 18);
+                    if imm == 0 {
+                        return Err(undefined);
+                    }
+                    self.set(bus, rd, imm);
+                }
+            }
+            (1, 4) => {
+                let a = self.x[rs3];
+                let b = self.x[rd3];
+                let x = match (c >> 10) & 3 {
+                    // C.SRLI, C.SRAI: RV32 has no shift of 32 or more.
+                    0 | 1 if shamt >= 32 => return Err(undefined),
+                    0 => a >> shamt,
+                    1 => ((a as i32) >> shamt) as u32,
+                    2 => a & imm6,
+                    _ => match ((c >> 12) & 1, (c >> 5) & 3) {
+                        (0, 0) => a.wrapping_sub(b),
+                        (0, 1) => a ^ b,
+                        (0, 2) => a | b,
+                        (0, 3) => a & b,
+                        // Zcb: C.MUL, and C.ZEXT.B, C.SEXT.B, C.ZEXT.H, C.SEXT.H, C.NOT.
+                        (1, 2) if ext.zcb && ext.multiply() => a.wrapping_mul(b),
+                        (1, 3) if ext.zcb => match (c >> 2) & 7 {
+                            0 => a & 0xff,
+                            1 if ext.zbb => sext(a & 0xff, 8),
+                            2 if ext.zbb => a & 0xffff,
+                            3 if ext.zbb => sext(a & 0xffff, 16),
+                            5 => !a,
+                            _ => return Err(undefined),
+                        },
+                        _ => return Err(undefined),
+                    },
+                };
+                self.set(bus, rs3, x);
+            }
+            // C.BEQZ, C.BNEZ.
+            (1, 6 | 7) => {
+                if (self.x[rs3] == 0) == (f3 == 6) {
+                    return self.jump(pc.wrapping_add(cb(c)));
+                }
+            }
+            // C.SLLI.
+            (2, 0) => {
+                if shamt >= 32 {
+                    return Err(undefined);
+                }
+                self.set(bus, rd, self.x[rd] << shamt);
+            }
+            // C.LWSP.
+            (2, 2) => {
+                if rd == 0 {
+                    return Err(undefined);
+                }
+                let imm = (((c >> 12) & 1) << 5) | (((c >> 4) & 7) << 2) | (((c >> 2) & 3) << 6);
+                let x = self.load(bus, self.x[2].wrapping_add(imm), 4)?;
+                self.set(bus, rd, x);
+            }
+            // C.JR, C.MV, C.EBREAK, C.JALR, C.ADD.
+            (2, 4) => match ((c >> 12) & 1, rd, rs2) {
+                (0, 0, 0) => return Err(undefined),
+                (0, _, 0) => return self.jump(self.x[rd] & !1),
+                (0, _, _) => self.set(bus, rd, self.x[rs2]),
+                (1, 0, 0) => return Err(Stop::Unsupported(pc, c)),
+                (1, _, 0) => {
+                    let target = self.jump(self.x[rd] & !1)?;
+                    self.set(bus, 1, next);
+                    return Ok(target);
+                }
+                _ => self.set(bus, rd, self.x[rd].wrapping_add(self.x[rs2])),
+            },
+            // C.SWSP.
+            (2, 6) => {
+                let imm = (((c >> 9) & 15) << 2) | (((c >> 7) & 3) << 6);
+                self.store(bus, self.x[2].wrapping_add(imm), 4, self.x[rs2])?;
+            }
+            // C.FLDSP, C.FLWSP, C.FSDSP, C.FSWSP.
+            (2, 1 | 3 | 5 | 7) => return Err(self.float(pc, c)),
+            _ => return Err(undefined),
+        }
+        Ok(next)
+    }
+}
+
+impl Core for Rv32 {
+    fn pc(&self) -> u32 {
+        self.pc
+    }
+
+    fn step(&mut self, bus: &mut Bus, corrupt: u32) -> Result<(), Stop> {
+        let pc = self.pc;
+        let low = bus.fetch(pc)? ^ (corrupt & 0xffff);
+        let next = if low & 3 != 3 {
+            if !self.ext.c {
+                return Err(Stop::Undefined(pc, low));
+            }
+            self.compressed(bus, pc, low)?
+        } else if low & 0x1c == 0x1c {
+            // Encodings of 48 bits and more, which no extension here has.
+            return Err(Stop::Undefined(pc, low));
+        } else {
+            let high = bus.fetch(pc.wrapping_add(2))? ^ (corrupt >> 16);
+            self.full(bus, pc, low | (high << 16))?
+        };
+        self.pc = next;
+        Ok(())
+    }
+
+    fn size(&self, bus: &Bus) -> Result<u32, Stop> {
+        Ok(if bus.fetch(self.pc)? & 3 == 3 { 4 } else { 2 })
+    }
+
+    fn skip(&mut self, bus: &Bus) -> Result<(), Stop> {
+        let size = if bus.fetch(self.pc)? & 3 == 3 { 4 } else { 2 };
+        self.pc = self.pc.wrapping_add(size);
+        Ok(())
+    }
+
+    fn register(&mut self, reg: u8) -> &mut u32 {
+        &mut self.x[usize::from(reg) & 31]
+    }
+
+    fn result(&self) -> u32 {
+        self.x[10]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn architecture_strings() {
+        let e = Extensions::parse("rv32i2p1_m2p0_c2p0_zmmul1p0_zca1p0").unwrap();
+        assert!(e.m && e.c && e.zmmul && !e.a && !e.zbb);
+        let e = Extensions::parse("rv32imac").unwrap();
+        assert!(e.m && e.a && e.c && !e.f);
+        let e = Extensions::parse("rv32i2p1_m2p0_a2p1_c2p0_zba1p0_zbb1p0_zbs1p0_zbkb1p0_zcb1p0")
+            .unwrap();
+        assert!(e.zba && e.zbb && e.zbs && e.zbkb && e.zcb && !e.zbc);
+        assert!(Extensions::parse("rv64imac").is_none());
+        assert!(Extensions::parse("rv32e2p0_c2p0").is_none());
+    }
+
+    #[test]
+    fn compressed_offsets() {
+        // c.j -2: 0xbffd. c.beqz s0, -4: 0xdc75.
+        assert_eq!(cj(0xbffd) as i32, -2);
+        assert_eq!(cb(0xdc75) as i32, -4);
+    }
+
+    #[test]
+    fn carry_less_and_permutations() {
+        assert_eq!(clmul(0b101, 0b11), 0b1111);
+        assert_eq!(clmul(u32::MAX, u32::MAX) >> 32, 0x5555_5555);
+        assert_eq!(xperm(0x7654_3210, 0x0000_0123, 4), 0x0000_0123);
+        assert_eq!(xperm(0x4433_2211, 0x0001_0203, 8), 0x1122_3344);
+        assert_eq!(xperm(0x4433_2211, 0x0000_00ff, 8), 0x1111_1100);
+    }
+}

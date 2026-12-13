@@ -12,12 +12,13 @@
 #![cfg(feature = "leakage")]
 
 use side_channel_toolkit::fault::Verdict;
-use side_channel_toolkit::leakage::{Arg, Fault, Model, Program, tvla};
+use side_channel_toolkit::leakage::{Arg, Error, Event, Fault, Model, Program, Run, tvla};
 
 fn program() -> Program {
     let path = std::env::var("SIDE_CHANNEL_TOOLKIT_LEAKAGE_PROBES")
         .expect("SIDE_CHANNEL_TOOLKIT_LEAKAGE_PROBES: the path of the program of embedded/leakage");
-    Program::load(&std::fs::read(path).expect("the program")).expect("an ARMv6-M program")
+    Program::load(&std::fs::read(path).expect("the program"))
+        .expect("a program that the interpreter runs")
 }
 
 fn generator(seed: u64) -> impl FnMut() -> u32 {
@@ -58,6 +59,49 @@ fn u32s(bytes: &[u8]) -> Vec<u32> {
 fn shares(x: u32, rng: &mut impl FnMut() -> u32) -> [u32; 2] {
     let r = rng();
     [x ^ r, r]
+}
+
+#[path = "../embedded/leakage/src/isa.rs"]
+mod isa;
+
+/// The interpreter runs the functions of embedded/leakage/src/isa.rs, compiled for the target, to
+/// the results that the same functions give on the host: on words of fixed patterns, the extremes
+/// among them, and on random words, some of them small.
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn the_interpreter_computes_what_the_host_computes() {
+    let p = program();
+    let mut rng = generator(19);
+    let patterns = [
+        0,
+        u32::MAX,
+        0x8000_0000,
+        0x7fff_ffff,
+        1,
+        0xaaaa_aaaa,
+        0x5555_5555,
+        0x0000_ffff,
+    ];
+    let mut steps = 0usize;
+    for (name, check) in isa::CHECKS {
+        for round in 0..300 {
+            let x: [u32; 8] = core::array::from_fn(|i| match round {
+                0..8 => patterns[(round + i) % 8],
+                8..100 => rng() >> (rng() % 32),
+                _ => rng(),
+            });
+            let run = p
+                .call(name, &[words(&x), words(&[0; 8])])
+                .unwrap_or_else(|e| panic!("{name} on {x:08x?}: {e}"));
+            assert_eq!(u32s(&run.buffers[1]), check(&x), "{name} on {x:08x?}");
+            steps += run.steps.len();
+        }
+    }
+    eprintln!(
+        "{:?}: {} checks, {steps} instructions",
+        p.isa(),
+        isa::CHECKS.len()
+    );
 }
 
 #[test]
@@ -479,61 +523,185 @@ fn the_masked_drawing_of_a_shuffle_leaks_no_order_and_the_plain_one_does() {
     }
 }
 
-/// Every single fault in a comparison of unequal strings: a skip of each instruction, and a flip
-/// of each bit of the register each instruction writes. Returns the faults that make it return
-/// `pass` with the address of their instruction, the count of those that crash or hang, and the
-/// count of all.
+/// The model of a fault, for the tallies of a campaign.
+fn model(fault: &Fault) -> &'static str {
+    match *fault {
+        Fault::Skip { count: 1, .. } => "skip of one instruction",
+        Fault::Skip { count: 2, .. } => "skip of two instructions",
+        Fault::Skip { .. } => "skip of three instructions",
+        Fault::Flip { .. } => "flip of a bit of a result",
+        Fault::Set { value: 0, .. } => "result reset to zero",
+        Fault::Set { .. } => "result set to all ones",
+        Fault::Load { .. } => "flip of a bit loaded",
+        Fault::Store { .. } => "flip of a bit stored",
+        Fault::Instruction { .. } => "flip of a bit of an instruction",
+        _ => "other",
+    }
+}
+
+/// Every single fault of every model at the steps of `clean` whose instructions lie in `range`,
+/// each with the address of its instruction: skips of one to three instructions in a row, a flip
+/// of each bit of each register, load and store of the instruction, its results reset to zero and
+/// set to all ones, and a flip of each bit of the instruction as it is fetched.
+fn single_faults(clean: &Run, range: &std::ops::Range<u32>) -> Vec<(Fault, u32)> {
+    let mut faults = Vec::new();
+    for (step, s) in clean.steps.iter().enumerate() {
+        if !range.contains(&s.address) {
+            continue;
+        }
+        let mut add = |fault| faults.push((fault, s.address));
+        for count in 1..=3 {
+            add(Fault::Skip { step, count });
+        }
+        let (mut registers, mut loads, mut stores) = (0, Vec::new(), Vec::new());
+        for event in &s.events {
+            match *event {
+                Event::Register { .. } => registers += 1,
+                Event::Load { width, .. } => loads.push(width),
+                Event::Store { width, .. } => stores.push(width),
+                _ => {}
+            }
+        }
+        for bit in 0..32 * registers {
+            add(Fault::Flip { step, bit });
+        }
+        if registers > 0 {
+            add(Fault::Set { step, value: 0 });
+            add(Fault::Set {
+                step,
+                value: u32::MAX,
+            });
+        }
+        for (k, width) in loads.iter().enumerate() {
+            for bit in 0..8 * width {
+                add(Fault::Load {
+                    step,
+                    bit: 32 * k as u32 + bit,
+                });
+            }
+        }
+        for (k, width) in stores.iter().enumerate() {
+            for bit in 0..8 * width {
+                add(Fault::Store {
+                    step,
+                    bit: 32 * k as u32 + bit,
+                });
+            }
+        }
+        for bit in 0..8 * s.size {
+            add(Fault::Instruction { step, bit });
+        }
+    }
+    faults
+}
+
+/// The outcomes of the faults of one model.
+#[derive(Default, Debug)]
+struct Tally {
+    faults: usize,
+    /// The faults whose run the campaign judged bad, with the address of their instruction.
+    bad: Vec<(Fault, u32)>,
+    /// Runs that the processor would crash or hang on.
+    crashes: usize,
+    /// Runs that met an instruction that the interpreter does not run: outcomes the simulation
+    /// does not know.
+    unsupported: usize,
+}
+
+/// Injects each fault, judging each run with `bad`, and tallies the outcomes by model.
 fn campaign(
-    p: &Program,
-    function: &str,
-    pass: u32,
-    position: usize,
-) -> (Vec<(Fault, u32)>, usize, usize) {
+    faults: &[(Fault, u32)],
+    mut bad: impl FnMut(Fault) -> Result<bool, Error>,
+) -> std::collections::BTreeMap<&'static str, Tally> {
+    let mut tallies = std::collections::BTreeMap::<&'static str, Tally>::new();
+    for &(fault, address) in faults {
+        let tally = tallies.entry(model(&fault)).or_default();
+        tally.faults += 1;
+        match bad(fault) {
+            Ok(true) => tally.bad.push((fault, address)),
+            Ok(false) => {}
+            Err(e) if e.unsupported() => tally.unsupported += 1,
+            Err(_) => tally.crashes += 1,
+        }
+    }
+    tallies
+}
+
+/// Prints the tallies of a campaign.
+fn report(what: &str, tallies: &std::collections::BTreeMap<&'static str, Tally>) {
+    let total: usize = tallies.values().map(|t| t.faults).sum();
+    let bad: usize = tallies.values().map(|t| t.bad.len()).sum();
+    eprintln!("{what}: {total} single faults, {bad} bad");
+    for (model, t) in tallies {
+        eprintln!(
+            "  {model}: {} faults, {} bad, {} crashes or hangs, {} unsupported",
+            t.faults,
+            t.bad.len(),
+            t.crashes,
+            t.unsupported
+        );
+        for (fault, address) in &t.bad {
+            eprintln!("    {fault:?} at {address:#x}");
+        }
+    }
+}
+
+/// The model of faults that flip bits of instructions as they are fetched. Such a fault can turn an
+/// instruction into a branch, which skips any part of a function, or on Thumb-2 a 32-bit
+/// instruction into two 16-bit ones that write two registers, and compiled code cannot rule its
+/// effects out: the campaigns count them, and assert nothing of them.
+const INSTRUCTION: &str = "flip of a bit of an instruction";
+
+/// Asserts that no fault of the models on data, every model but [`INSTRUCTION`], is bad.
+fn assert_data_faults_harmless(
+    what: &str,
+    tallies: &std::collections::BTreeMap<&'static str, Tally>,
+) {
+    for (model, t) in tallies {
+        if *model != INSTRUCTION {
+            assert!(t.bad.is_empty(), "{what}: {model}: {:?}", t.bad);
+        }
+    }
+}
+
+/// The addresses of the function whose symbol contains `name`: from its start to the start of
+/// the next function.
+fn range_of(p: &Program, name: &str) -> std::ops::Range<u32> {
+    let start = p
+        .functions()
+        .find(|(n, _)| n.contains(name))
+        .map(|(_, address)| address)
+        .unwrap_or_else(|| panic!("{name} in the program"));
+    let end = p
+        .functions()
+        .map(|(_, address)| address)
+        .filter(|&a| a > start)
+        .min()
+        .unwrap_or(u32::MAX);
+    start..end
+}
+
+/// The arguments of a comparison of two strings of 16 bytes that differ at `position`.
+fn unequal(position: usize) -> [Arg; 3] {
     let a = [0x5au8; 16];
     let mut b = a;
     b[position] ^= 0x01;
-    let args = [
+    [
         Arg::Bytes(a.to_vec()),
         Arg::Bytes(b.to_vec()),
         Arg::Word(16),
-    ];
-    let clean = p.call(function, &args).unwrap();
-    assert_ne!(
-        clean.result, pass,
-        "{function} passes unequal strings without a fault"
-    );
-    let (mut passes, mut crashes, mut total) = (Vec::new(), 0, 0);
-    for (step, instruction) in clean.steps.iter().enumerate() {
-        let faults = std::iter::once(Fault::Skip { step })
-            .chain((0..32).map(|bit| Fault::Flip { step, bit }));
-        for fault in faults {
-            total += 1;
-            match p.call_with_fault(function, &args, fault) {
-                Ok(run) if run.result == pass => passes.push((fault, instruction.address)),
-                Ok(_) => {}
-                Err(_) => crashes += 1,
-            }
-        }
-    }
-    eprintln!(
-        "{function}, difference at {position}: {total} faults, {} passes, {crashes} crashes or hangs",
-        passes.len()
-    );
-    (passes, crashes, total)
+    ]
 }
 
-/// The address of `fault::eq_slices` in the program, found by its demangled name.
-fn eq_slices_address(p: &Program) -> u32 {
-    p.functions()
-        .find(|(name, _)| name.contains("5fault9eq_slices"))
-        .map(|(_, address)| address)
-        .expect("fault::eq_slices in the program")
-}
-
+/// Every single fault of every model in `fault::eq_slices` comparing unequal strings: none of the
+/// models on data makes it pass, and the flips of bits of instructions are counted. Faults in the
+/// caller's moves of the arguments can, by making both lengths zero or both pointers equal: the
+/// operands are only as safe as the code that computes them, as the docs of `fault` say, and the
+/// test counts them apart.
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
 fn no_single_fault_in_the_hardened_comparison_makes_it_pass() {
-    let p = program();
+    let mut p = program();
     let equal = p
         .call(
             "fault_eq_hardened",
@@ -545,40 +713,168 @@ fn no_single_fault_in_the_hardened_comparison_makes_it_pass() {
         )
         .unwrap();
     assert_eq!(equal.result, Verdict::PASS);
-    // Faults in the comparison itself must not pass. Faults in the caller's moves of the arguments
-    // can, by making both lengths zero or both pointers equal: the operands are only as safe as
-    // the code that computes them, as the docs of `fault` say.
-    let start = eq_slices_address(&p);
+    let inside = range_of(&p, "5fault9eq_slices");
     for position in [0, 7, 15] {
-        let (passes, _, _) = campaign(&p, "fault_eq_hardened", Verdict::PASS, position);
-        for (fault, address) in &passes {
-            let place = if *address >= start {
-                "in the comparison"
-            } else {
-                "in the caller"
-            };
-            eprintln!("  pass: {fault:?} at {address:#x}, {place}");
+        let args = unequal(position);
+        let clean = p.call("fault_eq_hardened", &args).unwrap();
+        assert_ne!(clean.result, Verdict::PASS, "unequal strings pass");
+        p.set_step_limit(4 * clean.steps.len() + 1000);
+        for (place, range) in [
+            ("in the comparison", inside.clone()),
+            ("in the caller", 0..inside.start),
+        ] {
+            let faults = single_faults(&clean, &range);
+            let tallies = campaign(&faults, |fault| {
+                p.call_with_fault("fault_eq_hardened", &args, fault)
+                    .map(|run| run.result == Verdict::PASS)
+            });
+            report(
+                &format!(
+                    "{:?}, fault::eq_slices, difference at {position}, {place}",
+                    p.isa()
+                ),
+                &tallies,
+            );
+            if place == "in the comparison" {
+                assert_data_faults_harmless("fault::eq_slices", &tallies);
+            }
         }
-        let within: Vec<_> = passes.iter().filter(|(_, a)| *a >= start).collect();
-        assert!(
-            within.is_empty(),
-            "single faults in the comparison make it pass: {within:?}"
-        );
     }
 }
 
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
 fn single_faults_make_the_plain_comparison_pass() {
-    let p = program();
-    let passes: usize = [0, 7, 15]
-        .iter()
-        .map(|&i| campaign(&p, "fault_eq_plain", 1, i).0.len())
-        .sum();
+    let mut p = program();
+    let mut passes = 0;
+    for position in [0, 7, 15] {
+        let args = unequal(position);
+        let clean = p.call("fault_eq_plain", &args).unwrap();
+        assert_eq!(clean.result, 0);
+        p.set_step_limit(4 * clean.steps.len() + 1000);
+        let faults = single_faults(&clean, &(0..u32::MAX));
+        let tallies = campaign(&faults, |fault| {
+            p.call_with_fault("fault_eq_plain", &args, fault)
+                .map(|run| run.result == 1)
+        });
+        passes += tallies.values().map(|t| t.bad.len()).sum::<usize>();
+        let summary: Vec<String> = tallies
+            .iter()
+            .map(|(m, t)| format!("{m} {}/{}", t.bad.len(), t.faults))
+            .collect();
+        eprintln!(
+            "{:?}, the plain comparison, difference at {position}, passes: {}",
+            p.isa(),
+            summary.join(", ")
+        );
+    }
     assert!(
         passes > 0,
         "no single fault makes the plain comparison pass: the campaign may not reach it"
     );
+}
+
+/// The verdicts of two comparisons combined by `Verdict::and`: every single fault of the models on
+/// data in `and` leaves a failed pair failed, whichever of the two failed, and the flips of bits
+/// of instructions are counted.
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn no_single_fault_in_the_combination_of_verdicts_makes_it_pass() {
+    let mut p = program();
+    let strings = |first: bool, second: bool| {
+        let mut s = vec![0x3cu8; 64];
+        if !first {
+            s[20] ^= 0x40;
+        }
+        if !second {
+            s[50] ^= 0x02;
+        }
+        [Arg::Bytes(s)]
+    };
+    assert_eq!(
+        p.call("fault_and", &strings(true, true)).unwrap().result,
+        Verdict::PASS
+    );
+    let inside = range_of(&p, "7Verdict3and");
+    for (first, second) in [(false, true), (true, false), (false, false)] {
+        let args = strings(first, second);
+        let clean = p.call("fault_and", &args).unwrap();
+        assert_ne!(clean.result, Verdict::PASS);
+        p.set_step_limit(4 * clean.steps.len() + 1000);
+        let faults = single_faults(&clean, &inside);
+        let tallies = campaign(&faults, |fault| {
+            p.call_with_fault("fault_and", &args, fault)
+                .map(|run| run.result == Verdict::PASS)
+        });
+        report(
+            &format!(
+                "{:?}, Verdict::and, first {}, second {}",
+                p.isa(),
+                if first { "passed" } else { "failed" },
+                if second { "passed" } else { "failed" }
+            ),
+            &tallies,
+        );
+        assert_data_faults_harmless("Verdict::and", &tallies);
+    }
+}
+
+/// `fault::release` on a failed verdict: every single fault of the models on data in it leaves the
+/// output independent of the secret, run with two secrets that differ in every bit, and the flips
+/// of bits of instructions are counted. A fault after which
+/// one run crashes and the other does not makes the crash depend on the secret: none of the
+/// faults on data may, and those on instructions are counted. An instruction turned by a flipped
+/// bit into a load through the register that holds a byte of the secret makes such a crash, and
+/// compiled code cannot rule that out: every byte of the secret passes through a register.
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn no_single_fault_in_a_release_lets_the_secret_out() {
+    let mut p = program();
+    let args = |b: u8, secret: u8| {
+        [
+            Arg::Bytes(vec![7; 16]),
+            Arg::Bytes(vec![b; 16]),
+            Arg::Bytes(vec![secret; 16]),
+            Arg::Bytes(vec![0; 16]),
+        ]
+    };
+    let passed = p.call("fault_release", &args(7, 0x5a)).unwrap();
+    assert_eq!(passed.buffers[3], vec![0x5a; 16]);
+    let failed = p.call("fault_release", &args(8, 0x5a)).unwrap();
+    assert_eq!(failed.buffers[3], vec![0; 16]);
+    p.set_step_limit(4 * failed.steps.len() + 1000);
+    let inside = range_of(&p, "5fault7release");
+    let faults = single_faults(&failed, &inside);
+    let mut crashes = std::collections::BTreeMap::<&'static str, Vec<Fault>>::new();
+    let tallies = campaign(&faults, |fault| {
+        let first = p.call_with_fault("fault_release", &args(8, 0x5a), fault);
+        let second = p.call_with_fault("fault_release", &args(8, 0xa5), fault);
+        match (first, second) {
+            (Ok(a), Ok(b)) => Ok(a.buffers[3] != b.buffers[3]),
+            (Err(e), Err(_)) => Err(e),
+            (Ok(_), Err(e)) | (Err(e), Ok(_)) => {
+                crashes.entry(model(&fault)).or_default().push(fault);
+                Err(e)
+            }
+        }
+    });
+    report(
+        &format!("{:?}, fault::release, verdict failed", p.isa()),
+        &tallies,
+    );
+    for (model, faults) in &crashes {
+        eprintln!(
+            "  {model}: {} crashes that depend on the secret",
+            faults.len()
+        );
+    }
+    assert_data_faults_harmless("fault::release", &tallies);
+    for (model, faults) in &crashes {
+        assert!(
+            *model == INSTRUCTION,
+            "{model} in release makes a crash depend on the secret: {faults:?}"
+        );
+    }
 }
 
 /// The random 32-bit words of the probes with three shares, `WORDS3` in embedded/leakage.

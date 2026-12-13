@@ -5,6 +5,8 @@
 #![no_std]
 #![no_main]
 
+mod isa;
+
 use side_channel_toolkit::{
     ct::Mask,
     fault,
@@ -208,11 +210,26 @@ pub extern "C" fn leak_mask_mod_from_boolean_3329_3(
     // of the probe rather than of the conversion.
     let (s0, s1, s2): (u32, u32, u32);
     // SAFETY: the block reads three words at `a`, valid, and writes only its outputs.
+    #[cfg(target_arch = "arm")]
     unsafe {
         core::arch::asm!(
             "ldr {0}, [{a}]",
             "ldr {1}, [{a}, #4]",
             "ldr {2}, [{a}, #8]",
+            out(reg) s0,
+            out(reg) s1,
+            out(reg) s2,
+            a = in(reg) a.as_ptr(),
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    // SAFETY: as above.
+    #[cfg(target_arch = "riscv32")]
+    unsafe {
+        core::arch::asm!(
+            "lw {0}, 0({a})",
+            "lw {1}, 4({a})",
+            "lw {2}, 8({a})",
             out(reg) s0,
             out(reg) s1,
             out(reg) s2,
@@ -310,6 +327,21 @@ pub extern "C" fn fault_eq_hardened(a: *const u8, b: *const u8, len: usize) -> u
         )
     };
     fault::eq_slices(a, b).code()
+}
+
+/// The verdicts of two comparisons of 16 bytes, of the first two strings of `strings` and of the
+/// last two, combined: the code.
+#[unsafe(no_mangle)]
+pub extern "C" fn fault_and(strings: &[u8; 64]) -> u32 {
+    let first = fault::eq_slices(&strings[..16], &strings[16..32]);
+    let second = fault::eq_slices(&strings[32..48], &strings[48..]);
+    first.and(second).code()
+}
+
+/// The release of 16 secret bytes into `out` on the verdict of a comparison of `a` and `b`.
+#[unsafe(no_mangle)]
+pub extern "C" fn fault_release(a: &[u8; 16], b: &[u8; 16], secret: &[u8; 16], out: &mut [u8; 16]) {
+    fault::release(fault::eq_slices(a, b), secret, out);
 }
 
 /// The plain constant-time comparison: 1 if equal, else 0.
