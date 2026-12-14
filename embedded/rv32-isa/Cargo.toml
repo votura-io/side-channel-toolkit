@@ -1,0 +1,20 @@
+# The instructions of RV32 that the interpreter of `side_channel_toolkit::leakage` runs, each on
+# random registers and memory, for the comparison of the interpreter with QEMU in
+# tests/leakage_qemu.rs (scripts/leakage-qemu.sh). Not part of the published crate.
+[package]
+name = "side-channel-toolkit-rv32-isa"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "rv32-isa"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+debug = false

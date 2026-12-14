@@ -310,6 +310,24 @@ jobs:
         env:
           SIDE_CHANNEL_TOOLKIT_LEAKAGE_PROBES: embedded/leakage/target/${{ matrix.target }}/release/leakage-probes
 
+  # The RV32 interpreter of `leakage` against QEMU (scripts/leakage-qemu.sh): embedded/rv32-isa
+  # runs every instruction that the interpreter knows, on random registers and memory, under
+  # qemu-system-riscv32 and in the interpreter, and every round must give the same words.
+  leakage-qemu:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends curl ca-certificates git gcc libc6-dev \
+            qemu-system-misc
+      - uses: actions/checkout@v7
+      - run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+            --default-toolchain stable -t riscv32imac-unknown-none-elf
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: scripts/leakage-qemu.sh
+
   # The assembly of the primitives on Thumb-1, Thumb-2, A32, RV32 and RV64, with both back ends,
   # on Rust 1.85 and stable (scripts/probe-branches.sh): no conditional branch, and on RISC-V only
   # instructions on Zkt's list. And ct-asmcheck on the same probes and their leaky twins

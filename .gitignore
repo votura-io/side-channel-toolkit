@@ -2,3 +2,4 @@
 /embedded/target
 /embedded/probes/target
 /embedded/leakage/target
+/embedded/rv32-isa/target

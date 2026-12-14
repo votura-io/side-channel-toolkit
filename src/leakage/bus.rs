@@ -153,10 +153,14 @@ impl Bus {
             }
         }
         self.loads += 1;
+        // The aligned word, for the memory bus: an access that the architecture allows across two
+        // words moves the first of them here.
+        let word = self.memory.read(address & !3, 4).unwrap_or(value);
         self.events.push(Event::Load {
             address,
             value,
             width,
+            word,
         });
         Ok(value)
     }
@@ -185,5 +189,10 @@ impl Bus {
     /// A register written, from `old` to `new`.
     pub(crate) fn register(&mut self, reg: u8, old: u32, new: u32) {
         self.events.push(Event::Register { reg, old, new });
+    }
+
+    /// A register read as an operand onto operand bus `bus`, 0 or 1 ([`Event::Read`]).
+    pub(crate) fn read(&mut self, bus: u8, reg: u8, value: u32) {
+        self.events.push(Event::Read { reg, value, bus });
     }
 }

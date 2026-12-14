@@ -23,6 +23,11 @@ const SP: usize = 13;
 const LR: usize = 14;
 const PC: usize = 15;
 
+/// The operand buses of the bus model: `A` takes Rn and the base of an address, `B` takes Rm, then
+/// the data of a store and any further register that an instruction reads.
+const A: u8 = 0;
+const B: u8 = 1;
+
 /// The architecture of a program, as far as its instructions go.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Arch {
@@ -217,6 +222,16 @@ impl Thumb {
         bus.register(reg as u8, old, value);
     }
 
+    /// Reads register `reg` as an operand onto operand bus `port` of the bus model. PC, which
+    /// reads as an address, drives no bus.
+    fn read(&self, bus: &mut Bus, port: u8, reg: usize) -> u32 {
+        let value = self.r[reg];
+        if reg != PC {
+            bus.read(port, reg as u8, value);
+        }
+        value
+    }
+
     fn nz(&mut self, value: u32) {
         self.n = value >> 31 != 0;
         self.z = value == 0;
@@ -303,8 +318,8 @@ impl Thumb {
         match op >> 11 {
             // LSLS, LSRS, ASRS by an immediate, and MOVS between low registers.
             0b00000..=0b00010 => {
-                let (x, carry) =
-                    shift_imm(op >> 11, (op >> 6) & 31, self.r[r((op >> 3) & 7)], self.c);
+                let m = self.read(bus, B, r((op >> 3) & 7));
+                let (x, carry) = shift_imm(op >> 11, (op >> 6) & 31, m, self.c);
                 self.set(bus, r(op & 7), x);
                 if s {
                     self.nz(x);
@@ -313,11 +328,11 @@ impl Thumb {
             }
             // ADDS, SUBS with a register or a 3-bit immediate.
             0b00011 => {
-                let n = self.r[r((op >> 3) & 7)];
+                let n = self.read(bus, A, r((op >> 3) & 7));
                 let operand = if op & (1 << 10) != 0 {
                     (op >> 6) & 7
                 } else {
-                    self.r[r((op >> 6) & 7)]
+                    self.read(bus, B, r((op >> 6) & 7))
                 };
                 let (x, c, v) = if op & (1 << 9) != 0 {
                     add_with_carry(n, !operand, true)
@@ -341,14 +356,16 @@ impl Thumb {
                         }
                     }
                     1 => {
-                        let (x, c, v) = add_with_carry(self.r[d], !imm, true);
+                        let n = self.read(bus, A, d);
+                        let (x, c, v) = add_with_carry(n, !imm, true);
                         self.flags(x, c, v);
                     }
                     k => {
+                        let n = self.read(bus, A, d);
                         let (x, c, v) = if k == 2 {
-                            add_with_carry(self.r[d], imm, false)
+                            add_with_carry(n, imm, false)
                         } else {
-                            add_with_carry(self.r[d], !imm, true)
+                            add_with_carry(n, !imm, true)
                         };
                         self.set(bus, d, x);
                         if s {
@@ -360,8 +377,22 @@ impl Thumb {
             // Data processing on two low registers.
             0b01000 if op & (1 << 10) == 0 => {
                 let d = r(op & 7);
-                let m = self.r[r((op >> 3) & 7)];
-                let n = self.r[d];
+                let low = r((op >> 3) & 7);
+                // `n` is the register in bits 0 to 2, `m` the one in bits 3 to 5, read onto the
+                // buses as the encodings name them: Rdn and Rm, but Rm alone for MVN, Rn alone for
+                // RSB, and Rn, then Rdm, for MUL.
+                let (n, m) = match (op >> 6) & 15 {
+                    15 => (self.r[d], self.read(bus, B, low)),
+                    9 => (self.r[d], self.read(bus, A, low)),
+                    13 => {
+                        let m = self.read(bus, A, low);
+                        (self.read(bus, B, d), m)
+                    }
+                    _ => {
+                        let n = self.read(bus, A, d);
+                        (n, self.read(bus, B, low))
+                    }
+                };
                 match (op >> 6) & 15 {
                     // AND, EOR, ORR, BIC, MVN.
                     k @ (0 | 1 | 12 | 14 | 15) => {
@@ -428,8 +459,19 @@ impl Thumb {
             0b01000 => {
                 let m_reg = r((op >> 3) & 15);
                 let d = r((op & 7) | ((op >> 4) & 8));
-                let m = if m_reg == PC { pcv } else { self.r[m_reg] };
-                let n = if d == PC { pcv } else { self.r[d] };
+                // ADD and CMP read Rdn and Rm, MOV, BX and BLX Rm alone.
+                let n = if d == PC {
+                    pcv
+                } else if (op >> 8) & 3 < 2 {
+                    self.read(bus, A, d)
+                } else {
+                    self.r[d]
+                };
+                let m = if m_reg == PC {
+                    pcv
+                } else {
+                    self.read(bus, B, m_reg)
+                };
                 match (op >> 8) & 3 {
                     0 => {
                         let x = n.wrapping_add(m);
@@ -472,12 +514,14 @@ impl Thumb {
             }
             // Loads and stores with a register offset.
             0b01010 | 0b01011 => {
-                let address = self.r[r((op >> 3) & 7)].wrapping_add(self.r[r((op >> 6) & 7)]);
+                let base = self.read(bus, A, r((op >> 3) & 7));
+                let address = base.wrapping_add(self.read(bus, B, r((op >> 6) & 7)));
                 let t = r(op & 7);
                 match (op >> 9) & 7 {
-                    0 => self.store(bus, address, 4, self.r[t], false)?,
-                    1 => self.store(bus, address, 2, self.r[t], false)?,
-                    2 => self.store(bus, address, 1, self.r[t], false)?,
+                    k @ 0..=2 => {
+                        let value = self.read(bus, B, t);
+                        self.store(bus, address, 4 >> k, value, false)?;
+                    }
                     k => {
                         let x = match k {
                             3 => sign_extend(self.load(bus, address, 1, false)?, 8),
@@ -493,7 +537,7 @@ impl Thumb {
             // Loads and stores with an immediate offset.
             0b01100..=0b10001 => {
                 let imm = (op >> 6) & 31;
-                let n = self.r[r((op >> 3) & 7)];
+                let n = self.read(bus, A, r((op >> 3) & 7));
                 let t = r(op & 7);
                 let (width, load) = match op >> 11 {
                     0b01100 => (4, false),
@@ -508,18 +552,20 @@ impl Thumb {
                     let x = self.load(bus, address, width, false)?;
                     self.set(bus, t, x);
                 } else {
-                    self.store(bus, address, width, self.r[t], false)?;
+                    let value = self.read(bus, B, t);
+                    self.store(bus, address, width, value, false)?;
                 }
             }
             // STR, LDR relative to SP.
             0b10010 | 0b10011 => {
-                let address = self.r[SP].wrapping_add((op & 0xff) << 2);
+                let address = self.read(bus, A, SP).wrapping_add((op & 0xff) << 2);
                 let t = r((op >> 8) & 7);
                 if op & (1 << 11) != 0 {
                     let x = self.load(bus, address, 4, false)?;
                     self.set(bus, t, x);
                 } else {
-                    self.store(bus, address, 4, self.r[t], false)?;
+                    let value = self.read(bus, B, t);
+                    self.store(bus, address, 4, value, false)?;
                 }
             }
             // ADR, and ADD to SP.
@@ -529,17 +575,18 @@ impl Thumb {
                 (pcv & !3).wrapping_add((op & 0xff) << 2),
             ),
             0b10101 => {
-                let x = self.r[SP].wrapping_add((op & 0xff) << 2);
+                let x = self.read(bus, A, SP).wrapping_add((op & 0xff) << 2);
                 self.set(bus, r((op >> 8) & 7), x);
             }
             // Miscellaneous.
             0b10110 | 0b10111 => match (op >> 8) & 15 {
                 0b0000 => {
                     let imm = (op & 0x7f) << 2;
+                    let base = self.read(bus, A, SP);
                     let sp = if op & (1 << 7) != 0 {
-                        self.r[SP].wrapping_sub(imm)
+                        base.wrapping_sub(imm)
                     } else {
-                        self.r[SP].wrapping_add(imm)
+                        base.wrapping_add(imm)
                     };
                     self.set(bus, SP, sp);
                 }
@@ -550,13 +597,14 @@ impl Thumb {
                     }
                     let offset = (((op >> 9) & 1) << 6) | (((op >> 3) & 31) << 1);
                     let nonzero = op & (1 << 11) != 0;
-                    if bus.decide((self.r[r(op & 7)] != 0) == nonzero) {
+                    let n = self.read(bus, A, r(op & 7));
+                    if bus.decide((n != 0) == nonzero) {
                         next = pcv.wrapping_add(offset);
                     }
                 }
                 // SXTH, SXTB, UXTH, UXTB.
                 0b0010 => {
-                    let m = self.r[r((op >> 3) & 7)];
+                    let m = self.read(bus, B, r((op >> 3) & 7));
                     let x = match (op >> 6) & 3 {
                         0 => sign_extend(m & 0xffff, 16),
                         1 => sign_extend(m & 0xff, 8),
@@ -574,10 +622,11 @@ impl Thumb {
                     if list == 0 {
                         return Err(undefined);
                     }
-                    let start = self.r[SP].wrapping_sub(4 * list.count_ones());
+                    let start = self.read(bus, A, SP).wrapping_sub(4 * list.count_ones());
                     let mut address = start;
                     for reg in (0..16).filter(|i| list & (1 << i) != 0) {
-                        self.store(bus, address, 4, self.r[reg], true)?;
+                        let value = self.read(bus, B, reg);
+                        self.store(bus, address, 4, value, true)?;
                         address = address.wrapping_add(4);
                     }
                     self.set(bus, SP, start);
@@ -585,7 +634,7 @@ impl Thumb {
                 // CPS: the system state.
                 0b0110 => return Err(Stop::Unsupported(pc, op)),
                 0b1010 => {
-                    let m = self.r[r((op >> 3) & 7)];
+                    let m = self.read(bus, B, r((op >> 3) & 7));
                     let x = match (op >> 6) & 3 {
                         0 => m.swap_bytes(),
                         1 => ((m & 0x00ff_00ff) << 8) | ((m >> 8) & 0x00ff_00ff),
@@ -600,7 +649,7 @@ impl Thumb {
                     if list == 0 {
                         return Err(undefined);
                     }
-                    let mut address = self.r[SP];
+                    let mut address = self.read(bus, A, SP);
                     for reg in (0..8).filter(|i| op & (1 << i) != 0) {
                         let x = self.load(bus, address, 4, true)?;
                         self.set(bus, reg, x);
@@ -631,13 +680,14 @@ impl Thumb {
                     return Err(undefined);
                 }
                 let load = op & (1 << 11) != 0;
-                let mut address = self.r[n];
+                let mut address = self.read(bus, A, n);
                 for reg in (0..8).filter(|i| list & (1 << i) != 0) {
                     if load {
                         let x = self.load(bus, address, 4, true)?;
                         self.set(bus, reg, x);
                     } else {
-                        self.store(bus, address, 4, self.r[reg], true)?;
+                        let value = self.read(bus, B, reg);
+                        self.store(bus, address, 4, value, true)?;
                     }
                     address = address.wrapping_add(4);
                 }
@@ -787,7 +837,7 @@ impl Thumb {
                 if mask == 0 || mask & 1 != 0 && !self.arch.dsp {
                     return Err(undefined);
                 }
-                let x = self.r[(hw1 & 15) as usize];
+                let x = self.read(bus, A, (hw1 & 15) as usize);
                 if mask & 2 != 0 {
                     self.n = x >> 31 != 0;
                     self.z = (x >> 30) & 1 != 0;
@@ -843,7 +893,8 @@ impl Thumb {
         if d == PC && !s || n == PC && !matches!(op, 0b0010 | 0b0011) {
             return Err(undefined);
         }
-        let rn = self.r[n];
+        // Rn, but not in MOV and MVN, whose Rn is PC.
+        let rn = if n == PC { 0 } else { self.read(bus, A, n) };
         match op {
             // AND, TST, BIC, ORR, MOV, ORN, MVN, EOR, TEQ.
             0b0000..=0b0100 => {
@@ -907,7 +958,13 @@ impl Thumb {
         if d == PC || hw2 & (1 << 5) != 0 && op & 0b10001 == 0b10000 {
             return Err(undefined);
         }
-        let rn = self.r[n];
+        // Rn, but not in MOVW and MOVT, whose Rn field is a part of the immediate, nor where it is
+        // PC, in ADR and BFC.
+        let rn = if n == PC || matches!(op, 0b00100 | 0b01100) {
+            0
+        } else {
+            self.read(bus, A, n)
+        };
         let align = pc.wrapping_add(4) & !3;
         let x = match op {
             0b00000 if n == PC => align.wrapping_add(imm12),
@@ -915,7 +972,7 @@ impl Thumb {
             0b01010 if n == PC => align.wrapping_sub(imm12),
             0b01010 => rn.wrapping_sub(imm12),
             0b00100 => imm16,
-            0b01100 => (self.r[d] & 0xffff) | (imm16 << 16),
+            0b01100 => (self.read(bus, B, d) & 0xffff) | (imm16 << 16),
             _ if n == PC && op != 0b10110 => return Err(undefined),
             // SSAT16 and USAT16, without a shift.
             0b10010 | 0b11010 if imm5 == 0 => {
@@ -967,7 +1024,7 @@ impl Thumb {
                 }
                 let mask = low(last - imm5 + 1) << imm5;
                 let source = if n == PC { 0 } else { rn };
-                (self.r[d] & !mask) | ((source << imm5) & mask)
+                (self.read(bus, B, d) & !mask) | ((source << imm5) & mask)
             }
             _ => return Err(undefined),
         };
@@ -993,8 +1050,9 @@ impl Thumb {
         {
             return Err(undefined);
         }
-        let (shifted, carry) = shift_imm(kind, imm5, self.r[m], self.c);
-        let rn = self.r[n];
+        // Rn, but not in MOV and MVN, whose Rn is PC, then Rm.
+        let rn = if n == PC { 0 } else { self.read(bus, A, n) };
+        let (shifted, carry) = shift_imm(kind, imm5, self.read(bus, B, m), self.c);
         match op {
             0b0000..=0b0100 => {
                 let x = match op {
@@ -1064,7 +1122,15 @@ impl Thumb {
         if hw2 & 0xf000 != 0xf000 || d == PC || m == PC || d == SP || m == SP {
             return Err(undefined);
         }
-        let (rn, rm) = (self.r[n], self.r[m]);
+        // Rn and Rm, but Rm alone in REV, REV16, RBIT, REVSH and CLZ, whose Rn field repeats it,
+        // and in the extensions without an addition, whose Rn is PC.
+        let misc = op1 & 0b1100 == 0b1000 && op2 & 0b1100 == 0b1000;
+        let rn = if n == PC || misc && matches!(op1 & 3, 1 | 3) {
+            self.r[n]
+        } else {
+            self.read(bus, A, n)
+        };
+        let rm = self.read(bus, B, m);
         let dsp = self.arch.dsp;
         let x = if op1 & 8 == 0 && op2 == 0 {
             // LSL, LSR, ASR, ROR by a register.
@@ -1228,9 +1294,10 @@ impl Thumb {
         if op1 != 0 && !self.arch.dsp {
             return Err(undefined);
         }
-        let (rn, rm) = (self.r[n], self.r[m]);
+        let rn = self.read(bus, A, n);
+        let rm = self.read(bus, B, m);
         let accumulate = a != PC;
-        let ra = if accumulate { self.r[a] } else { 0 };
+        let ra = if accumulate { self.read(bus, B, a) } else { 0 };
         let sra = i64::from(ra as i32);
         let wide = |x: u32| i64::from(x as i32);
         let mut overflow = false;
@@ -1305,7 +1372,8 @@ impl Thumb {
         if bad(n) || bad(m) || bad(hi) {
             return Err(undefined);
         }
-        let (rn, rm) = (self.r[n], self.r[m]);
+        let rn = self.read(bus, A, n);
+        let rm = self.read(bus, B, m);
         if op2 == 15 && (op1 == 1 || op1 == 3) {
             // SDIV, UDIV: a division by zero gives zero, as without DIV_0_TRP.
             if lo != PC {
@@ -1322,7 +1390,13 @@ impl Thumb {
         if bad(lo) || lo == hi {
             return Err(undefined);
         }
-        let accumulator = (u64::from(self.r[hi]) << 32) | u64::from(self.r[lo]);
+        // The accumulating forms read RdLo and RdHi, SMULL and UMULL neither.
+        let accumulator = if op1 >= 4 {
+            let low = self.read(bus, B, lo);
+            (u64::from(self.read(bus, B, hi)) << 32) | u64::from(low)
+        } else {
+            0
+        };
         let signed = |x: u32| i64::from(x as i32);
         let dsp = self.arch.dsp;
         let result: u64 = match (op1, op2) {
@@ -1346,7 +1420,7 @@ impl Thumb {
             }
             (6, 0) => (u64::from(rn) * u64::from(rm)).wrapping_add(accumulator),
             (6, 6) if dsp => {
-                u64::from(rn) * u64::from(rm) + u64::from(self.r[lo]) + u64::from(self.r[hi])
+                u64::from(rn) * u64::from(rm) + (accumulator & 0xffff_ffff) + (accumulator >> 32)
             }
             _ => return Err(undefined),
         };
@@ -1373,7 +1447,7 @@ impl Thumb {
         {
             return Err(undefined);
         }
-        let base = self.r[n];
+        let base = self.read(bus, A, n);
         let (start, end) = match op {
             0b01 => (base, base.wrapping_add(4 * count)),
             0b10 => {
@@ -1394,7 +1468,8 @@ impl Thumb {
                     self.set(bus, reg, x);
                 }
             } else {
-                self.store(bus, address, 4, self.r[reg], true)?;
+                let value = self.read(bus, B, reg);
+                self.store(bus, address, 4, value, true)?;
             }
             address = address.wrapping_add(4);
         }
@@ -1419,7 +1494,7 @@ impl Thumb {
             if n == PC && !(op1 == 1 && op2 == 1 && op3 < 2) {
                 return Err(undefined);
             }
-            let base = self.r[n];
+            let base = if n == PC { 0 } else { self.read(bus, A, n) };
             match (op1, op2) {
                 // STREX, LDREX, with an offset of words.
                 (0, 0) => {
@@ -1437,7 +1512,7 @@ impl Thumb {
                 }
                 // TBB, TBH.
                 (1, 1) if op3 < 2 => {
-                    let index = self.r[m_of(hw2)];
+                    let index = self.read(bus, B, m_of(hw2));
                     let table = if n == PC { next } else { base };
                     let entry = if op3 == 0 {
                         self.load(bus, table.wrapping_add(index), 1, false)?
@@ -1473,7 +1548,8 @@ impl Thumb {
                     } else if exclusive {
                         self.exclusive_store(bus, base, width, t, m_of(hw2))?;
                     } else {
-                        self.store(bus, base, width, self.r[t], true)?;
+                        let value = self.read(bus, B, t);
+                        self.store(bus, base, width, value, true)?;
                     }
                 }
                 _ => return Err(undefined),
@@ -1485,7 +1561,11 @@ impl Thumb {
         if bad(t) || bad(t2) || l && t == t2 || w && (n == t || n == t2) || n == PC && (!l || w) {
             return Err(undefined);
         }
-        let base = if n == PC { next & !3 } else { self.r[n] };
+        let base = if n == PC {
+            next & !3
+        } else {
+            self.read(bus, A, n)
+        };
         let imm = (hw2 & 0xff) << 2;
         let offset = if u {
             base.wrapping_add(imm)
@@ -1502,8 +1582,10 @@ impl Thumb {
             self.set(bus, t, x);
             self.set(bus, t2, y);
         } else {
-            self.store(bus, address, 4, self.r[t], true)?;
-            self.store(bus, address.wrapping_add(4), 4, self.r[t2], true)?;
+            let value = self.read(bus, B, t);
+            self.store(bus, address, 4, value, true)?;
+            let value = self.read(bus, B, t2);
+            self.store(bus, address.wrapping_add(4), 4, value, true)?;
             if w {
                 self.set(bus, n, offset);
             }
@@ -1528,7 +1610,8 @@ impl Thumb {
             return Err(Stop::Alignment(address));
         }
         let status = if self.exclusive {
-            self.store(bus, address, width, self.r[t], true)?;
+            let value = self.read(bus, B, t);
+            self.store(bus, address, width, value, true)?;
             0
         } else {
             1
@@ -1566,7 +1649,7 @@ impl Thumb {
                 align.wrapping_sub(hw2 & 0xfff)
             }
         } else if imm12_form {
-            self.r[n].wrapping_add(hw2 & 0xfff)
+            self.read(bus, A, n).wrapping_add(hw2 & 0xfff)
         } else {
             let op2 = (hw2 >> 6) & 63;
             if op2 == 0 {
@@ -1574,7 +1657,8 @@ impl Thumb {
                 if bad(m) {
                     return Err(undefined);
                 }
-                self.r[n].wrapping_add(self.r[m] << ((hw2 >> 4) & 3))
+                let base = self.read(bus, A, n);
+                base.wrapping_add(self.read(bus, B, m) << ((hw2 >> 4) & 3))
             } else if op2 & 0b10_0100 == 0b10_0100 || op2 & 0b11_1100 == 0b11_0000 {
                 let (p, u, w) = (
                     hw2 & (1 << 10) != 0,
@@ -1582,10 +1666,11 @@ impl Thumb {
                     hw2 & (1 << 8) != 0,
                 );
                 let imm8 = hw2 & 0xff;
+                let base = self.read(bus, A, n);
                 let offset = if u {
-                    self.r[n].wrapping_add(imm8)
+                    base.wrapping_add(imm8)
                 } else {
-                    self.r[n].wrapping_sub(imm8)
+                    base.wrapping_sub(imm8)
                 };
                 if w {
                     if n == t {
@@ -1593,10 +1678,10 @@ impl Thumb {
                     }
                     writeback = Some(offset);
                 }
-                if p { offset } else { self.r[n] }
+                if p { offset } else { base }
             } else if op2 & 0b11_1100 == 0b11_1000 {
                 // The unprivileged LDRT and STRT, which run as the others in Thread mode.
-                self.r[n].wrapping_add(hw2 & 0xff)
+                self.read(bus, A, n).wrapping_add(hw2 & 0xff)
             } else {
                 return Err(undefined);
             }
@@ -1627,7 +1712,8 @@ impl Thumb {
             if t == PC {
                 return Err(undefined);
             }
-            self.store(bus, address, width, self.r[t], false)?;
+            let value = self.read(bus, B, t);
+            self.store(bus, address, width, value, false)?;
             if let Some(a) = writeback {
                 self.set(bus, n, a);
             }
@@ -1758,6 +1844,81 @@ mod tests {
         for _ in 0..steps {
             bus.begin(None, None);
             core.step(bus, 0).unwrap();
+        }
+    }
+
+    /// The registers that each instruction reads, in order, and onto which operand bus of the bus
+    /// model: A for Rn and the base of an address, B for Rm, the data of a store and further
+    /// registers, nothing for immediates. The encodings are those that LLVM assembles.
+    #[test]
+    fn instructions_read_their_operands_onto_their_buses() {
+        use crate::leakage::Event;
+        let reads = |arch: Arch, code: &[u16], small: &[usize]| {
+            let (mut core, mut bus) = machine(arch, code);
+            // Addresses in the RAM, and small offsets where an instruction adds two registers.
+            for (i, r) in core.r[..13].iter_mut().enumerate() {
+                *r = if small.contains(&i) {
+                    0x10
+                } else {
+                    0x2000_0100 + 0x20 * i as u32
+                };
+            }
+            bus.begin(None, None);
+            core.step(&mut bus, 0).unwrap();
+            bus.events
+                .iter()
+                .filter_map(|e| match *e {
+                    Event::Read { reg, bus, .. } => Some((reg, bus)),
+                    _ => None,
+                })
+                .collect::<std::vec::Vec<_>>()
+        };
+        // The code, the registers read with their buses, the architecture, and the registers
+        // that hold small offsets.
+        type Case = (&'static [u16], &'static [(u8, u8)], Arch, &'static [usize]);
+        let cases: [Case; 26] = [
+            // `adds r0, r1, r2`, `movs r0, r1`, `mvns r0, r1`, `muls r0, r1, r0`,
+            // `rsbs r0, r1, #0`, `ands r0, r1`.
+            (&[0x1888], &[(1, A), (2, B)], V6, &[]),
+            (&[0x0008], &[(1, B)], V6, &[]),
+            (&[0x43c8], &[(1, B)], V6, &[]),
+            (&[0x4348], &[(1, A), (0, B)], V6, &[]),
+            (&[0x4248], &[(1, A)], V6, &[]),
+            (&[0x4008], &[(0, A), (1, B)], V6, &[]),
+            // `str r2, [r1, #4]`, `str r3, [r1, r2]`, `push {r4, r5, lr}`, `ldr r0, [r1, #4]`.
+            (&[0x604a], &[(1, A), (2, B)], V6, &[]),
+            (&[0x508b], &[(1, A), (2, B), (3, B)], V6, &[2]),
+            (&[0xb530], &[(13, A), (4, B), (5, B), (14, B)], V6, &[]),
+            (&[0x6848], &[(1, A)], V6, &[]),
+            // `cmp r0, #5`, `mov r8, r1`, `add r0, r8`, `movs r0, #5`, `uxtb r0, r1`.
+            (&[0x2805], &[(0, A)], V6, &[]),
+            (&[0x4688], &[(1, B)], V6, &[]),
+            (&[0x4440], &[(0, A), (8, B)], V6, &[]),
+            (&[0x2005], &[], V6, &[]),
+            (&[0xb2c8], &[(1, B)], V6, &[]),
+            // `add.w r0, r1, r2, lsl #2`, `mla r0, r1, r2, r3`, `umlal r0, r1, r2, r3`.
+            (&[0xeb01, 0x0082], &[(1, A), (2, B)], V7EM, &[]),
+            (&[0xfb01, 0x3002], &[(1, A), (2, B), (3, B)], V7EM, &[]),
+            (
+                &[0xfbe2, 0x0103],
+                &[(2, A), (3, B), (0, B), (1, B)],
+                V7EM,
+                &[],
+            ),
+            // `strd r2, r3, [r1, #8]`, `clz r0, r1`, `movw r0, #0x1234`, `movt r0, #0x1234`.
+            (&[0xe9c1, 0x2302], &[(1, A), (2, B), (3, B)], V7EM, &[]),
+            (&[0xfab1, 0xf081], &[(1, B)], V7EM, &[]),
+            (&[0xf241, 0x2034], &[], V7EM, &[]),
+            (&[0xf2c1, 0x2034], &[(0, B)], V7EM, &[]),
+            // `orr r0, r1, #0xff`, `mov.w r0, #0xff`, `ldr.w r0, [r1, r2, lsl #2]`,
+            // `uxtab r0, r1, r2`.
+            (&[0xf041, 0x00ff], &[(1, A)], V7EM, &[]),
+            (&[0xf04f, 0x00ff], &[], V7EM, &[]),
+            (&[0xf851, 0x0022], &[(1, A), (2, B)], V7EM, &[2]),
+            (&[0xfa51, 0xf082], &[(1, A), (2, B)], V7EM, &[]),
+        ];
+        for (code, expected, arch, small) in cases {
+            assert_eq!(reads(arch, code, small), expected, "{code:04x?}");
         }
     }
 

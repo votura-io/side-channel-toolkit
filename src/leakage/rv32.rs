@@ -233,6 +233,16 @@ impl Rv32 {
         }
     }
 
+    /// Reads register `reg` as an operand onto operand bus `port` of the bus model: 0 for rs1, 1
+    /// for rs2 and the data of a store. The zero register drives no bus.
+    fn read(&self, bus: &mut Bus, port: u8, reg: usize) -> u32 {
+        let value = self.x[reg];
+        if reg != 0 {
+            bus.read(port, reg as u8, value);
+        }
+        value
+    }
+
     fn load(&self, bus: &mut Bus, address: u32, width: u32) -> Result<u32, Stop> {
         if address % width != 0 {
             return Err(Stop::Alignment(address));
@@ -279,12 +289,15 @@ impl Rv32 {
                 let (r1, r2) = (saved((c >> 7) & 7), saved((c >> 2) & 7));
                 match (c >> 5) & 3 {
                     0b01 if r1 != r2 => {
-                        let (a0, a1) = (self.x[10], self.x[11]);
+                        // Two moves, each `addi` from its register.
+                        let a0 = self.read(bus, 0, 10);
+                        let a1 = self.read(bus, 0, 11);
                         self.set(bus, r1, a0);
                         self.set(bus, r2, a1);
                     }
                     0b11 => {
-                        let (v1, v2) = (self.x[r1], self.x[r2]);
+                        let v1 = self.read(bus, 0, r1);
+                        let v2 = self.read(bus, 0, r2);
                         self.set(bus, 10, v1);
                         self.set(bus, 11, v2);
                     }
@@ -311,13 +324,14 @@ impl Rv32 {
                     _ => x - 16 < saved,
                 };
                 let frame = (4 * (saved as u32 + 1)).next_multiple_of(16) + 16 * ((c >> 2) & 3);
-                let sp = self.x[2];
+                let sp = self.read(bus, 0, 2);
                 // Bits 10 and 9: CM.PUSH, CM.POP, CM.POPRETZ, CM.POPRET.
                 let kind = (c >> 9) & 3;
                 if kind == 0 {
                     let mut address = sp.wrapping_sub(4);
                     for x in ORDER.into_iter().filter(|&x| listed(x)) {
-                        self.store(bus, address, 4, self.x[x])?;
+                        let value = self.read(bus, 1, x);
+                        self.store(bus, address, 4, value)?;
                         address = address.wrapping_sub(4);
                     }
                     self.set(bus, 2, sp.wrapping_sub(frame));
@@ -336,7 +350,9 @@ impl Rv32 {
                 if kind == 1 {
                     Ok(next)
                 } else {
-                    self.jump(self.x[1] & !1)
+                    // The return, `jalr` from `ra`.
+                    let ra = self.read(bus, 0, 1);
+                    self.jump(ra & !1)
                 }
             }
             // CM.JT and CM.JALT of Zcmt, and reserved encodings.
@@ -364,7 +380,25 @@ impl Rv32 {
         let rs1 = ((w >> 15) & 31) as usize;
         let rs2 = ((w >> 20) & 31) as usize;
         let f7 = w >> 25;
-        let (a, b) = (self.x[rs1], self.x[rs2]);
+        // The registers that the instruction reads onto the operand buses: rs1 for all but LUI,
+        // AUIPC, JAL, FENCE and the system instructions, rs2 for the branches, the stores, the
+        // operations on registers and the atomic operations but LR.W.
+        let (reads1, reads2) = match opcode {
+            0x67 | 0x03 | 0x13 => (true, false),
+            0x63 | 0x23 | 0x33 => (true, true),
+            0x2f => (true, w >> 27 != 0x02),
+            _ => (false, false),
+        };
+        let a = if reads1 {
+            self.read(bus, 0, rs1)
+        } else {
+            self.x[rs1]
+        };
+        let b = if reads2 {
+            self.read(bus, 1, rs2)
+        } else {
+            self.x[rs2]
+        };
         let imm_i = sext(w >> 20, 12);
         let imm_s = sext(((w >> 25) << 5) | ((w >> 7) & 31), 12);
         let ext = self.ext;
@@ -640,24 +674,26 @@ impl Rv32 {
                 if imm == 0 {
                     return Err(undefined);
                 }
-                self.set(bus, rd3, self.x[2].wrapping_add(imm));
+                let sp = self.read(bus, 0, 2);
+                self.set(bus, rd3, sp.wrapping_add(imm));
             }
             // C.LW, C.SW.
             (0, 2 | 6) => {
                 let imm = (((c >> 10) & 7) << 3) | (((c >> 6) & 1) << 2) | (((c >> 5) & 1) << 6);
-                let address = self.x[rs3].wrapping_add(imm);
+                let address = self.read(bus, 0, rs3).wrapping_add(imm);
                 if f3 == 2 {
                     let x = self.load(bus, address, 4)?;
                     self.set(bus, rd3, x);
                 } else {
-                    self.store(bus, address, 4, self.x[rd3])?;
+                    let value = self.read(bus, 1, rd3);
+                    self.store(bus, address, 4, value)?;
                 }
             }
             // Zcb: C.LBU, C.LHU, C.LH, C.SB, C.SH.
             (0, 4) if ext.zcb => {
                 let byte = (((c >> 5) & 1) << 1) | ((c >> 6) & 1);
                 let half = ((c >> 5) & 1) << 1;
-                let base = self.x[rs3];
+                let base = self.read(bus, 0, rs3);
                 match ((c >> 10) & 7, (c >> 6) & 1) {
                     (0, _) => {
                         let x = self.load(bus, base.wrapping_add(byte), 1)?;
@@ -668,15 +704,24 @@ impl Rv32 {
                         let x = if signed == 1 { sext(x, 16) } else { x };
                         self.set(bus, rd3, x);
                     }
-                    (2, _) => self.store(bus, base.wrapping_add(byte), 1, self.x[rd3])?,
-                    (3, 0) => self.store(bus, base.wrapping_add(half), 2, self.x[rd3])?,
+                    (2, _) => {
+                        let value = self.read(bus, 1, rd3);
+                        self.store(bus, base.wrapping_add(byte), 1, value)?;
+                    }
+                    (3, 0) => {
+                        let value = self.read(bus, 1, rd3);
+                        self.store(bus, base.wrapping_add(half), 2, value)?;
+                    }
                     _ => return Err(undefined),
                 }
             }
             // C.FLD, C.FLW, C.FSD, C.FSW.
             (0, 1 | 3 | 5 | 7) => return Err(self.float(pc, c)),
             // C.ADDI, C.NOP.
-            (1, 0) => self.set(bus, rd, self.x[rd].wrapping_add(imm6)),
+            (1, 0) => {
+                let x = self.read(bus, 0, rd).wrapping_add(imm6);
+                self.set(bus, rd, x);
+            }
             // C.JAL, C.J.
             (1, 1 | 5) => {
                 let target = self.jump(pc.wrapping_add(cj(c)))?;
@@ -701,7 +746,8 @@ impl Rv32 {
                     if imm == 0 {
                         return Err(undefined);
                     }
-                    self.set(bus, 2, self.x[2].wrapping_add(imm));
+                    let sp = self.read(bus, 0, 2);
+                    self.set(bus, 2, sp.wrapping_add(imm));
                 } else {
                     let imm = sext((((c >> 12) & 1) << 17) | (((c >> 2) & 31) << 12), 18);
                     if imm == 0 {
@@ -711,8 +757,16 @@ impl Rv32 {
                 }
             }
             (1, 4) => {
-                let a = self.x[rs3];
-                let b = self.x[rd3];
+                let a = self.read(bus, 0, rs3);
+                // The second register, for the operations on two: C.SUB, C.XOR, C.OR, C.AND and
+                // C.MUL.
+                let two =
+                    (c >> 10) & 3 == 3 && matches!(((c >> 12) & 1, (c >> 5) & 3), (0, _) | (1, 2));
+                let b = if two {
+                    self.read(bus, 1, rd3)
+                } else {
+                    self.x[rd3]
+                };
                 let x = match (c >> 10) & 3 {
                     // C.SRLI, C.SRAI: RV32 has no shift of 32 or more.
                     0 | 1 if shamt >= 32 => return Err(undefined),
@@ -741,7 +795,8 @@ impl Rv32 {
             }
             // C.BEQZ, C.BNEZ.
             (1, 6 | 7) => {
-                if bus.decide((self.x[rs3] == 0) == (f3 == 6)) {
+                let a = self.read(bus, 0, rs3);
+                if bus.decide((a == 0) == (f3 == 6)) {
                     return self.jump(pc.wrapping_add(cb(c)));
                 }
             }
@@ -750,7 +805,8 @@ impl Rv32 {
                 if shamt >= 32 {
                     return Err(undefined);
                 }
-                self.set(bus, rd, self.x[rd] << shamt);
+                let x = self.read(bus, 0, rd) << shamt;
+                self.set(bus, rd, x);
             }
             // C.LWSP.
             (2, 2) => {
@@ -758,26 +814,41 @@ impl Rv32 {
                     return Err(undefined);
                 }
                 let imm = (((c >> 12) & 1) << 5) | (((c >> 4) & 7) << 2) | (((c >> 2) & 3) << 6);
-                let x = self.load(bus, self.x[2].wrapping_add(imm), 4)?;
+                let sp = self.read(bus, 0, 2);
+                let x = self.load(bus, sp.wrapping_add(imm), 4)?;
                 self.set(bus, rd, x);
             }
             // C.JR, C.MV, C.EBREAK, C.JALR, C.ADD.
             (2, 4) => match ((c >> 12) & 1, rd, rs2) {
                 (0, 0, 0) => return Err(undefined),
-                (0, _, 0) => return self.jump(self.x[rd] & !1),
-                (0, _, _) => self.set(bus, rd, self.x[rs2]),
+                (0, _, 0) => {
+                    let target = self.read(bus, 0, rd);
+                    return self.jump(target & !1);
+                }
+                // C.MV, `add rd, x0, rs2`.
+                (0, _, _) => {
+                    let x = self.read(bus, 1, rs2);
+                    self.set(bus, rd, x);
+                }
                 (1, 0, 0) => return Err(Stop::Unsupported(pc, c)),
                 (1, _, 0) => {
-                    let target = self.jump(self.x[rd] & !1)?;
+                    let target = self.read(bus, 0, rd);
+                    let target = self.jump(target & !1)?;
                     self.set(bus, 1, next);
                     return Ok(target);
                 }
-                _ => self.set(bus, rd, self.x[rd].wrapping_add(self.x[rs2])),
+                _ => {
+                    let x = self.read(bus, 0, rd);
+                    let y = self.read(bus, 1, rs2);
+                    self.set(bus, rd, x.wrapping_add(y));
+                }
             },
             // C.SWSP.
             (2, 6) => {
                 let imm = (((c >> 9) & 15) << 2) | (((c >> 7) & 3) << 6);
-                self.store(bus, self.x[2].wrapping_add(imm), 4, self.x[rs2])?;
+                let sp = self.read(bus, 0, 2);
+                let value = self.read(bus, 1, rs2);
+                self.store(bus, sp.wrapping_add(imm), 4, value)?;
             }
             // Zcmp, in the encodings of C.FSDSP, which a processor with Zcmp does not have.
             (2, 5) if ext.zcmp => return self.zcmp(bus, pc, c),
@@ -836,6 +907,72 @@ impl Core for Rv32 {
 mod tests {
     use super::*;
     use crate::leakage::bus::{Memory, Region};
+
+    /// The registers that each instruction reads, in order, and onto which operand bus of the bus
+    /// model: 0 for rs1, 1 for rs2 and the data of a store, nothing for immediates and x0. The
+    /// encodings are those that LLVM assembles.
+    #[test]
+    fn instructions_read_their_operands_onto_their_buses() {
+        use crate::leakage::Event;
+        let reads = |code: u32| {
+            let size = if code & 3 == 3 { 4 } else { 2 };
+            let mut bus = Bus::new(Memory {
+                regions: std::vec![
+                    Region {
+                        start: 0x1000,
+                        bytes: code.to_le_bytes()[..size].to_vec(),
+                        writable: false,
+                    },
+                    Region {
+                        start: 0x2000_0000,
+                        bytes: std::vec![0; 0x1000],
+                        writable: true,
+                    },
+                ],
+            });
+            // A stack pointer with room above it, for `c.swsp`.
+            let sp = 0x2000_0f00;
+            let mut core = Rv32::new(Extensions::all(), 0x1000, &[], sp, 0x1008);
+            for (i, x) in core.x[8..16].iter_mut().enumerate() {
+                *x = 0x2000_0100 + 0x100 * i as u32;
+            }
+            bus.begin(None, None);
+            core.step(&mut bus, 0).unwrap();
+            bus.events
+                .iter()
+                .filter_map(|e| match *e {
+                    Event::Read { reg, bus, .. } => Some((reg, bus)),
+                    _ => None,
+                })
+                .collect::<std::vec::Vec<_>>()
+        };
+        let cases: [(u32, &[(u8, u8)]); 15] = [
+            // `add a0, a1, a2`, `sw a1, 4(a2)`, `addi a0, zero, 5`, `lr.w a0, (a1)`,
+            // `sc.w a0, a2, (a1)`.
+            (0x00c5_8533, &[(11, 0), (12, 1)]),
+            (0x00b6_2223, &[(12, 0), (11, 1)]),
+            (0x0050_0513, &[]),
+            (0x1005_a52f, &[(11, 0)]),
+            (0x18c5_a52f, &[(11, 0), (12, 1)]),
+            // `zext.h a0, a1`, which is pack with x0, `jalr ra, 0(a1)`.
+            (0x0805_c533, &[(11, 0)]),
+            (0x0005_80e7, &[(11, 0)]),
+            // `c.mv a0, a1`, `c.add a0, a1`, `c.swsp a1, 8(sp)`, `c.li a0, 5`, `c.sub a0, a1`,
+            // `c.andi a0, 3`.
+            (0x852e, &[(11, 1)]),
+            (0x952e, &[(10, 0), (11, 1)]),
+            (0xc42e, &[(2, 0), (11, 1)]),
+            (0x4515, &[]),
+            (0x8d0d, &[(10, 0), (11, 1)]),
+            (0x890d, &[(10, 0)]),
+            // `cm.push {ra, s0}, -16`, which stores s0 and then ra, `cm.mvsa01 s0, s1`, two moves.
+            (0xb852, &[(2, 0), (8, 1), (1, 1)]),
+            (0xac26, &[(10, 0), (11, 0)]),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(reads(code), expected, "{code:#x}");
+        }
+    }
 
     #[test]
     fn architecture_strings() {

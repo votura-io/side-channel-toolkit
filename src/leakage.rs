@@ -4,13 +4,18 @@
 //!
 //! [`Program::load`] reads a linked ELF file and finds its instruction set in its build
 //! attributes ([`Isa`]), and [`Program::call`] runs one of its functions on arguments, recording
-//! what every instruction writes. A [`Model`] turns a run into a trace, one number per instruction:
-//! the Hamming weight of every value written to a register or memory or read from memory
-//! ([`Model::Value`]), or the number of bits that each write flips in the register or memory it
-//! overwrites ([`Model::Transition`]). These are the two common first approximations of the power
-//! of a small processor. [`tvla`] then compares traces for a fixed secret against traces for
-//! random ones with Welch's t-test at every instruction, the test vector leakage assessment that
-//! laboratories run on measured traces.
+//! what every instruction reads and writes. A [`Model`] turns a run into a trace, one number per
+//! instruction: the Hamming weight of every value written to a register or memory or read from
+//! memory ([`Model::Value`]), or the number of bits that each write flips in the register or
+//! memory it overwrites ([`Model::Transition`]), the two common first approximations of the power
+//! of a small processor, or the number of bits that each instruction flips on the buses it drives
+//! ([`Model::Bus`]). The bus model follows what was measured on a Cortex-M0: ELMO (McCann, Oswald
+//! and Whitnall, USENIX Security 2017) found transitions between the operands of consecutive
+//! instructions, and Rosita (Shelton and others, NDSS 2021) a storage element of the memory bus
+//! that keeps the last word loaded or stored, however far back, moves the whole word for a byte,
+//! and lets the bytes of a word interact. [`tvla`] then compares traces for a fixed secret against
+//! traces for random ones with Welch's t-test at every instruction, the test vector leakage
+//! assessment that laboratories run on measured traces.
 //!
 //! [`Program::call_with_faults`] runs a call with faults injected ([`Fault`]): instructions
 //! skipped, one or several in a row, results with a bit flipped or set to a value, bits flipped in
@@ -26,9 +31,13 @@
 //! depends on a secret in a way that these models see, and whether a fault of these models turns
 //! a check into a pass. A masked gadget whose shares the register allocator puts in the same
 //! register one after the other shows in the transition model even when it is secure in the
-//! probing model. What it does not show: a real processor leaks more than these models, through
-//! its pipeline, its buses and glitches, and faults more ways than these, and only a measurement
-//! says how much.
+//! probing model, and code that loads, stores or moves the two shares of a secret one after the
+//! other shows in the bus model even when no register ever holds both. What it does not show: a
+//! real processor leaks more than these models, through its pipeline, buses and latches that the
+//! bus model does not have, which differ from one core to another, and glitches, and faults more
+//! ways than these, and only a measurement says how much. The bus model is a convention, the same
+//! for every core here, and no core was measured for it: the Cortex-M0 measurements above are
+//! where it comes from, and on the other cores it is a guess.
 
 mod bus;
 mod rv32;
@@ -127,6 +136,9 @@ pub enum Event {
         value: u32,
         /// The bytes loaded, 1, 2 or 4.
         width: u32,
+        /// The aligned word of memory that holds the first byte loaded, all of it, as memory
+        /// holds it: what a load moves over the memory bus ([`Model::Bus`]).
+        word: u32,
     },
     /// A store of `width` bytes, with the value the memory held before.
     #[non_exhaustive]
@@ -139,6 +151,21 @@ pub enum Event {
         new: u32,
         /// The bytes stored, 1, 2 or 4.
         width: u32,
+    },
+    /// A register read as an operand, onto one of the two operand buses of [`Model::Bus`]: bus 0
+    /// carries the first operand, Rn on Arm and rs1 on RISC-V, which is also the base of an
+    /// address, and bus 1 the second, Rm and rs2, then the data of a store and any further
+    /// register that the instruction reads, in turn. An instruction that reads one register
+    /// reads it onto the bus of its name: `mov rd, rm` onto bus 1, `addi rd, rs1, imm` onto bus 0.
+    /// Immediates, PC and the zero register of RISC-V are not read onto a bus.
+    #[non_exhaustive]
+    Read {
+        /// The register: 0 to 14 on Arm, `r0` to `lr`, and 1 to 31 on RISC-V, `x1` to `x31`.
+        reg: u8,
+        /// Its value.
+        value: u32,
+        /// The operand bus, 0 or 1.
+        bus: u8,
     },
 }
 
@@ -293,29 +320,99 @@ pub enum Model {
     Value,
     /// The number of bits that an instruction flips in the registers and memory it writes.
     Transition,
+    /// The number of bits that an instruction flips on the buses it drives, each of which keeps
+    /// the last value it carried, however many instructions ago: the two operand buses, which
+    /// every register that an instruction reads drives in turn ([`Event::Read`]), and the memory
+    /// bus, which every load and store drives with the word it moves, the whole aligned word on
+    /// a load ([`Event::Load`]) and the bytes stored in their places on a store, the other bytes
+    /// zero. To these it adds, for each word on the memory bus, the bits that differ between
+    /// neighbouring bytes of it. Two shares that pass over the same bus one after the other leak
+    /// their combination here even when no register or word of memory ever holds both, as do two
+    /// bytes masked with the same mask that the memory bus moves in one word.
+    Bus,
 }
 
-/// The number of an instruction in the model.
-fn leakage(model: Model, events: &[Event]) -> f64 {
-    events
-        .iter()
-        .map(|e| match (model, *e) {
-            (Model::Value, Event::Register { new, .. }) => new.count_ones(),
-            (Model::Value, Event::Load { value, .. }) => value.count_ones(),
-            (Model::Value, Event::Store { new, .. }) => new.count_ones(),
-            (Model::Transition, Event::Register { old, new, .. }) => (old ^ new).count_ones(),
-            (Model::Transition, Event::Store { old, new, .. }) => (old ^ new).count_ones(),
-            (Model::Transition, Event::Load { .. }) => 0,
-        })
-        .sum::<u32>() as f64
+/// What the buses of [`Model::Bus`] hold.
+#[derive(Default)]
+struct Buses {
+    operands: [u32; 2],
+    memory: u32,
+}
+
+impl Buses {
+    /// The bits that `word` flips on the memory bus, its bytes of `lanes` (one bit per byte)
+    /// carrying data, and the bits that differ between neighbouring bytes among those.
+    fn memory(&mut self, word: u32, lanes: u32) -> u32 {
+        let flips = (self.memory ^ word).count_ones();
+        self.memory = word;
+        let neighbours = (0..3)
+            .filter(|i| (lanes >> i) & 3 == 3)
+            .map(|i| ((word >> (8 * i)) ^ (word >> (8 * i + 8))) as u8)
+            .map(u8::count_ones)
+            .sum::<u32>();
+        flips + neighbours
+    }
+}
+
+/// Turns the instructions of a run into the numbers of a model, one after the other: the bus model
+/// remembers what its buses hold from one instruction to the next.
+struct Tracer {
+    model: Model,
+    buses: Buses,
+}
+
+impl Tracer {
+    fn new(model: Model) -> Self {
+        Self {
+            model,
+            buses: Buses::default(),
+        }
+    }
+
+    /// The number of the next instruction in the model.
+    fn next(&mut self, events: &[Event]) -> f64 {
+        let mut sum = 0u32;
+        for event in events {
+            sum += match (self.model, *event) {
+                (Model::Value, Event::Register { new, .. }) => new.count_ones(),
+                (Model::Value, Event::Load { value, .. }) => value.count_ones(),
+                (Model::Value, Event::Store { new, .. }) => new.count_ones(),
+                (Model::Transition, Event::Register { old, new, .. }) => (old ^ new).count_ones(),
+                (Model::Transition, Event::Store { old, new, .. }) => (old ^ new).count_ones(),
+                (Model::Bus, Event::Read { value, bus, .. }) => {
+                    let held = &mut self.buses.operands[usize::from(bus & 1)];
+                    let flips = (*held ^ value).count_ones();
+                    *held = value;
+                    flips
+                }
+                (Model::Bus, Event::Load { word, .. }) => self.buses.memory(word, 0b1111),
+                (
+                    Model::Bus,
+                    Event::Store {
+                        address,
+                        new,
+                        width,
+                        ..
+                    },
+                ) => {
+                    let shift = 8 * (address & 3);
+                    let lanes = ((1u32 << width) - 1) << (address & 3);
+                    self.buses.memory(new << shift, lanes & 0b1111)
+                }
+                _ => 0,
+            };
+        }
+        f64::from(sum)
+    }
 }
 
 impl Run {
     /// One number per instruction, by the model.
     pub fn trace(&self, model: Model) -> Vec<f64> {
+        let mut tracer = Tracer::new(model);
         self.steps
             .iter()
-            .map(|step| leakage(model, &step.events))
+            .map(|step| tracer.next(&step.events))
             .collect()
     }
 }
@@ -834,6 +931,7 @@ pub fn tvla(
             let first = run == 0 && class == 0;
             let mut i = 0usize;
             let mut differ = false;
+            let mut tracer = Tracer::new(model);
             program.run(function, &args, &[], |address, _, _, events| {
                 if first {
                     addresses.push(address);
@@ -845,7 +943,7 @@ pub fn tvla(
                     differ = true;
                     return;
                 }
-                let x = leakage(model, events);
+                let x = tracer.next(events);
                 sums[class][i] += x;
                 squares[class][i] += x * x;
                 i += 1;
@@ -875,4 +973,68 @@ pub fn tvla(
         })
         .collect();
     Ok(Assessment { t, addresses, runs })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bus model counts the bits that each bus flips, each bus keeping its last value from one
+    /// instruction to the next, and the bits that differ between neighbouring bytes of a word on
+    /// the memory bus. The other models see no reads.
+    #[test]
+    fn the_bus_model_counts_the_bits_that_each_bus_flips() {
+        let read = |reg, value, bus| Event::Read { reg, value, bus };
+        let mut tracer = Tracer::new(Model::Bus);
+        // Bus 0 from 0 to 0x0f, then to 0xf0, bus 1 apart from it.
+        assert_eq!(tracer.next(&[read(1, 0x0f, 0)]), 4.0);
+        assert_eq!(tracer.next(&[read(2, 0xf0, 0)]), 8.0);
+        assert_eq!(tracer.next(&[read(3, 0xff, 1)]), 8.0);
+        // A register written: nothing on a bus. The same value again: nothing flips.
+        let written = Event::Register {
+            reg: 0,
+            old: 0,
+            new: u32::MAX,
+        };
+        assert_eq!(tracer.next(&[written]), 0.0);
+        assert_eq!(tracer.next(&[read(4, 0xf0, 0)]), 0.0);
+        // A load of a byte moves its whole word: 12 bits from zero, and 3 + 3 + 3 between the
+        // bytes 0x34, 0x56, 0x34 and 0x12.
+        let load = Event::Load {
+            address: 0x101,
+            value: 0x56,
+            width: 1,
+            word: 0x1234_5634,
+        };
+        assert_eq!(tracer.next(&[load]), 21.0);
+        // A store of a byte at offset 1 moves that byte alone, in its place: 0x1234_5634 to
+        // 0x0000_ab00 flips 15 bits, and one byte has no neighbour.
+        let store = Event::Store {
+            address: 0x201,
+            old: 0,
+            new: 0xab,
+            width: 1,
+        };
+        assert_eq!(tracer.next(&[store]), 15.0);
+        // A word stored moves its four bytes, which interact: two shares in neighbouring bytes
+        // show their combination.
+        let store = |new| Event::Store {
+            address: 0x200,
+            old: 0,
+            new,
+            width: 4,
+        };
+        let mut a = Tracer::new(Model::Bus);
+        let mut b = Tracer::new(Model::Bus);
+        assert_eq!(
+            a.next(&[store(0x0000_5a5a)]) - b.next(&[store(0x0000_5aa5)]),
+            -8.0
+        );
+        // Two reads of one bus in one instruction flip it twice, from its value before.
+        let mut tracer = Tracer::new(Model::Bus);
+        assert_eq!(tracer.next(&[read(1, 0xff, 1), read(2, 0x0f, 1)]), 12.0);
+        for model in [Model::Value, Model::Transition] {
+            assert_eq!(Tracer::new(model).next(&[read(1, u32::MAX, 0)]), 0.0);
+        }
+    }
 }
