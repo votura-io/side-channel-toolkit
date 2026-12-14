@@ -4,7 +4,7 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
-## [Unreleased]
+## [0.2.1] - 2026-12-15
 
 A model of the buses of a processor for the simulation of `leakage`, and a check of its RV32
 interpreter against QEMU. The new model found the masking and the shuffle of 0.2.0 leaking on such
