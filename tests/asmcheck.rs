@@ -958,6 +958,54 @@ fn a32_a_loop_that_ends_on_cmn() {
     assert_eq!(a32(&code), []);
 }
 
+/// The same loop with its bound in a register that `movw` and `movt` make, as rustc 1.85 keeps it
+/// when it fills the random words of the three-share conversion to arithmetic shares on A32: the
+/// value of the pair, -16, stops the loop after its four passes.
+#[test]
+fn a32_a_loop_that_ends_on_a_bound_of_movw_and_movt() {
+    let code = [
+        0x20, 0xd0, 0x4d, 0xe2, // 0: sub sp, sp, #32
+        0x1c, 0x10, 0x8d, 0xe5, // 4: str r1, [sp, #0x1c]
+        0x00, 0x00, 0x90, 0xe5, // 8: ldr r0, [r0]
+        0x00, 0x40, 0xa0, 0xe3, // c: mov r4, #0
+        0xf0, 0x2f, 0x0f, 0xe3, // 10: movw r2, #0xfff0
+        0xff, 0x2f, 0x4f, 0xe3, // 14: movt r2, #0xffff
+        0x0d, 0x30, 0xa0, 0xe1, // 18: mov r3, sp
+        0x04, 0x00, 0x03, 0xe7, // 1c: str r0, [r3, -r4]
+        0x04, 0x40, 0x44, 0xe2, // 20: sub r4, r4, #4
+        0x02, 0x00, 0x54, 0xe1, // 24: cmp r4, r2
+        0xfb, 0xff, 0xff, 0x1a, // 28: bne 0x1c
+        0x1c, 0x10, 0x9d, 0xe5, // 2c: ldr r1, [sp, #0x1c]
+        0x00, 0x10, 0x91, 0xe5, // 30: ldr r1, [r1]
+        0x20, 0xd0, 0x8d, 0xe2, // 34: add sp, sp, #32
+        0x1e, 0xff, 0x2f, 0xe1, // 38: bx lr
+    ];
+    assert_eq!(a32(&code), []);
+}
+
+/// The same on Thumb-2, with an index that counts down from the middle of the array.
+#[test]
+fn thumb_a_loop_that_ends_on_a_bound_of_movw_and_movt() {
+    let code = [
+        0x88, 0xb0, // 0: sub sp, #0x20
+        0x07, 0x91, // 2: str r1, [sp, #0x1c]
+        0x00, 0x68, // 4: ldr r0, [r0]
+        0x00, 0x24, // 6: movs r4, #0x0
+        0x4f, 0xf6, 0xf0, 0x72, // 8: movw r2, #0xfff0
+        0xcf, 0xf6, 0xff, 0x72, // c: movt r2, #0xffff
+        0x04, 0xab, // 10: add r3, sp, #0x10
+        0x18, 0x51, // 12: str r0, [r3, r4]
+        0x04, 0x3c, // 14: subs r4, #0x4
+        0x94, 0x42, // 16: cmp r4, r2
+        0xfb, 0xd1, // 18: bne 0x12
+        0x07, 0x99, // 1a: ldr r1, [sp, #0x1c]
+        0x09, 0x68, // 1c: ldr r1, [r1]
+        0x08, 0xb0, // 1e: add sp, #0x20
+        0x70, 0x47, // 20: bx lr
+    ];
+    assert_eq!(thumb(&code), []);
+}
+
 /// `vmrs` moves the flags of a floating-point comparison into the flags, which no longer hold the
 /// comparison of `r0` before it: the branch may go either way, and the load at a secret address
 /// after it runs.

@@ -1239,6 +1239,9 @@ fn computed_values(st: &State, name: &str, ops: &[&Operand]) -> Option<Values> {
         "MOV" if ops.len() == 2 => operand(1).and_then(fit),
         "MOV" if ops.len() == 3 => operand(2).and_then(fit),
         "MVN" => operand(ops.len() - 1).and_then(|v| fit(v.iter().map(|&x| !x).collect())),
+        // `movt rd, #imm` puts the immediate in the top halfword of `rd` and keeps the bottom one,
+        // as `movw` and `movt` make a 32-bit constant, such as the bound of a loop.
+        "MOVT" => both(a, b, |low, top| (low & 0xffff) | ((top & 0xffff) << 16)),
         "ADD" => both(a, b, i64::wrapping_add),
         "SUB" => both(a, b, i64::wrapping_sub),
         "RSB" => both(b, a, i64::wrapping_sub),
