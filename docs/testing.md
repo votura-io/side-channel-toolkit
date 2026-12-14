@@ -179,69 +179,71 @@ guarantees from Apple.
   conversion of arithmetic shares to Boolean ones, the conversion to Boolean shares and the
   operations on each share with a refresh modulo 3329, which call the assembly for their ANDs and
   additions. Each must compute the right values in 50 cases. A fixed secret against random ones
-  finds no instruction that depends on the secret in either model, the largest |t| 4.41 at 5,000
-  runs a class over traces of up to 24,243 instructions. At 20,000 runs a class, four times CI's,
-  the largest |t| falls to 4.22, and to 4.21 from 4.43 in the test of pairs below: these maxima come
-  from noise, which does not grow with the runs, where a real effect of their size would have
-  doubled. With three shares a probe that sees two of them sees nothing, but an instruction that
-  depends on two shares of a secret at once gives, with any instruction that depends on the third,
-  an attack of the second order. The test of pairs looks for such instructions: it fixes how two
-  shares of an input combine, to 0 and to all ones, with the third share random, so that the secret
-  is uniform in both classes, and finds what depends on that pair. Its twin, a sum of two shares in
-  a register, gives |t| 25.3 and 32.2:
+  finds no instruction that depends on the secret in any of the three models, the largest |t| 4.37
+  at 5,000 runs a class over traces of up to 27,998 instructions. At 20,000 runs a class, four times
+  CI's, the largest |t| is 4.22 at first order and 4.80 in the test of pairs below, and at 80,000
+  runs a class the three largest of the test of pairs, 4.80, 4.61 and 4.56 on the buses, fall to
+  3.86, 3.99 and 4.12, each at another instruction: these maxima come from noise, which does not
+  grow with the runs, where a real effect doubles with four times the runs. With three shares a
+  probe that sees two of them sees nothing, but an instruction that depends on two shares of a
+  secret at once gives, with any instruction that depends on the third, an attack of the second
+  order. The test of pairs looks for such instructions: it fixes how two shares of an input combine,
+  to 0 and to all ones, with the third share random, so that the secret is uniform in both classes,
+  and finds what depends on that pair. Its twin, a sum of two shares in a register, gives |t| 25.3,
+  32.2 and 58.4:
 
-  | Three shares, pairs of shares | Hamming weight | Hamming distance | Hamming distance, all in Rust |
-  |---|---|---|---|
-  | product modulo 3329 | 3.08 | 3.21 | 8.23 |
-  | to Boolean shares modulo 3329 | 4.43 | 4.43 | 4.29 |
-  | from Boolean shares of `u16` modulo 3329 | 4.13 | 4.13 | 283.60 |
-  | operations on each share modulo 3329, refresh | 3.26 | 3.42 | 3.42 |
-  | AND of `u32` | 1.95 | 2.85 | 398.10 |
-  | addition of `u32` | 3.42 | 3.93 | 407.02 |
-  | Boolean to arithmetic | 3.90 | 3.98 | 404.25 |
-  | arithmetic to Boolean | 3.70 | 3.65 | 3.81 |
+  | Three shares, pairs of shares | Hamming weight | Hamming distance | Buses | Hamming distance, all in Rust |
+  |---|---|---|---|---|
+  | product modulo 3329 | 3.08 | 3.21 | 3.29 | 8.23 |
+  | to Boolean shares modulo 3329 | 4.43 | 4.43 | 4.43 | 4.29 |
+  | from Boolean shares of `u16` modulo 3329 | 4.13 | 4.13 | 3.62 | 283.60 |
+  | operations on each share modulo 3329, refresh | 3.26 | 3.26 | 3.26 | 3.42 |
+  | AND of `u32` | 1.95 | 1.95 | 2.18 | 398.10 |
+  | addition of `u32` | 3.42 | 3.93 | 3.74 | 407.02 |
+  | Boolean to arithmetic | 3.90 | 3.98 | 4.20 | 404.25 |
+  | arithmetic to Boolean | 3.70 | 3.65 | 3.65 | 3.81 |
 
-  The largest |t| at 5,000 runs a class, over every pair of shares of every input and both
-  constants. All in Rust, five of the gadgets wrote one share of a secret into a register that held
-  another, which the model of the transitions finds: the code between the ANDs of the addition,
-  which computed `x ^ y` share by share in one register, the 64-bit products of the reduction,
-  which the Cortex-M0 computes with `__aeabi_lmul`, which keeps its operand in a slot of its stack
-  frame, and the bit of each share that the conversion from Boolean shares takes in turn. Those now
-  run in assembly with three shares, as with two, the shares of the addition in memory between its
-  blocks, and every gadget keeps the second order in both models. The probe of the conversion from
-  Boolean shares had the same flaw, two shares loaded into one register in turn to cut them to 16
-  bits, a leak of the probe and not of the library, which it now avoids. These tests take a leak
-  above 6 rather than 4.5: they compute close to a million values of t, of which a few would pass
-  4.5 by chance, and almost none 6.
+  The largest |t| on the Cortex-M0 at 5,000 runs a class, over every pair of shares of every input
+  and both constants. All in Rust, five of the gadgets wrote one share of a secret into a register
+  that held another, which the model of the transitions finds: the code between the ANDs of the
+  addition, which computed `x ^ y` share by share in one register, the 64-bit products of the
+  reduction, which the Cortex-M0 computes with `__aeabi_lmul`, which keeps its operand in a slot of
+  its stack frame, and the bit of each share that the conversion from Boolean shares takes in turn.
+  Those now run in assembly with three shares, as with two, the shares of the addition in memory
+  between its blocks, and every gadget keeps the second order in both models. The probe of the
+  conversion from Boolean shares had the same flaw, two shares loaded into one register in turn to
+  cut them to 16 bits, a leak of the probe and not of the library, which it now avoids. These tests
+  take a leak above 6 rather than 4.5: on the Cortex-M0 they compute about 1.6 million values of t,
+  of which about eleven would pass 4.5 by chance if they were independent, and almost none 6.
 - **On every core, simulated.** The same tests run on the code compiled for the Cortex-M3
   (`thumbv7m-none-eabi`), M4 (`thumbv7em-none-eabihf`) and M33 (`thumbv8m.main-none-eabihf`), and
   for RV32, plain (`riscv32imc-unknown-none-elf`) and for the Hazard3 of the RP2350
   (`riscv32imac-unknown-none-elf` with `-C target-cpu=rp2350-hazard3`: Zba, Zbb, Zbs, Zbkb, Zcb and
   Zcmp, whose pushes and pops start most functions), each on the interpreter of its instruction set.
   Every masked gadget, with two and three shares, and the masked shuffle pass on all six, at 5,000
-  runs a class:
+  runs a class, in the models of the values, of the bits that each write flips and of the buses
+  (the largest of the three):
 
   | Largest \|t\| | Two shares | Three shares | Pairs of three shares | Shuffle |
   |---|---|---|---|---|
-  | Cortex-M0 | 3.80 | 4.41 | 4.43 | 3.64 |
-  | Cortex-M3 | 3.80 | 4.03 | 4.43 | 3.64 |
-  | Cortex-M4, M33 | 3.80 | 3.93 | 4.43 | 3.64 |
-  | RV32, plain and for the Hazard3 | 3.80 | 3.93 | 4.43 | 3.45 |
+  | Cortex-M0 | 3.80 | 4.37 | 4.43 | 3.75 |
+  | Cortex-M3, M4, M33 | 3.80 | 4.37 | 4.43 | 3.64 |
+  | RV32, plain and for the Hazard3 | 3.80 | 4.37 | 4.43 | 3.45 |
 
-  The twins in the clear reach 401 in the same runs. The Thumb-2 cores run the Thumb-1 assembly of
-  `mask::arm`, and RV32 the assembly of `mask::riscv`, which computes the same values in the same
-  order, so many of the traces of the values are the same everywhere. RV32 has 31 registers, and
-  most of its compiled gadgets kept their order, but not all, and each change to one gadget moved
-  the compiler's registers in another. In Rust, the addition of two Boolean shares computed both
-  cross products of an AND into one register in turn (|t| 312 in the model of the transitions), the
-  conversion to arithmetic shares took the register of its random word from that word to its XOR
-  with both shares (401), the conversion from Boolean shares modulo 3329 leaked at 73, and with
-  three shares the product modulo 3329 (137) and the reduction of the shares in `from_shares` lost
-  the second order. Fixing one moved the leak: the product with two shares leaked at 24 and the
-  conversion from Boolean shares with three at 287 once the reduction ran in assembly, and then the
-  AND of three shares at 231. So on RV32 the addition of Boolean shares with two and three shares,
-  their AND with three and their conversion to arithmetic shares with two, and modulo `Q` the
-  reduction, both products and the conversion from Boolean shares, run in assembly
+  The twins in the clear reach 401 in the same runs, 575 on the buses. The Thumb-2 cores run the
+  Thumb-1 assembly of `mask::arm`, and RV32 the assembly of `mask::riscv`, which computes the same
+  values in the same order, so many of the traces of the values are the same everywhere. RV32 has 31
+  registers, and most of its compiled gadgets kept their order, but not all, and each change to one
+  gadget moved the compiler's registers in another. In Rust, the addition of two Boolean shares
+  computed both cross products of an AND into one register in turn (|t| 312 in the model of the
+  transitions), the conversion to arithmetic shares took the register of its random word from that
+  word to its XOR with both shares (401), the conversion from Boolean shares modulo 3329 leaked at
+  73, and with three shares the product modulo 3329 (137) and the reduction of the shares in
+  `from_shares` lost the second order. Fixing one moved the leak: the product with two shares leaked
+  at 24 and the conversion from Boolean shares with three at 287 once the reduction ran in assembly,
+  and then the AND of three shares at 231. So on RV32 the addition of Boolean shares with two and
+  three shares, their AND with three and their conversion to arithmetic shares with two, and modulo
+  `Q` the reduction, both products and the conversion from Boolean shares, run in assembly
   (`src/mask/riscv.rs`) with RV32I instructions and the multiplications of M, every share in
   registers of its own and every register cleared before it takes a value of another share, as on
   32-bit Arm. With the bit manipulation of the Hazard3, the conversion to Boolean shares modulo 3329
@@ -256,8 +258,55 @@ guarantees from Apple.
   runs in assembly. And at 20,000 runs a class, four times CI's, the test of pairs found the sums
   and differences modulo `Q` in Rust combining two of three shares on plain RV32, at |t| 7.85, which
   5,000 runs had put at 3.42, below the threshold. They run in assembly too now, and at 20,000 runs
-  a class the largest |t| on RV32, plain and for the Hazard3, is 4.22 at first order and 4.21 in the
-  test of pairs.
+  a class the largest |t| on RV32, plain and for the Hazard3, is 4.24 at first order and 4.80 in the
+  test of pairs, in the same assessment as the 4.80 of the Cortex-M0.
+- **On a bus, simulated.** The bus model of `leakage` (`Model::Bus`, see the simulation below) keeps
+  the last value of two operand buses and of the memory bus, after what ELMO and Rosita measured on
+  a Cortex-M0, and two shares of a secret that follow each other on one of them show the secret. In
+  version 0.2.0 the masking leaked there on all six builds, at 5,000 runs a class:
+
+  | Bus model, 0.2.0, largest \|t\| | Two shares | Three shares | Pairs of three shares | Shuffle |
+  |---|---|---|---|---|
+  | Cortex-M0 | 45.1 to 579 | 4.37 | 82.0 to 349 | 89.5 |
+  | Cortex-M3, M4, M33 | 47.7 to 579 | 4.37 | 78.9 to 338 | 89.5 |
+  | RV32, plain and for the Hazard3 | 45.1 to 579 | 4.37 | 81.9 to 345 | 98.2 |
+
+  In the masked AND on the Cortex-M0 the assembly loaded the two shares of each input one after the
+  other (|t| 254 and 253 at the second loads), stored the two shares of the result in a row (190),
+  and read a share of an input onto an operand bus right after a partial product of the other share
+  (91), and the compiled code of the probe copied the shares in and out in a row (up to 343), as
+  compiled code that copies a masking does. With three shares the first order held, and seven of the
+  eight gadgets lost the second order, all but the conversion of arithmetic shares to Boolean ones.
+
+  Now the assembly on 32-bit Arm and RV32 loads the shares of two inputs in turn, puts a random or a
+  public word on the memory bus between two shares of one value, and reads a register that holds
+  zero onto both operand buses after every instruction that reads a share, and every gadget ends
+  with a public word on the memory bus, so that gadgets that run one after the other never put two
+  shares of a value there in a row. The probes take their inputs and write their outputs in place
+  (`from_shares_ref`, `from_shares_mut` and the methods that end in `_into`), and the conversion of
+  Boolean shares to arithmetic ones with three shares no longer copies its input. On RV32 the AND,
+  the conversion of arithmetic shares to Boolean ones and of shares modulo 3329 to Boolean ones with
+  two shares, and the product with a public value, moved from Rust to assembly. With that, nothing
+  leaks on the buses at 5,000 runs a class:
+
+  | Bus model, largest \|t\| | Two shares | Three shares | Pairs of three shares | Shuffle |
+  |---|---|---|---|---|
+  | Cortex-M0 | 3.66 | 4.37 | 4.43 | 3.75 |
+  | Cortex-M3, M4, M33 | 3.15 | 4.37 | 4.43 | 3.31 |
+  | RV32, plain and for the Hazard3 | 3.18 | 4.37 | 4.43 | 3.39 |
+
+  Three of the gadgets modulo 3329 with two shares and most with three were clean on the buses as
+  soon as the probes worked in place: their assembly already read each share where it was and wrote
+  each result into its place, and kept public words between the blocks of two shares. The twins move
+  the two shares of a secret over the memory bus and over an operand bus without combining them, and
+  only the bus model sees them: |t| 254 and 401 there, 0.83 at most in the other two models, on
+  every build. The twin of the test of pairs, a sum of two shares in a register, reaches 58.4 on the
+  Cortex-M0 and 69.8 on RV32. The cost is in instructions: on the Cortex-M0 the probe of the AND
+  with two shares, which works in place, runs 58, and 38 before the buses were kept apart, that of
+  the addition 1,362, and 916 before, and a drawing of a shuffle of 16 runs 130,876, and 97,212 in
+  version 0.2.0. Code of the caller that copies a masking or computes on its shares one after the
+  other in Rust still puts two shares on a bus in a row, and the model follows a Cortex-M0: on the
+  other cores it is a guess.
 - **On every Cortex-M.** The bare-metal test under qemu-system runs AND, the addition and both
   conversions with two and three shares on 200 pairs against plain arithmetic on the Cortex-M0,
   M3, M4 and M33, the same assembly in Thumb-1 and Thumb-2, and every operation modulo 3329 and
@@ -384,6 +433,16 @@ these models do not, and only a board says which.
   overwrote. There `pick` runs in assembly too, which clears every register it used, the halves
   of the random word included. The masked drawing now passes on all six builds, at |t| 3.64 on
   the Cortex-M and 3.45 on RV32.
+- **On a bus, simulated.** In version 0.2.0 the masked drawing of 4 leaked in the bus model, |t|
+  89.5 on the Cortex-M0, M3, M4 and M33 and 98.2 on RV32 at 5,000 runs a class: its zero test moved
+  the two shares of each partial result into the registers of the next step one after the other and
+  stored the two in a row (|t| up to 34 at those instructions on the Cortex-M0), and
+  `Permutation::random` returned the permutation by a copy whose loads and stores carried the two
+  shares of each index in a row (7.8). Its blocks now put zero on the operand buses after every
+  instruction that reads a share and a public word, the constants of the visit, on the memory bus
+  between two shares of a value, and the probe draws in place with `Permutation::random_into`: the
+  largest |t| on the buses is 3.75 on the Cortex-M0, 3.31 on the M3, M4 and M33 and 3.39 on RV32,
+  and the plain drawing reaches 131 to 160.
 - **On every board.** The bare-metal test draws 50 permutations of 16 under QEMU on the four
   Cortex-M boards and on RV32, in assembly, and checks each against the shuffle in the clear on
   its choices.
@@ -404,6 +463,22 @@ weight among others. Shuffling is meant for processors without a cache, together
   attributes name, so that an instruction its processor does not have stops the run, as a fault
   on the processor would: on ARMv6-M every 32-bit instruction but `bl`, the barriers, `msr` and
   `mrs`, and every unaligned access.
+- **The bus model.** `Model::Bus` counts the bits that each instruction flips on two operand buses
+  and on the memory bus, each of which keeps its last value however many instructions ago. Every
+  register that an instruction reads drives an operand bus (`Event::Read`): Rn or rs1 and the base
+  of an address the first, Rm or rs2, the data of a store and any further register the second, in
+  turn, so that `str rt, [rn, rm]` drives the second with Rm and then Rt. Immediates, PC and
+  RISC-V's zero register drive none, which keeps a transition that a real core may break, the safe
+  side. A load drives the memory bus with the aligned word that holds it, all four bytes, and a
+  store with the bytes it stores in their places, the others zero, and the bits that differ between
+  neighbouring bytes of the word on the bus count too. That follows Rosita (Shelton and others, NDSS
+  2021), which found on a Cortex-M0 a storage element of the memory bus that keeps the last word
+  loaded or stored, moves the whole word for a byte and lets the bytes of a word interact, and
+  transitions of the operand buses, which ELMO (McCann, Oswald and Whitnall, USENIX Security 2017)
+  had found between consecutive instructions there. Rosita found no leakage across different
+  registers, so the model has no bus of results. It is one convention for every core: the Cortex-M0
+  measurements are its basis, and on the M3, M4, M33 and the RV32 cores it is a guess that only a
+  measurement can confirm.
 - **Against the host.** `embedded/leakage/src/isa.rs` holds 20 functions on integers that the
   compiler turns into much of an instruction set: immediates of every shape, shifts and
   rotations, products and divisions of 32 and 64 bits, bit counts and reversals, bit fields,
@@ -414,21 +489,35 @@ weight among others. Shuffling is meant for processors without a cache, together
   with C, Zcb, the bit manipulation extensions and Zicond, and for the Hazard3 of the RP2350, whose
   Zcmp pushes and pops the registers of most functions, 2.7 million instructions on the Cortex-M0
   alone.
-- **Against QEMU.** On 32-bit Arm Linux in Thumb state, as CI's cross job runs it under QEMU, a
-  test runs about 160 instructions on random registers and flags, natively and in the interpreter
-  from the same state, 300 times each, and the registers and the flags must agree after each:
-  the 36 parallel additions and subtractions, SEL, the saturations, every multiplication of the
-  DSP extension, and data processing that sets the flags with every pattern of modified
-  immediate and every shift. The encodings are those that LLVM assembled, read back from the
-  code. A planted error in the GE flags of the unsigned parallel additions fails it.
-- **Unit tests** check what differs between the architectures: ARMv6-M has no Thumb-2 and faults
-  on unaligned words, flash is read-only, a branch without the Thumb bit faults, a 16-bit move in
-  an IT block keeps the flags, the modified immediates, and on RV32 the architecture strings, the
-  offsets of compressed branches, the carry-less products, the permutations of Zbkx and the
-  pushes, pops and moves of Zcmp, with encodings that LLVM assembled. On both, a fault on a
-  condition sends a conditional branch, `cbz` or `c.beqz` the other way, keeps an instruction of
-  an IT block from running, and makes `czero.eqz` keep its value, and the tests fail when it
-  does nothing.
+- **Against QEMU, Thumb-2.** On 32-bit Arm Linux in Thumb state, as CI's cross job runs it under
+  QEMU, a test runs about 160 instructions on random registers and flags, natively and in the
+  interpreter from the same state, 300 times each, and the registers and the flags must agree after
+  each: the 36 parallel additions and subtractions, SEL, the saturations, every multiplication of
+  the DSP extension, and data processing that sets the flags with every pattern of modified
+  immediate and every shift. The encodings are those that LLVM assembled, read back from the code. A
+  planted error in the GE flags of the unsigned parallel additions fails it.
+- **Against QEMU, RV32.** `embedded/rv32-isa` runs every instruction of the RV32 interpreter,
+  255 cases of RV32I, M, A, C, Zba, Zbb, Zbc, Zbs, Zbkb, Zbkc, Zbkx, Zicond, Zcb and Zcmp with
+  immediates at their edges, 64 rounds each on random registers and memory, one in four words
+  from the edges where carries and overflows happen. Under qemu-system-riscv32 with those
+  extensions it prints what goes into every round and what comes out, and the test runs the same
+  function of the same file in the interpreter from the same seed (`scripts/leakage-qemu.sh`, CI's
+  job leakage-qemu). Every round must agree: 16,320 rounds, 3.09 million instructions in the
+  interpreter, against QEMU 10.0.13. A planted error in `sh2add`, one bit when the sign bit is set,
+  and an arithmetic shift of `c.srai` made logical, each fail it. The 32-bit instructions are
+  assembled with `.option norvc`, so that they keep their encodings whatever registers they get,
+  and the compressed ones are named as such. The accesses are aligned: the interpreter traps on
+  the others, as microcontrollers do, where QEMU emulates them.
+- **Unit tests** check what differs between the architectures: ARMv6-M has no Thumb-2 and faults on
+  unaligned words, flash is read-only, a branch without the Thumb bit faults, a 16-bit move in an IT
+  block keeps the flags, the modified immediates, and on RV32 the architecture strings, the offsets
+  of compressed branches, the carry-less products, the permutations of Zbkx and the pushes, pops and
+  moves of Zcmp, with encodings that LLVM assembled. They check which registers 26 Thumb and 15 RV32
+  instructions read, in order, and onto which operand bus of the bus model, with encodings that LLVM
+  assembled, and how the bus model counts the bits that each bus flips. On both, a fault on a
+  condition sends a conditional branch, `cbz` or `c.beqz` the other way, keeps an instruction of an
+  IT block from running, and makes `czero.eqz` keep its value, and the tests fail when it does
+  nothing.
 
 Not covered: exceptions and interrupts, the system registers but the flags, floating point and
 vector instructions, which stop a run as unsupported, and the timing of a real pipeline: the

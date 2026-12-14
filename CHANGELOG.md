@@ -4,6 +4,68 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
+## [Unreleased]
+
+A model of the buses of a processor for the simulation of `leakage`, and a check of its RV32
+interpreter against QEMU. The new model found the masking and the shuffle of 0.2.0 leaking on such
+buses, and their assembly now keeps the shares apart there, used in place through new methods.
+
+### Added
+
+- `leakage::Model::Bus`: the bits that an instruction flips on the buses it drives, each of which
+  keeps the last value it carried, however many instructions ago. Two operand buses, which every
+  register that an instruction reads drives in turn (`Event::Read`, new: Rn or rs1 and the base of
+  an address on one, Rm or rs2, the data of a store and any further register on the other), and the
+  memory bus, which a load drives with the whole aligned word that holds it (`Event::Load` has a
+  field `word`) and a store with the bytes it stores, plus the bits that differ between neighbouring
+  bytes of each word on it. It follows what ELMO (McCann, Oswald and Whitnall, USENIX Security 2017)
+  and Rosita (Shelton and others, NDSS 2021) measured on a Cortex-M0, and on the other cores it is a
+  guess. `Model::Value` and `Model::Transition` give the numbers they gave, and ignore the new
+  events.
+- In `mask`, `from_shares_ref` and `from_shares_mut` on `Boolean`, `Arithmetic` and `Modular`, which
+  take shares where they are, and methods that write their result where the caller says:
+  `Boolean::and_into`, `add_into`, `to_arithmetic_into` and `to_modular_into`,
+  `Arithmetic::to_boolean_into`, and `Modular::add_into`, `sub_into`, `neg_into`, `add_public_into`,
+  `mul_public_into`, `mul_into`, `refresh_into` and `to_boolean_into`. The three types are
+  `#[repr(transparent)]`. `Modular::from_shares_ref` takes the shares as they are, which must be in
+  `0..Q`. In `shuffle`, `Permutation::random_into`. A copy of a masking moves its shares one after
+  the other, which a bus that keeps its last value shows, and these keep the shares where they are.
+- A check of the RV32 interpreter against QEMU (`embedded/rv32-isa`, `tests/leakage_qemu.rs`,
+  `scripts/leakage-qemu.sh`, CI's job leakage-qemu): 255 cases of every instruction that it runs, 64
+  rounds each on random registers and memory, under qemu-system-riscv32 and in the interpreter, must
+  agree, and they do, 16,320 rounds. Planted errors in `sh2add` and `c.srai` fail it.
+- Two twins of the bus model in embedded/leakage, which move the two shares of a secret over the
+  memory bus and over an operand bus in a row without combining them: the bus model must find them,
+  at |t| 254 and 401, and the other two models must not.
+- On RV32, assembly for the AND, the conversion of arithmetic shares to Boolean ones and of shares
+  modulo `Q` to Boolean ones with two shares, and the product of a share modulo `Q` with a public
+  value, which ran in Rust there.
+
+### Fixed
+
+- The masking and the shuffle leaked on buses that keep their last value. In the bus model, on all
+  six builds of the simulation at 5,000 runs a class, every gadget with two shares leaked at first
+  order, |t| 45 to 579, the masked drawing of `shuffle` 89 to 98, and seven of the eight gadgets
+  with three shares lost the second order, up to 349: their assembly loaded and stored the two
+  shares of a value one after the other and moved them over one operand bus, and the code around it
+  copied maskings. The assembly on 32-bit Arm and RV32 now loads the shares of two inputs in turn,
+  puts a random or a public word on the memory bus between two shares of one value, reads a register
+  that holds zero onto both operand buses after every instruction that reads a share, and ends every
+  gadget with a public word on the memory bus. Used in place, no gadget and not the drawing leaks on
+  the buses at 5,000 runs a class: the largest |t| is 3.75 with two shares and in the drawing, and
+  with three shares 4.37 at first order and 4.43 in the test of pairs, and CI asserts it in the
+  three models. It costs instructions: on the Cortex-M0 the probe of the AND with two shares, which
+  works in place, runs 58, and 38 before the buses were kept apart, that of the addition 1,362, and
+  916 before, and a drawing of 16 takes 130,876, and 97,212 in 0.2.0.
+- The conversion of Boolean shares to arithmetic ones with three or more shares copied its input,
+  whose shares then followed each other on the memory bus: its first sum now reads the input where
+  it is, and each sum goes into a buffer of its own.
+- `ct-asmcheck` follows the value that `movw` and `movt` give a register on 32-bit Arm. Rust 1.85
+  keeps the bound of a loop that fills an array in such a register, and the checker took the loop
+  for one without end: a secret word seemed to land anywhere on the stack, and every word loaded
+  from the stack after it seemed secret, so that the conversion to arithmetic shares with three
+  shares failed the checker on A32. Two new tests fail without it.
+
 ## [0.2.0] - 2026-12-14
 
 The review of the API before 1.0 that the roadmap planned: the types that a later version may

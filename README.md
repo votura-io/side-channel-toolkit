@@ -105,7 +105,10 @@ against random ones at every instruction, as laboratories do with measured trace
 faults, skipped instructions, flipped bits in results, loads, stores and instructions, and branches
 sent the wrong way, to check a countermeasure. It found the leaks that this crate's masking and
 masked shuffle had in compiled Rust, which their assembly now avoids, and the faults that the first
-hardened comparison did not withstand.
+hardened comparison did not withstand. Its model of buses that keep their last value, after
+measurements of a Cortex-M0, shows that two shares of a secret that pass over a bus one after the
+other leak it, which this crate's masking did. Its assembly now keeps the shares apart on the buses
+too, used in place, without the copies that compiled code makes of a masking.
 
 Each module's documentation says what its check finds and what it cannot see.
 
@@ -150,8 +153,9 @@ every value of their randomness or a sample of it, as does the drawing of a shuf
 simulation of their compiled code for the Cortex-M0, M3, M4 and M33 and for RV32. The
 countermeasures of `fault` pass a campaign of every single fault on data and every condition taken
 the other way in their compiled code for the same processors. The interpreters of the simulation
-run 20 functions compiled for each target to the results that the host computes, and the Thumb-2
-one agrees with QEMU on every instruction of the DSP extension.
+run 20 functions compiled for each target to the results that the host computes, the Thumb-2 one
+agrees with QEMU on every instruction of the DSP extension, and the RV32 one on every instruction
+that it runs.
 
 Nothing has run on a real microcontroller or RISC-V processor yet. See
 [`docs/testing.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/docs/testing.md)
