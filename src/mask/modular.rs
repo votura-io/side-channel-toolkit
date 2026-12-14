@@ -69,6 +69,15 @@ impl<const Q: u32> Residue<Q> {
         // SAFETY: `Residue` is a `u32`, by `repr(transparent)`.
         unsafe { core::slice::from_raw_parts(residues.as_ptr().cast::<u32>(), residues.len()) }
     }
+
+    /// The residues as the words they are, for the assembly to write values modulo `Q` into.
+    #[inline(always)]
+    fn words_mut(residues: &mut [Self]) -> &mut [u32] {
+        // SAFETY: as in `words`.
+        unsafe {
+            core::slice::from_raw_parts_mut(residues.as_mut_ptr().cast::<u32>(), residues.len())
+        }
+    }
 }
 
 impl<const Q: u32> Zq for Residue<Q> {
@@ -125,27 +134,26 @@ impl<const Q: u32> Zq for Residue<Q> {
     }
 
     #[inline(always)]
-    fn zq_mul2(a: &[Self], b: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-        super::arm::mod_mul::<Q>(Self::words(a), Self::words(b), rng)
-            .or_else(|| super::riscv::mod_mul::<Q>(Self::words(a), Self::words(b), rng))
-            .map(|z| z.map(Residue))
+    fn zq_mul2(a: &[Self], b: &[Self], rng: &mut impl FnMut() -> u64, out: &mut [Self]) -> bool {
+        let (a, b, out) = (Self::words(a), Self::words(b), Self::words_mut(out));
+        super::arm::mod_mul::<Q>(a, b, rng, out) || super::riscv::mod_mul::<Q>(a, b, rng, out)
     }
 
     #[inline(always)]
-    fn zq_mul3(a: &[Self], b: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
-        super::arm::mod_mul3::<Q>(Self::words(a), Self::words(b), rng)
-            .or_else(|| super::riscv::mod_mul3::<Q>(Self::words(a), Self::words(b), rng))
-            .map(|z| z.map(Residue))
+    fn zq_mul3(a: &[Self], b: &[Self], rng: &mut impl FnMut() -> u64, out: &mut [Self]) -> bool {
+        let (a, b, out) = (Self::words(a), Self::words(b), Self::words_mut(out));
+        super::arm::mod_mul3::<Q>(a, b, rng, out) || super::riscv::mod_mul3::<Q>(a, b, rng, out)
     }
 
     #[inline(always)]
-    fn zq_expand3(share: &Self, rng: &mut impl FnMut() -> u64) -> Option<[u32; 3]> {
-        super::arm::expand3(&share.0, rng).or_else(|| super::riscv::expand3(&share.0, rng))
+    fn zq_expand3(share: &Self, rng: &mut impl FnMut() -> u64, out: &mut [u32]) -> bool {
+        super::arm::expand3(&share.0, rng, out) || super::riscv::expand3(&share.0, rng, out)
     }
 
     #[inline(always)]
-    fn zq_to_bool2(a: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[u32; 2]> {
-        super::arm::mod_to_bool::<Q>(Self::words(a), rng)
+    fn zq_to_bool2(a: &[Self], rng: &mut impl FnMut() -> u64, out: &mut [u32]) -> bool {
+        super::arm::mod_to_bool::<Q>(Self::words(a), rng, out)
+            || super::riscv::mod_to_bool::<Q>(Self::words(a), rng, out)
     }
 }
 
@@ -165,6 +173,7 @@ macro_rules! valid {
 /// A secret modulo `Q` in `N` shares in `0..Q`, whose sum modulo `Q` is the secret: the masking
 /// of lattice schemes, with `Q` such as 3329 (ML-KEM), 8380417 (ML-DSA) or 12289 (Falcon), from 2
 /// up to 2^30. See [the module](super).
+#[repr(transparent)]
 pub struct Modular<const Q: u32, const N: usize> {
     shares: [u32; N],
 }
@@ -181,6 +190,20 @@ impl<const Q: u32, const N: usize> Modular<Q, N> {
     #[inline(always)]
     fn residues(&self) -> [Residue<Q>; N] {
         self.shares.map(Residue)
+    }
+
+    /// The shares as residues, where they are.
+    #[inline(always)]
+    fn as_residues(&self) -> &[Residue<Q>; N] {
+        // SAFETY: `Residue` is a `u32`, by `repr(transparent)`, and the shares are in `0..Q`.
+        unsafe { &*core::ptr::from_ref(&self.shares).cast::<[Residue<Q>; N]>() }
+    }
+
+    /// The shares as residues, where they are, to write values modulo `Q` into.
+    #[inline(always)]
+    fn as_residues_mut(&mut self) -> &mut [Residue<Q>; N] {
+        // SAFETY: as in `as_residues`.
+        unsafe { &mut *core::ptr::from_mut(&mut self.shares).cast::<[Residue<Q>; N]>() }
     }
 
     /// Masks `secret` modulo `Q` with `N - 1` random values from `rng`.
@@ -204,6 +227,29 @@ impl<const Q: u32, const N: usize> Modular<Q, N> {
             Residue::<Q>::reduce_into(share, out);
         }
         masking
+    }
+
+    /// The masking that the shares at `shares` make, where they are: without the copy of
+    /// [`from_shares`](Self::from_shares), which on a bus that keeps its last value carries one
+    /// share right after the other (see [the module](super#on-a-bus)). The shares must be in
+    /// `0..Q`, as those of a masking modulo `Q` are: this takes them as they are, and shares at
+    /// `Q` or above make the results wrong, though nothing worse.
+    #[inline]
+    pub fn from_shares_ref(shares: &[u32; N]) -> &Self {
+        valid!();
+        debug_assert!(shares.iter().all(|&s| s < Q), "shares in 0..Q");
+        // SAFETY: the type is `repr(transparent)` over its array of shares, which `shares` is.
+        unsafe { &*core::ptr::from_ref(shares).cast::<Self>() }
+    }
+
+    /// The masking that the shares at `shares` make, where they are, for a method that ends in
+    /// `_into` to write its result into without a copy. As an input its shares must be in `0..Q`,
+    /// as for [`from_shares_ref`](Self::from_shares_ref).
+    #[inline]
+    pub fn from_shares_mut(shares: &mut [u32; N]) -> &mut Self {
+        valid!();
+        // SAFETY: as in `from_shares_ref`.
+        unsafe { &mut *core::ptr::from_mut(shares).cast::<Self>() }
     }
 
     /// The shares, each in `0..Q`.
@@ -239,8 +285,15 @@ impl<const Q: u32, const N: usize> Modular<Q, N> {
     #[cfg_attr(not(target_arch = "arm"), inline)]
     pub fn add(&self, other: &Self) -> Self {
         let mut out = Self { shares: [0; N] };
-        Self::add_sub_into::<false>(&self.shares, &other.shares, &mut out.shares);
+        self.add_into(other, &mut out);
         out
+    }
+
+    /// [`add`](Self::add), into `out`: on 32-bit Arm and RV32 the assembly reads each share where
+    /// it is and writes each result where `out` is, with no copy between.
+    #[inline]
+    pub fn add_into(&self, other: &Self, out: &mut Self) {
+        Self::add_sub_into::<false>(&self.shares, &other.shares, &mut out.shares);
     }
 
     /// The difference of two secrets modulo `Q`, share by share.
@@ -248,8 +301,14 @@ impl<const Q: u32, const N: usize> Modular<Q, N> {
     #[cfg_attr(not(target_arch = "arm"), inline)]
     pub fn sub(&self, other: &Self) -> Self {
         let mut out = Self { shares: [0; N] };
-        Self::add_sub_into::<true>(&self.shares, &other.shares, &mut out.shares);
+        self.sub_into(other, &mut out);
         out
+    }
+
+    /// [`sub`](Self::sub), into `out`, as [`add_into`](Self::add_into).
+    #[inline]
+    pub fn sub_into(&self, other: &Self, out: &mut Self) {
+        Self::add_sub_into::<true>(&self.shares, &other.shares, &mut out.shares);
     }
 
     /// The negation modulo `Q`, share by share.
@@ -257,34 +316,54 @@ impl<const Q: u32, const N: usize> Modular<Q, N> {
     #[cfg_attr(not(target_arch = "arm"), inline)]
     pub fn neg(&self) -> Self {
         let mut out = Self { shares: [0; N] };
-        Self::add_sub_into::<true>(&[0; N], &self.shares, &mut out.shares);
+        self.neg_into(&mut out);
         out
+    }
+
+    /// [`neg`](Self::neg), into `out`, as [`add_into`](Self::add_into).
+    #[inline]
+    pub fn neg_into(&self, out: &mut Self) {
+        Self::add_sub_into::<true>(&[0; N], &self.shares, &mut out.shares);
     }
 
     /// The sum with a public value modulo `Q`, which goes into the first share.
     #[cfg_attr(target_arch = "arm", inline(never))]
     #[cfg_attr(not(target_arch = "arm"), inline)]
     pub fn add_public(&self, value: u32) -> Self {
+        let mut out = Self { shares: [0; N] };
+        self.add_public_into(value, &mut out);
+        out
+    }
+
+    /// [`add_public`](Self::add_public), into `out`, as [`add_into`](Self::add_into).
+    #[inline]
+    pub fn add_public_into(&self, value: u32, out: &mut Self) {
         let mut public = [0; N];
         public[0] = Residue::<Q>::of(value).0;
-        let mut out = Self { shares: [0; N] };
         Self::add_sub_into::<false>(&self.shares, &public, &mut out.shares);
-        out
     }
 
     /// The product with a public value modulo `Q`, share by share.
     #[cfg_attr(target_arch = "arm", inline(never))]
     #[cfg_attr(not(target_arch = "arm"), inline)]
     pub fn mul_public(&self, value: u32) -> Self {
+        let mut product = Self { shares: [0; N] };
+        self.mul_public_into(value, &mut product);
+        product
+    }
+
+    /// [`mul_public`](Self::mul_public), into `out`, as [`add_into`](Self::add_into).
+    #[inline]
+    pub fn mul_public_into(&self, value: u32, out: &mut Self) {
         let c = Residue::<Q>::of(value);
         // Each product into its place, as in `from_shares`.
-        let mut product = Self { shares: [0; N] };
-        for (share, out) in self.shares.iter().zip(product.shares.iter_mut()) {
-            if !super::arm::mod_mul_public::<Q>(share, c.0, out) {
+        for (share, out) in self.shares.iter().zip(out.shares.iter_mut()) {
+            if !super::arm::mod_mul_public::<Q>(share, c.0, out)
+                && !super::riscv::mod_mul_public::<Q>(share, c.0, out)
+            {
                 *out = Residue::<Q>(*share).zq_mul(c).0;
             }
         }
-        product
     }
 
     /// The product of two secrets modulo `Q`, with `N (N - 1) / 2` random values.
@@ -293,16 +372,37 @@ impl<const Q: u32, const N: usize> Modular<Q, N> {
         Self::of(gadget::mul_mod(&self.residues(), &other.residues(), rng))
     }
 
+    /// [`mul`](Self::mul), into `out`: with two or three shares on 32-bit Arm and RV32 the
+    /// assembly reads the shares where they are and writes the result where `out` is, with no
+    /// copy between.
+    #[inline]
+    pub fn mul_into(&self, other: &Self, rng: &mut impl FnMut() -> u64, out: &mut Self) {
+        gadget::mul_mod_into(
+            self.as_residues(),
+            other.as_residues(),
+            rng,
+            out.as_residues_mut(),
+        );
+    }
+
     /// New shares of the same secret, with `N (N - 1) / 2` random values.
     #[cfg_attr(target_arch = "arm", inline(never))]
     #[cfg_attr(not(target_arch = "arm"), inline)]
     pub fn refresh(&self, rng: &mut impl FnMut() -> u64) -> Self {
+        let mut out = Self { shares: [0; N] };
+        self.refresh_into(rng, &mut out);
+        out
+    }
+
+    /// [`refresh`](Self::refresh), into `out`, as [`add_into`](Self::add_into).
+    #[inline]
+    pub fn refresh_into(&self, rng: &mut impl FnMut() -> u64, out: &mut Self) {
         if !(super::arm::ASM || super::riscv::ASM) {
-            return Self::of(gadget::refresh_mod(&self.residues(), rng));
+            *out = Self::of(gadget::refresh_mod(&self.residues(), rng));
+            return;
         }
         // In assembly, `gadget::refresh_mod` on the shares where they are: a copy of each into
         // its place, then each pair's random value added to one and subtracted from the other.
-        let mut out = Self { shares: [0; N] };
         Self::add_sub_into::<false>(&self.shares, &[0; N], &mut out.shares);
         for i in 0..N {
             for j in i + 1..N {
@@ -316,13 +416,18 @@ impl<const Q: u32, const N: usize> Modular<Q, N> {
                 }
             }
         }
-        out
     }
 
     /// Boolean shares of the same secret, in `0..Q`.
     #[inline]
     pub fn to_boolean(&self, rng: &mut impl FnMut() -> u64) -> Boolean<u32, N> {
         Boolean::from_shares(gadget::mod_to_bool(&self.residues(), rng))
+    }
+
+    /// [`to_boolean`](Self::to_boolean), into `out`, as [`mul_into`](Self::mul_into).
+    #[inline]
+    pub fn to_boolean_into(&self, rng: &mut impl FnMut() -> u64, out: &mut Boolean<u32, N>) {
+        gadget::mod_to_bool_into(self.as_residues(), rng, &mut out.shares);
     }
 }
 
@@ -332,11 +437,25 @@ impl<T: Word, const N: usize> Boolean<T, N> {
     #[cfg_attr(target_arch = "arm", inline(never))]
     #[cfg_attr(not(target_arch = "arm"), inline)]
     pub fn to_modular<const Q: u32>(&self, rng: &mut impl FnMut() -> u64) -> Modular<Q, N> {
+        let mut out = Modular::<Q, N> { shares: [0; N] };
+        self.to_modular_into(rng, &mut out);
+        out
+    }
+
+    /// [`to_modular`](Self::to_modular), into `out`: with two or three shares on 32-bit Arm and
+    /// RV32 the assembly reads the shares where they are and writes the result where `out` is,
+    /// with no copy between.
+    #[inline]
+    pub fn to_modular_into<const Q: u32>(
+        &self,
+        rng: &mut impl FnMut() -> u64,
+        out: &mut Modular<Q, N>,
+    ) {
         if N == 2 && (super::arm::ASM || super::riscv::ASM) {
             // On 32-bit Arm and RV32, each bit in assembly, `gadget::bool_to_mod` with two shares:
             // the bytes of each share that hold the bit are read where they are, and the shares
-            // modulo `Q` grow in their places.
-            let mut out = Modular::<Q, N> { shares: [0; N] };
+            // modulo `Q` grow in their places, from zero.
+            out.shares = [0; N];
             let size = core::mem::size_of::<T>();
             let share0 = self.shares.as_ptr().cast::<u8>();
             for j in (0..T::mask_bits()).rev() {
@@ -357,12 +476,12 @@ impl<T: Word, const N: usize> Boolean<T, N> {
                     }
                 }
             }
-            return out;
+            return;
         }
         if N == 3 && (super::arm::ASM || super::riscv::ASM) {
             // Likewise with three shares, four random values for each bit, drawn in the order of
             // `gadget::bit_to_mod`.
-            let mut out = Modular::<Q, N> { shares: [0; N] };
+            out.shares = [0; N];
             let size = core::mem::size_of::<T>();
             let share0 = self.shares.as_ptr().cast::<u8>();
             for j in (0..T::mask_bits()).rev() {
@@ -388,9 +507,9 @@ impl<T: Word, const N: usize> Boolean<T, N> {
                     }
                 }
             }
-            return out;
+            return;
         }
-        Modular::of(gadget::bool_to_mod(&self.shares, rng))
+        *out = Modular::of(gadget::bool_to_mod(&self.shares, rng));
     }
 }
 

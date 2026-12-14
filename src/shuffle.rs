@@ -41,8 +41,9 @@
 //! but the compiler copied the two shares of a result through one register, and on Thumb-2 and RV32
 //! the two shares of a choice, and the bits that flipped were those of the result or the choice. In
 //! assembly, the drawing of 4 leaks neither values nor transitions on the Cortex-M0, M3, M4 and M33
-//! and on RV32, at 50,000 runs a class on the Cortex-M0, and a drawing of 16 runs 97,212
-//! instructions there.
+//! and on RV32, and drawn in place by [`Permutation::random_into`] nothing on the buses either (see
+//! below), and a drawing of 16 runs 130,876 instructions on the Cortex-M0, 97,212 before its buses
+//! were kept apart.
 //!
 //! # What it does not do
 //!
@@ -63,7 +64,14 @@
 //! has two shares, order 1: an attacker who combines two values of the drawing, such as the two
 //! shares of a choice, learns the choice. The tests check the masking in the model of probing, on
 //! the code itself, and in the simulation of the power of the code compiled for the Cortex-M and
-//! RV32.
+//! RV32. A bus that keeps its last value makes that combination for the attacker when two shares
+//! follow each other on it, which the bus model of the simulation (`leakage::Model::Bus`) finds:
+//! in version 0.2.0 the drawing leaked there, |t| 89.5 to 98.2 at 5,000 runs a class, its zero
+//! test moving and storing the two shares of each partial result one after the other. Its blocks
+//! now put zero on the operand buses after every instruction that reads a share and a public word
+//! on the memory bus between two shares of a value, and drawn in place, the drawing leaks nothing
+//! on the buses (docs/testing.md). [`Permutation::random`] returns the permutation, and that copy
+//! moves the two shares of each index one after the other.
 
 use crate::mask::gadget::{self, Ring};
 
@@ -131,6 +139,16 @@ impl<const N: usize> Permutation<N> {
     /// A uniformly random permutation, drawn masked from random words of `rng`: two for the choice
     /// of each of the `N - 1` steps, drawn first, then those of the masks.
     pub fn random(rng: &mut impl FnMut() -> u64) -> Self {
+        let mut p = Self::identity();
+        Self::random_into(rng, &mut p);
+        p
+    }
+
+    /// [`random`](Self::random), into `out`, which it overwrites: the drawing works on `out` where
+    /// it is, without the copy that returning a permutation makes, which on a bus that keeps its
+    /// last value carries the two shares of each index one after the other (see
+    /// [`mask`](crate::mask#on-a-bus)).
+    pub fn random_into(rng: &mut impl FnMut() -> u64, out: &mut Self) {
         fits!();
         let mut choices = [[0u32; 2]; N];
         for (i, choice) in choices.iter_mut().enumerate().skip(1).rev() {
@@ -151,23 +169,21 @@ impl<const N: usize> Permutation<N> {
                 *choice = [pick(rng(), i), pick(rng(), i)];
             }
         }
-        let mut p = Self {
-            shares: masked_identity(rng),
-        };
+        // The identity is public, so its copy into `out` shows nothing.
+        out.shares = masked_identity(rng);
         #[cfg(all(
             any(target_arch = "arm", target_arch = "riscv32"),
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         ))]
-        asm::steps(&mut p.shares, &choices, rng);
+        asm::steps(&mut out.shares, &choices, rng);
         #[cfg(not(all(
             any(target_arch = "arm", target_arch = "riscv32"),
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         )))]
-        steps(&mut p.shares, &choices, rng);
+        steps(&mut out.shares, &choices, rng);
         if crate::wipe::ENABLED {
             zeroize::Zeroize::zeroize(&mut choices);
         }
-        p
     }
 
     /// The index at position `position`, unmasked. The value is secret: using it as an address

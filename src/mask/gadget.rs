@@ -33,48 +33,54 @@ pub trait Ring: Copy {
     fn mask_to_u64(self) -> u64;
 
     /// [`and`] of two maskings of two shares in assembly, where this crate has it for the type and
-    /// the target, reading the shares where they are. `None` elsewhere.
+    /// the target: it reads the shares where they are, writes the result into `out`, and returns
+    /// true. Elsewhere it does nothing and returns false.
     #[inline(always)]
-    fn mask_and2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-        None
+    fn mask_and2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64, _: &mut [Self]) -> bool {
+        false
     }
 
     /// [`and`] of two maskings of three shares in assembly, likewise.
     #[inline(always)]
-    fn mask_and3(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
-        None
+    fn mask_and3(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64, _: &mut [Self]) -> bool {
+        false
     }
 
     /// [`add_bool`] of two maskings of two shares in assembly, likewise.
     #[inline(always)]
-    fn mask_add2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-        None
+    fn mask_add2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64, _: &mut [Self]) -> bool {
+        false
     }
 
     /// [`add_bool`] of two maskings of three shares in assembly, likewise.
     #[inline(always)]
-    fn mask_add3(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
-        None
+    fn mask_add3(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64, _: &mut [Self]) -> bool {
+        false
     }
 
     /// [`bool_to_arith`] of two shares in assembly, likewise.
     #[inline(always)]
-    fn mask_bool_to_arith2(_: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-        None
+    fn mask_bool_to_arith2(_: &[Self], _: &mut impl FnMut() -> u64, _: &mut [Self]) -> bool {
+        false
     }
 
     /// [`arith_to_bool`] of two shares in assembly, likewise.
     #[inline(always)]
-    fn mask_arith_to_bool2(_: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-        None
+    fn mask_arith_to_bool2(_: &[Self], _: &mut impl FnMut() -> u64, _: &mut [Self]) -> bool {
+        false
     }
 
     /// The last step of [`add_mod_bool`] with two shares in assembly, likewise: `t ^ ((s ^ t) & m)`
     /// for the sign `m` of `t` spread over the word, refreshed with one random word, by the AND
     /// with another.
     #[inline(always)]
-    fn mask_select_sign2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-        None
+    fn mask_select_sign2(
+        _: &[Self],
+        _: &[Self],
+        _: &mut impl FnMut() -> u64,
+        _: &mut [Self],
+    ) -> bool {
+        false
     }
 }
 
@@ -101,29 +107,30 @@ pub(crate) trait Zq: Copy {
     fn zq_modulus() -> u64;
 
     /// [`mul_mod`] of two maskings of two shares in assembly, where this crate has it for the
-    /// type and the target, reading the shares where they are. `None` elsewhere.
+    /// type and the target: it reads the shares where they are, writes the result into `out`, and
+    /// returns true. Elsewhere it does nothing and returns false.
     #[inline(always)]
-    fn zq_mul2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-        None
+    fn zq_mul2(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64, _: &mut [Self]) -> bool {
+        false
     }
 
     /// [`mul_mod`] of two maskings of three shares in assembly, likewise.
     #[inline(always)]
-    fn zq_mul3(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
-        None
+    fn zq_mul3(_: &[Self], _: &[Self], _: &mut impl FnMut() -> u64, _: &mut [Self]) -> bool {
+        false
     }
 
     /// The share expanded into three Boolean shares, in assembly where the type has it: the
     /// share read where it is, so that no register holds two shares of one secret in turn.
     #[inline(always)]
-    fn zq_expand3(_: &Self, _: &mut impl FnMut() -> u64) -> Option<[Self::Word; 3]> {
-        None
+    fn zq_expand3(_: &Self, _: &mut impl FnMut() -> u64, _: &mut [Self::Word]) -> bool {
+        false
     }
 
     /// [`mod_to_bool`] of two shares in assembly, likewise.
     #[inline(always)]
-    fn zq_to_bool2(_: &[Self], _: &mut impl FnMut() -> u64) -> Option<[Self::Word; 2]> {
-        None
+    fn zq_to_bool2(_: &[Self], _: &mut impl FnMut() -> u64, _: &mut [Self::Word]) -> bool {
+        false
     }
 }
 
@@ -199,15 +206,22 @@ pub(crate) fn and<W: Ring, const N: usize>(
     b: &[W; N],
     rng: &mut impl FnMut() -> u64,
 ) -> [W; N] {
-    if N == 2 {
-        if let Some(z) = W::mask_and2(a, b, rng) {
-            return core::array::from_fn(|i| z[i]);
-        }
-    }
-    if N == 3 {
-        if let Some(z) = W::mask_and3(a, b, rng) {
-            return core::array::from_fn(|i| z[i]);
-        }
+    let mut z = [W::MASK_ZERO; N];
+    and_into(a, b, rng, &mut z);
+    z
+}
+
+/// [`and`], into `out`: in assembly, where the type and the target have it, the shares go from
+/// where they are to where `out` is without a copy.
+#[inline(always)]
+pub(crate) fn and_into<W: Ring, const N: usize>(
+    a: &[W; N],
+    b: &[W; N],
+    rng: &mut impl FnMut() -> u64,
+    out: &mut [W; N],
+) {
+    if N == 2 && W::mask_and2(a, b, rng, out) || N == 3 && W::mask_and3(a, b, rng, out) {
+        return;
     }
     let mut z: [W; N] = core::array::from_fn(|i| a[i].mask_and(b[i]));
     for i in 0..N {
@@ -220,7 +234,7 @@ pub(crate) fn and<W: Ring, const N: usize>(
             z[j] = z[j].mask_xor(cross);
         }
     }
-    z
+    *out = z;
 }
 
 /// New Boolean shares of the same value: a fresh random word added to both shares of each pair,
@@ -301,15 +315,21 @@ pub(crate) fn add_bool<W: Ring, const N: usize>(
     y: &[W; N],
     rng: &mut impl FnMut() -> u64,
 ) -> [W; N] {
-    if N == 2 {
-        if let Some(z) = W::mask_add2(x, y, rng) {
-            return core::array::from_fn(|i| z[i]);
-        }
-    }
-    if N == 3 {
-        if let Some(z) = W::mask_add3(x, y, rng) {
-            return core::array::from_fn(|i| z[i]);
-        }
+    let mut z = [W::MASK_ZERO; N];
+    add_bool_into(x, y, rng, &mut z);
+    z
+}
+
+/// [`add_bool`], into `out`, as [`and_into`].
+#[inline(always)]
+pub(crate) fn add_bool_into<W: Ring, const N: usize>(
+    x: &[W; N],
+    y: &[W; N],
+    rng: &mut impl FnMut() -> u64,
+    out: &mut [W; N],
+) {
+    if N == 2 && W::mask_add2(x, y, rng, out) || N == 3 && W::mask_add3(x, y, rng, out) {
+        return;
     }
     let generate = and(x, y, rng);
     let propagate = xor(x, y);
@@ -319,7 +339,7 @@ pub(crate) fn add_bool<W: Ring, const N: usize>(
         let carried = and(&carries, &propagate, rng);
         carries = map(&xor(&carried, &generate), |s| s.mask_shl(1));
     }
-    xor(&propagate, &carries)
+    *out = xor(&propagate, &carries);
 }
 
 /// Boolean shares of the value of an arithmetic masking: each arithmetic share expanded into a
@@ -329,17 +349,27 @@ pub(crate) fn arith_to_bool<W: Ring, const N: usize>(
     a: &[W; N],
     rng: &mut impl FnMut() -> u64,
 ) -> [W; N] {
-    if N == 2 {
-        if let Some(z) = W::mask_arith_to_bool2(a, rng) {
-            return core::array::from_fn(|i| z[i]);
-        }
+    let mut z = [W::MASK_ZERO; N];
+    arith_to_bool_into(a, rng, &mut z);
+    z
+}
+
+/// [`arith_to_bool`], into `out`, as [`and_into`].
+#[inline(always)]
+pub(crate) fn arith_to_bool_into<W: Ring, const N: usize>(
+    a: &[W; N],
+    rng: &mut impl FnMut() -> u64,
+    out: &mut [W; N],
+) {
+    if N == 2 && W::mask_arith_to_bool2(a, rng, out) {
+        return;
     }
     let mut b = expand(a[0], rng);
     for &share in &a[1..] {
         let y = expand(share, rng);
         b = add_bool(&b, &y, rng);
     }
-    b
+    *out = b;
 }
 
 /// Arithmetic shares of the value of a Boolean masking of two shares, by the method of Goubin
@@ -364,20 +394,43 @@ pub(crate) fn bool_to_arith<W: Ring, const N: usize>(
     x: &[W; N],
     rng: &mut impl FnMut() -> u64,
 ) -> [W; N] {
+    let mut z = [W::MASK_ZERO; N];
+    bool_to_arith_into(x, rng, &mut z);
+    z
+}
+
+/// [`bool_to_arith`], into `out`, as [`and_into`].
+#[inline(always)]
+pub(crate) fn bool_to_arith_into<W: Ring, const N: usize>(
+    x: &[W; N],
+    rng: &mut impl FnMut() -> u64,
+    out: &mut [W; N],
+) {
     if N == 2 {
-        let z = W::mask_bool_to_arith2(x, rng).unwrap_or_else(|| goubin(x, rng));
-        return core::array::from_fn(|i| z[i]);
+        if !W::mask_bool_to_arith2(x, rng, out) {
+            let z = goubin(x, rng);
+            out[0] = z[0];
+            out[1] = z[1];
+        }
+        return;
     }
-    let mut out = [W::MASK_ZERO; N];
-    let mut b = *x;
-    for share in out.iter_mut().skip(1) {
-        *share = W::mask_random(rng);
-        let y = expand(share.mask_neg(), rng);
-        b = add_bool(&b, &y, rng);
+    // Each sum goes into a buffer of its own, the first reading `x` where it is: a copy of a
+    // masking moves its shares one after the other, which a bus that keeps its last value shows.
+    // The passes are counted over constant bounds, so that every buffer has a fixed place: two
+    // buffers that traded places by their references left Rust 1.85 a loop whose pointer
+    // ct-asmcheck cannot follow.
+    let mut sums = [[W::MASK_ZERO; N]; N];
+    out[1] = W::mask_random(rng);
+    let y = expand(out[1].mask_neg(), rng);
+    add_bool_into(x, &y, rng, &mut sums[1]);
+    for k in 2..N {
+        out[k] = W::mask_random(rng);
+        let y = expand(out[k].mask_neg(), rng);
+        let (done, rest) = sums.split_at_mut(k);
+        add_bool_into(&done[k - 1], &y, rng, &mut rest[0]);
     }
-    let b = refresh_bool(&b, rng);
-    out[0] = unmask_bool(&b);
-    out
+    let sum = refresh_bool(&sums[N - 1], rng);
+    out[0] = unmask_bool(&sum);
 }
 
 /// `x` in `N` shares modulo `q`: `N - 1` random values and `x` minus all of them.
@@ -426,15 +479,21 @@ pub(crate) fn mul_mod<F: Zq, const N: usize>(
     b: &[F; N],
     rng: &mut impl FnMut() -> u64,
 ) -> [F; N] {
-    if N == 2 {
-        if let Some(z) = F::zq_mul2(a, b, rng) {
-            return core::array::from_fn(|i| z[i]);
-        }
-    }
-    if N == 3 {
-        if let Some(z) = F::zq_mul3(a, b, rng) {
-            return core::array::from_fn(|i| z[i]);
-        }
+    let mut z = [F::ZQ_ZERO; N];
+    mul_mod_into(a, b, rng, &mut z);
+    z
+}
+
+/// [`mul_mod`], into `out`, as [`and_into`].
+#[inline(always)]
+pub(crate) fn mul_mod_into<F: Zq, const N: usize>(
+    a: &[F; N],
+    b: &[F; N],
+    rng: &mut impl FnMut() -> u64,
+    out: &mut [F; N],
+) {
+    if N == 2 && F::zq_mul2(a, b, rng, out) || N == 3 && F::zq_mul3(a, b, rng, out) {
+        return;
     }
     let mut z: [F; N] = core::array::from_fn(|i| a[i].zq_mul(b[i]));
     for i in 0..N {
@@ -445,7 +504,7 @@ pub(crate) fn mul_mod<F: Zq, const N: usize>(
             z[j] = z[j].zq_add(cross);
         }
     }
-    z
+    *out = z;
 }
 
 /// Shares modulo `q` of a bit in `N` Boolean shares, each a word that is 0 or 1, one share at a
@@ -513,8 +572,9 @@ pub(crate) fn add_mod_bool<W: Ring, const N: usize>(
     minus_q[0] = W::mask_public(0u64.wrapping_sub(q));
     let t = add_bool(&s, &minus_q, rng);
     if N == 2 {
-        if let Some(z) = W::mask_select_sign2(&s, &t, rng) {
-            return core::array::from_fn(|i| z[i]);
+        let mut z = [W::MASK_ZERO; N];
+        if W::mask_select_sign2(&s, &t, rng, &mut z) {
+            return z;
         }
     }
     let top = W::mask_bits() - 1;
@@ -530,10 +590,20 @@ pub(crate) fn mod_to_bool<F: Zq, const N: usize>(
     a: &[F; N],
     rng: &mut impl FnMut() -> u64,
 ) -> [F::Word; N] {
-    if N == 2 {
-        if let Some(z) = F::zq_to_bool2(a, rng) {
-            return core::array::from_fn(|i| z[i]);
-        }
+    let mut z = [<F::Word as Ring>::MASK_ZERO; N];
+    mod_to_bool_into(a, rng, &mut z);
+    z
+}
+
+/// [`mod_to_bool`], into `out`, as [`and_into`].
+#[inline(always)]
+pub(crate) fn mod_to_bool_into<F: Zq, const N: usize>(
+    a: &[F; N],
+    rng: &mut impl FnMut() -> u64,
+    out: &mut [F::Word; N],
+) {
+    if N == 2 && F::zq_to_bool2(a, rng, out) {
+        return;
     }
     let q = F::zq_modulus();
     let mut b = expand_share(&a[0], rng);
@@ -541,17 +611,16 @@ pub(crate) fn mod_to_bool<F: Zq, const N: usize>(
         let y = expand_share(share, rng);
         b = add_mod_bool(&b, &y, q, rng);
     }
-    b
+    *out = b;
 }
 
 /// A share modulo `q` expanded into a Boolean masking of its own, with three shares in assembly
 /// where the type has it ([`Zq::zq_expand3`]).
 #[inline(always)]
 fn expand_share<F: Zq, const N: usize>(share: &F, rng: &mut impl FnMut() -> u64) -> [F::Word; N] {
-    if N == 3 {
-        if let Some(z) = F::zq_expand3(share, rng) {
-            return core::array::from_fn(|i| z[i]);
-        }
+    let mut z = [<F::Word as Ring>::MASK_ZERO; N];
+    if N == 3 && F::zq_expand3(share, rng, &mut z) {
+        return z;
     }
     expand(share.zq_to_word(), rng)
 }

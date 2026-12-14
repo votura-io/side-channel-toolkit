@@ -48,6 +48,11 @@ fn words(xs: &[u32]) -> Arg {
     Arg::Bytes(xs.iter().flat_map(|x| x.to_le_bytes()).collect())
 }
 
+/// The low halves of `xs`, as the shares of a masking of `u16` take them.
+fn halves(xs: &[u32]) -> Arg {
+    Arg::Bytes(xs.iter().flat_map(|&x| (x as u16).to_le_bytes()).collect())
+}
+
 fn u32s(bytes: &[u8]) -> Vec<u32> {
     bytes
         .chunks(4)
@@ -205,7 +210,7 @@ fn the_compiled_gadgets_modulo_q_compute_the_right_values() {
         let out = u32s(&run.buffers[2]);
         assert_eq!(out[0] ^ out[1], a);
         let x = rng() & 0xffff;
-        let args = [words(&shares(x, &mut rng)), words(&r), words(&[0, 0])];
+        let args = [halves(&shares(x, &mut rng)), words(&r), words(&[0, 0])];
         let run = p.call("leak_mask_mod_from_boolean_3329_2", &args).unwrap();
         let out = u32s(&run.buffers[2]);
         assert!(out.iter().all(|&s| s < Q));
@@ -250,9 +255,11 @@ fn arguments(function: &str, a: u32, b: u32, rng: &mut dyn FnMut() -> u32) -> Ve
         ],
         "leak_mask_mod_from_boolean_3329_2" => {
             let (a, ra) = (a & 0xffff, ra & 0xffff);
-            vec![words(&[a ^ ra, ra]), words(&r), words(&[0, 0])]
+            vec![halves(&[a ^ ra, ra]), words(&r), words(&[0, 0])]
         }
         "leak_mask_to_arithmetic_u32_2" => vec![words(&[a ^ ra, ra]), words(&r), words(&[0, 0])],
+        "leak_bus_memory_u32_2" => vec![words(&[a ^ ra, ra])],
+        "leak_bus_operand_u32_2" => vec![words(&[a ^ ra, ra]), words(&[rb])],
         "leak_mask_to_boolean_u32_2" => {
             vec![words(&[a.wrapping_sub(ra), ra]), words(&r), words(&[0, 0])]
         }
@@ -314,8 +321,31 @@ fn the_masked_gadgets_leak_no_hamming_weight_and_the_twin_does() {
     assert!(t > 100.0, "the unmasked twin must leak: |t| {t:.2}");
 }
 
+/// The twins of the bus model move the two shares of a secret over one bus in a row and never
+/// combine them: two loads in a row on the memory bus, two moves on an operand bus with a random
+/// word loaded between the shares. No register and no word of memory holds both shares, so the
+/// models of values and of the bits that writes flip see nothing, and the bus model sees the
+/// secret.
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn the_bus_model_sees_two_shares_in_a_row_on_a_bus() {
+    let p = program();
+    for function in ["leak_bus_memory_u32_2", "leak_bus_operand_u32_2"] {
+        for model in [Model::Value, Model::Transition] {
+            let (t, address, _) = assess(&p, function, model, 5000);
+            assert!(
+                t < 4.5,
+                "{function} leaks in {model:?} at {address:#x}: |t| {t:.2}"
+            );
+        }
+        let (t, _, _) = assess(&p, function, Model::Bus, 5000);
+        assert!(t > 50.0, "{function} must leak on a bus: |t| {t:.2}");
+    }
+}
+
 /// The masking modulo q compiled for the Cortex-M0, against its twin, the product in the clear:
-/// in the model of the values each instruction writes, and in that of the bits it flips. The
+/// in the model of the values each instruction writes, in that of the bits it flips, and in that
+/// of the buses, each probe reading its inputs and writing its output in place. The
 /// product, both conversions, the product with a public value, the operations on each share and
 /// the reduction of the shares in `from_shares` run in assembly there (`mask::arm`): in Rust, the
 /// compiler moved both shares of a masking through one register, and `__aeabi_lmul` kept two
@@ -323,9 +353,9 @@ fn the_masked_gadgets_leak_no_hamming_weight_and_the_twin_does() {
 /// Boolean shares take all 16 bits: its leak in Rust showed only in the top one.
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
-fn the_gadgets_modulo_q_leak_in_neither_model_and_the_twin_does() {
+fn the_gadgets_modulo_q_leak_in_no_model_and_the_twin_does() {
     let p = program();
-    for model in [Model::Value, Model::Transition] {
+    for model in [Model::Value, Model::Transition, Model::Bus] {
         for function in [
             "leak_mask_mod_mul_3329_2",
             "leak_mask_mod_to_boolean_3329_2",
@@ -368,6 +398,34 @@ fn the_masked_gadgets_flip_no_bits_that_depend_on_the_secret() {
             "{function} leaks a transition at {address:#x}: |t| {t:.2}"
         );
     }
+}
+
+/// The masked gadgets on the buses of the bus model, each probe reading its inputs and writing its
+/// output in place (`from_shares_ref`, `from_shares_mut` and the methods that end in `_into`). In
+/// their assembly of 0.2.0 the shares of an input followed each other on the memory bus as they
+/// were loaded, and those of the result as they were stored, |t| up to 579, and the code of the
+/// probes copied them in and out in a row (docs/testing.md).
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn the_masked_gadgets_leak_nothing_on_a_bus() {
+    let p = program();
+    for function in [
+        "leak_mask_and_u32_2",
+        "leak_mask_add_u32_2",
+        "leak_mask_to_arithmetic_u32_2",
+        "leak_mask_to_boolean_u32_2",
+    ] {
+        let (t, address, _) = assess(&p, function, Model::Bus, 5000);
+        assert!(
+            t < 4.5,
+            "{function} leaks on a bus at {address:#x}: |t| {t:.2}"
+        );
+    }
+    let (t, _, _) = assess(&p, "leak_plain_and_u32", Model::Bus, 5000);
+    assert!(
+        t > 100.0,
+        "the unmasked twin must leak on a bus: |t| {t:.2}"
+    );
 }
 
 /// The 32-bit words that a drawing of a shuffle of `n` in leakage-probes reads, `total` 64-bit
@@ -503,13 +561,14 @@ fn assess_shuffle(p: &Program, function: &str, model: Model, runs: usize) -> (f6
     (t, address, assessment.t.len())
 }
 
-/// The masked drawing of a shuffle shows neither the values nor the transitions of its choices,
-/// and its twin, which sums the choices in the clear and swaps by `ct::Mask`, shows both.
+/// The masked drawing of a shuffle shows neither the values nor the transitions of its choices nor
+/// what its buses carry, drawn in place (`Permutation::random_into`), and its twin, which sums the
+/// choices in the clear and swaps by `ct::Mask`, shows all three.
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
 fn the_masked_drawing_of_a_shuffle_leaks_no_order_and_the_plain_one_does() {
     let p = program();
-    for model in [Model::Value, Model::Transition] {
+    for model in [Model::Value, Model::Transition, Model::Bus] {
         let (t, address, _) = assess_shuffle(&p, "leak_shuffle_masked_4", model, 5000);
         assert!(
             t < 4.5,
@@ -886,12 +945,12 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
 const WORDS3: usize = 2048;
 
 /// The |t| above which the tests with three shares take an instruction to leak. Their traces are
-/// long, up to 24,243 instructions, and the test of pairs makes up to twelve assessments of each,
-/// close to a million values of t in both tests: at the usual 4.5 about seven of them would pass
-/// by chance (the largest |t| of a gadget without a leak reached 4.43 at 5,000 runs a class). A
-/// single value of t passes 6 by chance with a probability of 2e-9, so a million of them about
-/// once in 500 runs, as far as the values are independent, which those of nearby instructions are
-/// not.
+/// long, up to 27,998 instructions, and the test of pairs makes up to twelve assessments of each,
+/// in each of three models, about 1.6 million values of t in both tests: at the usual 4.5 about
+/// eleven of them would pass by chance (the largest |t| reached 4.43 at 5,000 runs a class and 4.80
+/// at 20,000, which 80,000 runs put at 3.86). A single value of t passes 6 by chance with a
+/// probability of 2e-9, so 1.6 million of them about once in 300 runs, as far as the values are
+/// independent, which those of nearby instructions are not.
 const LONG_THRESHOLD: f64 = 6.0;
 
 /// The kind of sharing of an input of a probe with three shares.
@@ -977,7 +1036,13 @@ fn arguments3(
         .find(|(f, ..)| *f == function)
         .expect("a probe with three shares");
     let pair_of = |input: usize| pair.filter(|p| p.0 == input).map(|p| (p.1, p.2, p.3));
-    let mut args = vec![words(&triple(sharing, a, pair_of(0), &mut *rng))];
+    // The conversion from Boolean shares of `u16` takes the low halves.
+    let first = triple(sharing, a, pair_of(0), &mut *rng);
+    let mut args = vec![if function == "leak_mask_mod_from_boolean_3329_3" {
+        halves(&first)
+    } else {
+        words(&first)
+    }];
     if inputs == 2 {
         args.push(words(&triple(sharing, b, pair_of(1), &mut *rng)));
     }
@@ -1076,15 +1141,16 @@ fn assess3(
     (t, address)
 }
 
-/// With three shares, no single instruction may depend on the secret, in either model: the
+/// With three shares, no single instruction may depend on the secret, in any model: the
 /// first-order test of the gadgets on the Cortex-M0, the AND, the addition, the conversions to and
 /// from arithmetic shares, the product and the conversion from Boolean shares modulo q in the
-/// assembly of `mask::arm`, the others in Rust.
+/// assembly of `mask::arm`, the others in Rust. On a bus, two shares in a row show only their
+/// combination, which the third still masks.
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
 fn the_gadgets_with_three_shares_leak_no_secret_at_first_order() {
     let p = program();
-    for model in [Model::Value, Model::Transition] {
+    for model in [Model::Value, Model::Transition, Model::Bus] {
         for (function, ..) in THREE_SHARES {
             let (t, address) = assess3(&p, function, None, model, 5000);
             assert!(
@@ -1105,12 +1171,13 @@ fn the_gadgets_with_three_shares_leak_no_secret_at_first_order() {
 /// Boolean shares, and the product and the conversion from Boolean shares modulo q, wrote one share
 /// of a secret into a register that held another, which the model of the bits that each
 /// instruction flips finds (docs/testing.md). With three shares they run in assembly there, as
-/// with two, and every gadget must keep the second order in both models.
+/// with two, and every gadget must keep the second order in all three models: on the buses too,
+/// each probe reading its inputs and writing its output in place.
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
 fn pairs_of_three_shares() {
     let p = program();
-    for model in [Model::Value, Model::Transition] {
+    for model in [Model::Value, Model::Transition, Model::Bus] {
         let (t, _) = assess3(
             &p,
             "leak_pair_mod_3329_3",
@@ -1123,7 +1190,7 @@ fn pairs_of_three_shares() {
             "the twin must leak its pair in {model:?}: |t| {t:.2}"
         );
     }
-    for model in [Model::Value, Model::Transition] {
+    for model in [Model::Value, Model::Transition, Model::Bus] {
         for (function, sharing, inputs) in THREE_SHARES {
             let mut worst: f64 = 0.0;
             for input in 0..inputs {

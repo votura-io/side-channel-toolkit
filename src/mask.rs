@@ -178,6 +178,39 @@
 //!
 //! The shares are wiped when a masking is dropped, with the feature `zeroize`
 //! ([`wipe::ENABLED`](crate::wipe::ENABLED)).
+//!
+//! # On a bus
+//!
+//! A bus that keeps the last value it carried leaks the bits that flip on it, and a processor has
+//! several: the operand buses that carry the registers an instruction reads, and the memory bus
+//! that carries each word loaded or stored. Two shares of a secret that follow each other on one
+//! of them show the secret, though no register ever holds both. The simulation models such buses
+//! (`leakage::Model::Bus`), after what was measured on a Cortex-M0, and in version 0.2.0 every
+//! gadget with two shares leaked there, |t| up to 579 at 5,000 runs a class: their assembly
+//! loaded and stored the two shares of an input one after the other, and the code that copied a
+//! masking in and out did the same.
+//!
+//! So the assembly keeps the buses apart. It loads the shares of two inputs in turn, puts a random
+//! or a public word on the memory bus between two shares of one value, and after every instruction
+//! that reads a share it reads a register that holds zero onto both operand buses (`cmp r9, r9` on
+//! 32-bit Arm, `and t6, t6, t6` and the like on RV32), so that each value on a bus follows a public
+//! one. That costs instructions: on the Cortex-M0 the probe of the AND with two shares, which works
+//! in place, runs 58, and 38 before the buses were kept apart, that of the addition 1,362, and 916
+//! before.
+//!
+//! And the shares must go in and out without a copy, which compiled code makes whenever a masking
+//! moves: [`Boolean::from_shares`] and every method that returns a masking copy shares one after
+//! the other. [`Boolean::from_shares_ref`] and [`Boolean::from_shares_mut`] take shares where they
+//! are, and the methods that end in `_into`, such as [`Boolean::and_into`] and
+//! [`Modular::mul_into`], write their result where the caller says, the assembly reading the
+//! inputs and writing the result with no copy between. Used so, with two or three shares of `u32`,
+//! no gadget leaks on the buses of the simulation at first order, with three shares none keeps an
+//! instruction that depends on two shares of an input, and neither does the drawing of a shuffle
+//! with [`Permutation::random_into`](crate::shuffle::Permutation::random_into), on every core it
+//! knows (docs/testing.md). Code of the caller that copies a masking or computes on its shares
+//! one after the other, as the share by share operations [`Boolean::xor`] and the like do in Rust,
+//! still puts two shares on a bus in a row: the bus model checks a compiled program as a whole.
+//! The model follows the measurements of a Cortex-M0, and on other cores it is a guess.
 
 mod arm;
 pub(crate) mod gadget;
@@ -206,33 +239,61 @@ use crate::barrier;
 macro_rules! fast {
     (u32) => {
         #[inline(always)]
-        fn mask_and2(a: &[Self], b: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-            arm::and(a, b, rng)
+        fn mask_and2(
+            a: &[Self],
+            b: &[Self],
+            rng: &mut impl FnMut() -> u64,
+            out: &mut [Self],
+        ) -> bool {
+            arm::and(a, b, rng, out) || riscv::and(a, b, rng, out)
         }
 
         #[inline(always)]
-        fn mask_and3(a: &[Self], b: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
-            arm::and3(a, b, rng).or_else(|| riscv::and3(a, b, rng))
+        fn mask_and3(
+            a: &[Self],
+            b: &[Self],
+            rng: &mut impl FnMut() -> u64,
+            out: &mut [Self],
+        ) -> bool {
+            arm::and3(a, b, rng, out) || riscv::and3(a, b, rng, out)
         }
 
         #[inline(always)]
-        fn mask_add2(x: &[Self], y: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-            arm::add(x, y, rng).or_else(|| riscv::add(x, y, rng))
+        fn mask_add2(
+            x: &[Self],
+            y: &[Self],
+            rng: &mut impl FnMut() -> u64,
+            out: &mut [Self],
+        ) -> bool {
+            arm::add(x, y, rng, out) || riscv::add(x, y, rng, out)
         }
 
         #[inline(always)]
-        fn mask_add3(x: &[Self], y: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 3]> {
-            arm::add3(x, y, rng).or_else(|| riscv::add3(x, y, rng))
+        fn mask_add3(
+            x: &[Self],
+            y: &[Self],
+            rng: &mut impl FnMut() -> u64,
+            out: &mut [Self],
+        ) -> bool {
+            arm::add3(x, y, rng, out) || riscv::add3(x, y, rng, out)
         }
 
         #[inline(always)]
-        fn mask_bool_to_arith2(x: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-            arm::bool_to_arith(x, rng).or_else(|| riscv::bool_to_arith(x, rng))
+        fn mask_bool_to_arith2(
+            x: &[Self],
+            rng: &mut impl FnMut() -> u64,
+            out: &mut [Self],
+        ) -> bool {
+            arm::bool_to_arith(x, rng, out) || riscv::bool_to_arith(x, rng, out)
         }
 
         #[inline(always)]
-        fn mask_arith_to_bool2(a: &[Self], rng: &mut impl FnMut() -> u64) -> Option<[Self; 2]> {
-            arm::arith_to_bool(a, rng)
+        fn mask_arith_to_bool2(
+            a: &[Self],
+            rng: &mut impl FnMut() -> u64,
+            out: &mut [Self],
+        ) -> bool {
+            arm::arith_to_bool(a, rng, out) || riscv::arith_to_bool(a, rng, out)
         }
 
         #[inline(always)]
@@ -240,8 +301,9 @@ macro_rules! fast {
             s: &[Self],
             t: &[Self],
             rng: &mut impl FnMut() -> u64,
-        ) -> Option<[Self; 2]> {
-            riscv::select_sign(s, t, rng)
+            out: &mut [Self],
+        ) -> bool {
+            riscv::select_sign(s, t, rng, out)
         }
     };
 }
@@ -358,12 +420,14 @@ macro_rules! at_least_two_shares {
 }
 
 /// A secret word in `N` Boolean shares, whose XOR is the secret. See [the module](self).
+#[repr(transparent)]
 pub struct Boolean<T: Word, const N: usize> {
     shares: [T; N],
 }
 
 /// A secret word in `N` arithmetic shares, whose sum modulo 2 to the number of bits is the
 /// secret. See [the module](self).
+#[repr(transparent)]
 pub struct Arithmetic<T: Word, const N: usize> {
     shares: [T; N],
 }
@@ -383,6 +447,25 @@ impl<T: Word, const N: usize> Boolean<T, N> {
     pub fn from_shares(shares: [T; N]) -> Self {
         at_least_two_shares!();
         Self { shares }
+    }
+
+    /// The masking that the shares at `shares` make, where they are: without the copy of
+    /// [`from_shares`](Self::from_shares), which on a bus that keeps its last value carries one
+    /// share right after the other (see [the module](self#on-a-bus)).
+    #[inline]
+    pub fn from_shares_ref(shares: &[T; N]) -> &Self {
+        at_least_two_shares!();
+        // SAFETY: the type is `repr(transparent)` over its array of shares, which `shares` is.
+        unsafe { &*core::ptr::from_ref(shares).cast::<Self>() }
+    }
+
+    /// The masking that the shares at `shares` make, where they are, for a method that ends in
+    /// `_into` to write its result into without a copy.
+    #[inline]
+    pub fn from_shares_mut(shares: &mut [T; N]) -> &mut Self {
+        at_least_two_shares!();
+        // SAFETY: as in `from_shares_ref`.
+        unsafe { &mut *core::ptr::from_mut(shares).cast::<Self>() }
     }
 
     /// The shares.
@@ -452,6 +535,14 @@ impl<T: Word, const N: usize> Boolean<T, N> {
         Self::from_shares(gadget::and(&self.shares, &other.shares, rng))
     }
 
+    /// [`and`](Self::and), into `out`: with two or three shares of `u32` on 32-bit Arm and RV32 the
+    /// assembly reads the shares where they are and writes the result where `out` is, with no copy
+    /// between.
+    #[inline]
+    pub fn and_into(&self, other: &Self, rng: &mut impl FnMut() -> u64, out: &mut Self) {
+        gadget::and_into(&self.shares, &other.shares, rng, &mut out.shares);
+    }
+
     /// The OR of two secrets, as the complement of the AND of their complements.
     #[inline]
     pub fn or(&self, other: &Self, rng: &mut impl FnMut() -> u64) -> Self {
@@ -464,6 +555,12 @@ impl<T: Word, const N: usize> Boolean<T, N> {
         Self::from_shares(gadget::add_bool(&self.shares, &other.shares, rng))
     }
 
+    /// [`add`](Self::add), into `out`, as [`and_into`](Self::and_into).
+    #[inline]
+    pub fn add_into(&self, other: &Self, rng: &mut impl FnMut() -> u64, out: &mut Self) {
+        gadget::add_bool_into(&self.shares, &other.shares, rng, &mut out.shares);
+    }
+
     /// New shares of the same secret, with `N (N - 1) / 2` random words.
     #[inline]
     pub fn refresh(&self, rng: &mut impl FnMut() -> u64) -> Self {
@@ -474,6 +571,12 @@ impl<T: Word, const N: usize> Boolean<T, N> {
     #[inline]
     pub fn to_arithmetic(&self, rng: &mut impl FnMut() -> u64) -> Arithmetic<T, N> {
         Arithmetic::from_shares(gadget::bool_to_arith(&self.shares, rng))
+    }
+
+    /// [`to_arithmetic`](Self::to_arithmetic), into `out`, as [`and_into`](Self::and_into).
+    #[inline]
+    pub fn to_arithmetic_into(&self, rng: &mut impl FnMut() -> u64, out: &mut Arithmetic<T, N>) {
+        gadget::bool_to_arith_into(&self.shares, rng, &mut out.shares);
     }
 }
 
@@ -492,6 +595,25 @@ impl<T: Word, const N: usize> Arithmetic<T, N> {
     pub fn from_shares(shares: [T; N]) -> Self {
         at_least_two_shares!();
         Self { shares }
+    }
+
+    /// The masking that the shares at `shares` make, where they are: without the copy of
+    /// [`from_shares`](Self::from_shares), which on a bus that keeps its last value carries one
+    /// share right after the other (see [the module](self#on-a-bus)).
+    #[inline]
+    pub fn from_shares_ref(shares: &[T; N]) -> &Self {
+        at_least_two_shares!();
+        // SAFETY: the type is `repr(transparent)` over its array of shares, which `shares` is.
+        unsafe { &*core::ptr::from_ref(shares).cast::<Self>() }
+    }
+
+    /// The masking that the shares at `shares` make, where they are, for a method that ends in
+    /// `_into` to write its result into without a copy.
+    #[inline]
+    pub fn from_shares_mut(shares: &mut [T; N]) -> &mut Self {
+        at_least_two_shares!();
+        // SAFETY: as in `from_shares_ref`.
+        unsafe { &mut *core::ptr::from_mut(shares).cast::<Self>() }
     }
 
     /// The shares.
@@ -549,6 +671,12 @@ impl<T: Word, const N: usize> Arithmetic<T, N> {
     #[inline]
     pub fn to_boolean(&self, rng: &mut impl FnMut() -> u64) -> Boolean<T, N> {
         Boolean::from_shares(gadget::arith_to_bool(&self.shares, rng))
+    }
+
+    /// [`to_boolean`](Self::to_boolean), into `out`, as [`Boolean::and_into`].
+    #[inline]
+    pub fn to_boolean_into(&self, rng: &mut impl FnMut() -> u64, out: &mut Boolean<T, N>) {
+        gadget::arith_to_bool_into(&self.shares, rng, &mut out.shares);
     }
 }
 
