@@ -4,7 +4,7 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
-## [Unreleased]
+## [0.2.2] - 2026-12-16
 
 `asmcheck` reads the 16-bit `stm` of Thumb right, which it read one word off since 0.1.10, follows
 a function that aligns its stack pointer and the copies of a loop counter on every architecture
