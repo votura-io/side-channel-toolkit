@@ -14,6 +14,22 @@ of the maintainer's local time zone.
   public word as secret. A version of the conversion to arithmetic shares with three shares whose
   two buffers trade places had 109 findings on the Cortex-M0 with Rust 1.85 for this alone, and
   has none.
+- Once an address on the stack had gone where `asmcheck` does not follow it, a word that the
+  checker kept no address for could hold one that points anywhere, as a load from the word said.
+  A store of another address that may miss the word, through an index or in an `IT` block, and a
+  join with a path where the word held an address took it as holding none and kept only the other
+  address. A secret stored through the address loaded from the word then marked only the bytes
+  from that address up, which could hide a finding below it. New tests show it on AArch64 and
+  Thumb.
+- `asmcheck` took long on loops that it runs pass by pass without a known bound. One of voleith's
+  probes for x86-64 macOS built with the default flags, `prg_stream_192`, took 122 s and 653 MB on
+  an Apple M4, and the whole file 155 s and 641 MB. Once an address had escaped, a loop that
+  spilled one to a new word on each pass grew the map of those words pass by pass, though such a
+  word says nothing that a load from any word does not say then. The checker now drops them, finds
+  the state of a key at the head of a block without a pass over all of them, and copies the
+  findings of a callee only where it reports, not on each pass to the fixed point.
+  `prg_stream_192` takes 0.96 s and 105 MB, the whole file 17 s and 252 MB, with the same findings
+  in each of its 47 functions.
 
 ## [0.2.1] - 2026-12-15
 

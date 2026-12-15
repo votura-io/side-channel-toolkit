@@ -206,18 +206,29 @@ pub(super) fn join_places<K: Ord + Copy>(
 pub(super) struct Bytes(BTreeMap<i64, i64>);
 
 impl Bytes {
+    /// The intervals that start below `hi` and end at or above `lo`, or above it if `touching` is
+    /// false: the one that starts below `lo`, if it reaches that far, and those that start from
+    /// `lo` on. The intervals do not overlap, so their ends rise with their starts.
+    fn reaching(&self, lo: i64, hi: i64, touching: bool) -> Vec<(i64, i64)> {
+        let below = self
+            .0
+            .range(..lo)
+            .next_back()
+            .filter(|&(_, &end)| end > lo || (touching && end == lo));
+        below
+            .into_iter()
+            .chain(self.0.range(lo..hi))
+            .map(|(&s, &e)| (s, e))
+            .collect()
+    }
+
     /// Adds the bytes `lo..hi`.
     fn insert(&mut self, mut lo: i64, mut hi: i64) {
         if lo >= hi {
             return;
         }
         // Merge with every interval that overlaps or touches `lo..hi`.
-        let touching: Vec<(i64, i64)> = self
-            .0
-            .range(..=hi)
-            .filter(|&(_, &end)| end >= lo)
-            .map(|(&s, &e)| (s, e))
-            .collect();
+        let touching = self.reaching(lo, hi.saturating_add(1), true);
         for (s, e) in touching {
             self.0.remove(&s);
             lo = lo.min(s);
@@ -231,12 +242,7 @@ impl Bytes {
         if lo >= hi {
             return;
         }
-        let overlapping: Vec<(i64, i64)> = self
-            .0
-            .range(..hi)
-            .filter(|&(_, &end)| end > lo)
-            .map(|(&s, &e)| (s, e))
-            .collect();
+        let overlapping = self.reaching(lo, hi, false);
         for (s, e) in overlapping {
             self.0.remove(&s);
             if s < lo {
@@ -279,15 +285,20 @@ impl Bytes {
         }
     }
 
-    /// The bytes in both.
+    /// The bytes in both, by one pass over the two lists of intervals in order.
     fn intersection(&self, other: &Bytes) -> Bytes {
         let mut out = Bytes::default();
-        for (&s, &e) in &self.0 {
-            for (&t, &f) in other.0.range(..e) {
-                let (lo, hi) = (s.max(t), e.min(f));
-                if lo < hi {
-                    out.0.insert(lo, hi);
-                }
+        let (mut a, mut b) = (self.0.iter().peekable(), other.0.iter().peekable());
+        while let (Some(&(&s, &e)), Some(&(&t, &f))) = (a.peek(), b.peek()) {
+            let (lo, hi) = (s.max(t), e.min(f));
+            if lo < hi {
+                out.0.insert(lo, hi);
+            }
+            // The interval that ends first meets no later one of the other list.
+            if e <= f {
+                a.next();
+            } else {
+                b.next();
             }
         }
         out
@@ -296,7 +307,7 @@ impl Bytes {
     /// Adds the bytes of `lo..hi` that are not in `except`.
     fn insert_except(&mut self, lo: i64, hi: i64, except: &Bytes) {
         let mut at = lo;
-        for (&s, &e) in except.0.range(..hi) {
+        for (s, e) in except.reaching(lo, hi, false) {
             if e <= at {
                 continue;
             }
@@ -412,9 +423,7 @@ impl Stack {
             Some(Place::At(s)) => {
                 let pointer = match self.pointers.get(&s) {
                     Some(&p) if size == word => Some(p),
-                    _ if self.pointers.keys().any(|&k| k < s + size && s < k + word) => {
-                        Some(Place::Anywhere)
-                    }
+                    _ if self.overlapping(s, size, word).next().is_some() => Some(Place::Anywhere),
                     _ => escaped,
                 };
                 (self.secret_at(s, size), pointer)
@@ -424,7 +433,7 @@ impl Stack {
             }
             // From `k` up, within the object there: its bytes, and the addresses spilled there.
             Some(Place::From(k)) => {
-                let pointer = self.escaped || self.pointers.keys().any(|&slot| slot + word > k);
+                let pointer = self.escaped || self.pointers.range(k - word + 1..).next().is_some();
                 (self.secret_from_up(k), pointer.then_some(Place::Anywhere))
             }
             Some(Place::Anywhere) => (
@@ -462,15 +471,14 @@ impl Stack {
                 } else {
                     self.saved.remove(s, s + size);
                 }
-                let old = self.pointers.get(&s).copied();
-                if conditional {
-                    for (&k, p) in self.pointers.iter_mut() {
-                        if k < s + size && s < k + word {
-                            *p = Place::Anywhere;
-                        }
+                let old = self.pointer_at(s);
+                let reached: Vec<i64> = self.overlapping(s, size, word).collect();
+                for k in reached {
+                    if conditional {
+                        self.pointers.insert(k, Place::Anywhere);
+                    } else {
+                        self.pointers.remove(&k);
                     }
-                } else {
-                    self.pointers.retain(|&k, _| k + word <= s || k >= s + size);
                 }
                 match pointer {
                     Some(p) if size == word && !conditional => {
@@ -491,11 +499,10 @@ impl Stack {
                         let saved = self.saved.clone();
                         self.secret.insert_except(o, o + size, &saved);
                     }
-                    let old = self.pointers.get(&o).copied();
-                    for (&k, q) in self.pointers.iter_mut() {
-                        if k < o + size && o < k + word {
-                            *q = Place::Anywhere;
-                        }
+                    let old = self.pointer_at(o);
+                    let reached: Vec<i64> = self.overlapping(o, size, word).collect();
+                    for k in reached {
+                        self.pointers.insert(k, Place::Anywhere);
                     }
                     match pointer {
                         Some(q) if size == word => {
@@ -510,10 +517,8 @@ impl Stack {
                 if secret {
                     self.taint(k);
                 }
-                for (&slot, p) in self.pointers.iter_mut() {
-                    if slot + word > k {
-                        *p = Place::Anywhere;
-                    }
+                for p in self.pointers.range_mut(k - word + 1..).map(|(_, p)| p) {
+                    *p = Place::Anywhere;
                 }
                 if pointer.is_some() {
                     self.escaped = true;
@@ -535,6 +540,31 @@ impl Stack {
                     self.escaped = true;
                 }
             }
+        }
+        self.forget_implied();
+    }
+
+    /// The words that hold an address on the stack and share a byte with the `size` bytes at `s`.
+    fn overlapping(&self, s: i64, size: i64, word: i64) -> impl Iterator<Item = i64> + '_ {
+        self.pointers.range(s - word + 1..s + size).map(|(&k, _)| k)
+    }
+
+    /// Where the word at `s` points, if it may hold an address on the stack: one that the analysis
+    /// keeps there, or after an address escaped, anywhere, since a load from the word may then
+    /// give one.
+    fn pointer_at(&self, s: i64) -> Option<Place> {
+        self.pointers
+            .get(&s)
+            .copied()
+            .or(self.escaped.then_some(Place::Anywhere))
+    }
+
+    /// Drops the words that may point anywhere once an address escaped: a load from any word not
+    /// kept then gives an address that may point anywhere too, so they say nothing more, and a loop
+    /// that spills to a new word on each pass would grow the map of them pass by pass.
+    fn forget_implied(&mut self) {
+        if self.escaped {
+            self.pointers.retain(|_, p| *p != Place::Anywhere);
         }
     }
 
@@ -588,16 +618,17 @@ impl Stack {
             .into_iter()
             .reduce(|a, b| a.zip(b).map(|(a, b)| a.min(b)))
             .flatten();
-        for (&slot, q) in self.pointers.iter_mut() {
-            if lowest.is_none_or(|k| slot + word > k) {
-                *q = Place::Anywhere;
-            }
+        let from = lowest.map_or(i64::MIN, |k| k.saturating_sub(word - 1));
+        for q in self.pointers.range_mut(from..).map(|(_, q)| q) {
+            *q = Place::Anywhere;
         }
         // The callee may leave an address that it got where the caller loads it from later.
         self.escaped = true;
+        self.forget_implied();
     }
 
-    /// Joins the stack of another path into this one.
+    /// Joins the stack of another path into this one. A word that one path keeps no address for
+    /// may hold none there, or, after an address escaped on that path, one that points anywhere.
     pub(super) fn join(&mut self, other: &Stack) {
         self.secret.union(&other.secret);
         self.secret_from = match (self.secret_from, other.secret_from) {
@@ -607,10 +638,23 @@ impl Stack {
         self.secret_all |= other.secret_all;
         // A word saved on every path stays saved.
         self.saved = self.saved.intersection(&other.saved);
-        join_places(&mut self.pointers, &other.pointers);
+        for (&k, p) in self.pointers.iter_mut() {
+            *p = p.join_with(other.pointer_at(k));
+        }
+        for (&k, &q) in &other.pointers {
+            if !self.pointers.contains_key(&k) {
+                let p = if self.escaped {
+                    Place::Anywhere
+                } else {
+                    q.join_with(None)
+                };
+                self.pointers.insert(k, p);
+            }
+        }
         self.escaped |= other.escaped;
         self.incoming_secret |= other.incoming_secret;
         self.top = self.top.max(other.top);
+        self.forget_implied();
     }
 
     /// The stack after the function aligns its stack pointer down by up to `by` bytes, an amount

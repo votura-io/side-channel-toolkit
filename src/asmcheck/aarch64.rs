@@ -404,13 +404,15 @@ fn merges(name: &str, dst: &Operand) -> bool {
 }
 
 /// Runs `inst`, at `pc`, on `st`, and returns what it may reveal, with what the functions that it
-/// calls reveal. `bounds` are the addresses of the function, to tell a jump out of it, a tail call.
+/// calls reveal where the analysis reports, as `report` says. `bounds` are the addresses of the
+/// function, to tell a jump out of it, a tail call.
 fn step(
     inst: &Instruction,
     pc: u64,
     st: &mut State,
     calls: &mut Calls<'_, '_>,
     bounds: (u64, u64),
+    report: bool,
 ) -> (Vec<Kind>, Vec<Finding>) {
     let ops = &inst.operands;
     let name = format!("{:?}", inst.opcode);
@@ -620,8 +622,12 @@ fn step(
     } else if class == Class::Branch && outside.is_some() {
         call = outside;
     }
-    // The addresses on the stack that a callee gets in its argument registers.
-    let passed: Vec<Place> = ARGUMENTS.iter().filter_map(|&r| st.place(r)).collect();
+    // The addresses on the stack that a callee gets in its argument registers, at a call.
+    let passed: Vec<Place> = if call.is_some() || name.starts_with("BLR") {
+        ARGUMENTS.iter().filter_map(|&r| st.place(r)).collect()
+    } else {
+        Vec::new()
+    };
     let mut returns_secret = true;
     let helper = call.and_then(|target| (calls.helper)(pc, target)).flatten();
     if let Some(h) = helper {
@@ -638,7 +644,11 @@ fn step(
         match calls.follow(target, entry) {
             Some(summary) => {
                 returns_secret = summary.returns_secret;
-                inherited.extend(summary.findings.values().cloned());
+                // Only where the analysis reports: its passes to the fixed point follow the call
+                // again for every state, and would copy every finding of the callee each time.
+                if report {
+                    inherited.extend(summary.findings.values().cloned());
+                }
             }
             None => found.push(Kind::Call),
         }
@@ -1250,36 +1260,39 @@ pub(super) fn analyze(
     start.regs.extend(entry.regs.iter().copied());
     // Steps the instruction at index `i`, with what it finds there, and says what follows it: a
     // conditional branch narrows the values that it tests, on each edge.
-    let mut advance = |i: u64, st: &mut State| -> (Next<State>, Vec<Kind>, Vec<Finding>) {
-        let i = i as usize;
-        let Some(inst) = &insts[i] else {
-            return (Next::Edges(Vec::new()), vec![Kind::Undecodable], Vec::new());
+    let mut advance =
+        |i: u64, st: &mut State, report: bool| -> (Next<State>, Vec<Kind>, Vec<Finding>) {
+            let i = i as usize;
+            let Some(inst) = &insts[i] else {
+                return (Next::Edges(Vec::new()), vec![Kind::Undecodable], Vec::new());
+            };
+            let (kinds, inherited) = step(inst, address + 4 * i as u64, st, calls, bounds, report);
+            let branch = matches!(
+                inst.opcode,
+                Opcode::Bcc(_) | Opcode::CBZ | Opcode::CBNZ | Opcode::TBZ | Opcode::TBNZ
+            );
+            let taken_to = if branch { target(i, inst) } else { None };
+            let after = successors(i);
+            let next = match after.as_slice() {
+                [s] if !branch => Next::One(*s as u64),
+                _ => Next::Edges(
+                    after
+                        .iter()
+                        .filter_map(|&s| {
+                            let edge = match taken_to {
+                                Some(t) if t != i + 1 => refine(st, inst, s == t),
+                                _ => Some(st.clone()),
+                            };
+                            Some((s as u64, edge?))
+                        })
+                        .collect(),
+                ),
+            };
+            (next, kinds, inherited)
         };
-        let (kinds, inherited) = step(inst, address + 4 * i as u64, st, calls, bounds);
-        let branch = matches!(
-            inst.opcode,
-            Opcode::Bcc(_) | Opcode::CBZ | Opcode::CBNZ | Opcode::TBZ | Opcode::TBNZ
-        );
-        let taken_to = if branch { target(i, inst) } else { None };
-        let after = successors(i);
-        let next = match after.as_slice() {
-            [s] if !branch => Next::One(*s as u64),
-            _ => Next::Edges(
-                after
-                    .iter()
-                    .filter_map(|&s| {
-                        let edge = match taken_to {
-                            Some(t) if t != i + 1 => refine(st, inst, s == t),
-                            _ => Some(st.clone()),
-                        };
-                        Some((s as u64, edge?))
-                    })
-                    .collect(),
-            ),
-        };
-        (next, kinds, inherited)
-    };
-    let analysis = Analysis::run(start, State::key, State::join, |i, st| advance(i, st).0);
+    let analysis = Analysis::run(start, State::key, State::join, |i, st| {
+        advance(i, st, false).0
+    });
 
     let mut summary = Summary::default();
     analysis.replay(|i, st| {
@@ -1298,7 +1311,7 @@ pub(super) fn analyze(
                 summary.returns_secret = true;
             }
         }
-        let (next, kinds, inherited) = advance(i, st);
+        let (next, kinds, inherited) = advance(i, st, true);
         let instruction = || {
             insts[i as usize]
                 .as_ref()

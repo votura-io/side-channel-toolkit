@@ -529,8 +529,10 @@ fn far_branch(
 }
 
 /// Runs `inst`, at `pc` and `len` bytes long, on `st`, and returns what it may reveal, with what
-/// the functions that it calls reveal. `bounds` are the addresses of the function, to tell a jump
-/// out of it, a tail call. `thumb` is the instruction set of the function.
+/// the functions that it calls reveal where the analysis reports, as `report` says. `bounds` are
+/// the addresses of the function, to tell a jump out of it, a tail call. `thumb` is the instruction
+/// set of the function.
+#[allow(clippy::too_many_arguments)]
 fn step(
     inst: &Instruction,
     pc: u64,
@@ -539,6 +541,7 @@ fn step(
     calls: &mut Calls<'_, '_>,
     bounds: (u64, u64),
     thumb: bool,
+    report: bool,
 ) -> (Vec<Kind>, Vec<Finding>) {
     let ops: Vec<&Operand> = inst
         .operands
@@ -894,8 +897,12 @@ fn step(
         "B" if outside.is_some() => call = outside.map(|t| (t, thumb)),
         _ => {}
     }
-    // The addresses on the stack that a callee gets in its argument registers.
-    let passed: Vec<Place> = ARGUMENTS.iter().filter_map(|&r| st.place(r)).collect();
+    // The addresses on the stack that a callee gets in its argument registers, at a call.
+    let passed: Vec<Place> = if call.is_some() || (name == "BLX" && target.is_none()) {
+        ARGUMENTS.iter().filter_map(|&r| st.place(r)).collect()
+    } else {
+        Vec::new()
+    };
     let mut returns_secret = true;
     let helper = call
         .and_then(|(target, _)| (calls.helper)(pc, target))
@@ -914,7 +921,11 @@ fn step(
         match calls.follow(target, callee_thumb, entry) {
             Some(summary) => {
                 returns_secret = summary.returns_secret;
-                inherited.extend(summary.findings.values().cloned());
+                // Only where the analysis reports: its passes to the fixed point follow the call
+                // again for every state, and would copy every finding of the callee each time.
+                if report {
+                    inherited.extend(summary.findings.values().cloned());
+                }
             }
             None => found.push(Kind::Call),
         }
@@ -1965,7 +1976,8 @@ pub(super) fn analyze(
                     let tail = name == "B"
                         && branch_target(inst, pc, len, thumb)
                             .is_some_and(|t| !(bounds.0..bounds.1).contains(&t));
-                    let (kinds, inherited) = step(inst, pc, len, st, calls, bounds, thumb);
+                    let (kinds, inherited) =
+                        step(inst, pc, len, st, calls, bounds, thumb, report.is_some());
                     if let Flow::Jump(t) = flow {
                         if (conditional && st.it == 0 && name == "B")
                             || matches!(name.as_str(), "CBZ" | "CBNZ")

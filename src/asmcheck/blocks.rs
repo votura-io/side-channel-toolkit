@@ -29,7 +29,7 @@ const MAX_TOTAL_STATES: usize = 16384;
 const MAX_BLOCK: usize = 1 << 16;
 
 /// What the analysis keeps states apart by.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Key {
     /// The stack pointer and the addresses on the stack, in registers and in spilled words, that
     /// the state knows exactly.
@@ -58,9 +58,42 @@ enum Mode {
     One,
 }
 
+/// The states at one head of a block, and where each is by what it stays apart by.
+struct Head<S> {
+    mode: Mode,
+    list: Vec<(Key, S)>,
+    /// The index in `list` of each key, or of each key without its values while the states stay
+    /// apart by their addresses alone, so that a state finds its own without a pass over all.
+    index: BTreeMap<Key, usize>,
+}
+
+impl<S> Head<S> {
+    /// What a state of `key` stays apart by in this head's mode.
+    fn lookup(&self, key: &Key) -> Key {
+        match self.mode {
+            Mode::Keys => key.clone(),
+            Mode::Places | Mode::One => Key {
+                places: key.places.clone(),
+                values: Vec::new(),
+            },
+        }
+    }
+
+    /// The index of every state again, after the list or the mode changed.
+    fn reindex(&mut self) {
+        let index = self
+            .list
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| (self.lookup(k), i))
+            .collect();
+        self.index = index;
+    }
+}
+
 /// The states at the heads of the blocks of a function.
 struct Partitions<S> {
-    heads: BTreeMap<u64, (Mode, Vec<(Key, S)>)>,
+    heads: BTreeMap<u64, Head<S>>,
     total: usize,
     /// Whether the function had too many states, so that every head keeps one.
     all_joined: bool,
@@ -76,7 +109,7 @@ impl<S: Clone> Partitions<S> {
     }
 
     fn get(&self, head: u64, index: usize) -> Option<&S> {
-        self.heads.get(&head)?.1.get(index).map(|(_, s)| s)
+        self.heads.get(&head)?.list.get(index).map(|(_, s)| s)
     }
 
     /// Adds `state` of `key` at `head`, and returns the states that changed, to step from again.
@@ -92,9 +125,10 @@ impl<S: Clone> Partitions<S> {
             // Too many in the function: one state at every head, and every head stepped from
             // again, since its state may now be more than the states that were stepped from.
             self.all_joined = true;
-            for (&h, (mode, list)) in self.heads.iter_mut() {
-                *mode = Mode::One;
-                join_all(list, join);
+            for (&h, at) in self.heads.iter_mut() {
+                at.mode = Mode::One;
+                join_all(&mut at.list, join);
+                at.reindex();
                 again.push((h, 0));
             }
             self.total = self.heads.len();
@@ -104,48 +138,61 @@ impl<S: Clone> Partitions<S> {
         } else {
             Mode::Keys
         };
-        let (mode, list) = self.heads.entry(head).or_insert((first, Vec::new()));
-        let before = list.len();
-        let found = match mode {
-            Mode::One => (!list.is_empty()).then_some(0),
-            Mode::Keys => list.iter().position(|(k, _)| *k == key),
-            Mode::Places => list.iter().position(|(k, _)| k.places == key.places),
+        let at = self.heads.entry(head).or_insert(Head {
+            mode: first,
+            list: Vec::new(),
+            index: BTreeMap::new(),
+        });
+        let before = at.list.len();
+        let found = match at.mode {
+            Mode::One => (!at.list.is_empty()).then_some(0),
+            Mode::Keys | Mode::Places => at.index.get(&at.lookup(&key)).copied(),
         };
         match found {
             Some(i) => {
-                if join(&mut list[i].1, &state) {
+                if join(&mut at.list[i].1, &state) {
                     again.push((head, i));
                 }
             }
-            None if list.len() < MAX_STATES => {
-                list.push((key, state));
-                again.push((head, list.len() - 1));
+            None if at.list.len() < MAX_STATES => {
+                at.index.insert(at.lookup(&key), at.list.len());
+                at.list.push((key, state));
+                again.push((head, at.list.len() - 1));
             }
             None => {
                 // Too many here: apart by their addresses alone, or else joined into one. Every
                 // state here is stepped from again, as their order changes.
-                list.push((key, state));
-                if *mode == Mode::Keys {
-                    *mode = Mode::Places;
+                at.list.push((key, state));
+                if at.mode == Mode::Keys {
+                    at.mode = Mode::Places;
                     let mut kept: Vec<(Key, S)> = Vec::new();
-                    for (k, s) in list.drain(..) {
-                        match kept.iter_mut().find(|(q, _)| q.places == k.places) {
-                            Some((_, t)) => {
-                                join(t, &s);
+                    let mut index: BTreeMap<Key, usize> = BTreeMap::new();
+                    for (k, s) in at.list.drain(..) {
+                        let places = Key {
+                            places: k.places.clone(),
+                            values: Vec::new(),
+                        };
+                        match index.get(&places) {
+                            Some(&i) => {
+                                join(&mut kept[i].1, &s);
                             }
-                            None => kept.push((k, s)),
+                            None => {
+                                index.insert(places, kept.len());
+                                kept.push((k, s));
+                            }
                         }
                     }
-                    *list = kept;
+                    at.list = kept;
                 }
-                if list.len() > MAX_STATES {
-                    *mode = Mode::One;
-                    join_all(list, join);
+                if at.list.len() > MAX_STATES {
+                    at.mode = Mode::One;
+                    join_all(&mut at.list, join);
                 }
-                again.extend((0..list.len()).map(|i| (head, i)));
+                at.reindex();
+                again.extend((0..at.list.len()).map(|i| (head, i)));
             }
         }
-        self.total = self.total + list.len() - before;
+        self.total = self.total + at.list.len() - before;
         again
     }
 
@@ -153,7 +200,7 @@ impl<S: Clone> Partitions<S> {
     fn all(&self) -> impl Iterator<Item = (u64, &S)> {
         self.heads
             .iter()
-            .flat_map(|(&h, (_, list))| list.iter().map(move |(_, s)| (h, s)))
+            .flat_map(|(&h, at)| at.list.iter().map(move |(_, s)| (h, s)))
     }
 }
 
@@ -340,7 +387,7 @@ mod tests {
             values: vec![(1, 0, extra)],
         };
         assert_eq!(p.add(7, key, extra, &join), vec![(7, 0), (7, 1)]);
-        assert_eq!(p.heads[&7].0, Mode::Places);
+        assert_eq!(p.heads[&7].mode, Mode::Places);
         assert_eq!(p.total, 2);
         assert_eq!(p.get(7, 0), Some(&extra));
     }

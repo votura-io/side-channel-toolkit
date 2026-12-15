@@ -1346,13 +1346,15 @@ fn refine(st: &State, rs1: u16, rs2: u16, cond: Cond, taken: bool, word: usize) 
 }
 
 /// Runs `inst`, at `pc`, on `st`, and returns what it may reveal, with what the functions that it
-/// calls reveal. `bounds` are the addresses of the function, to tell a jump out of it, a tail call.
+/// calls reveal where the analysis reports, as `report` says. `bounds` are the addresses of the
+/// function, to tell a jump out of it, a tail call.
 fn step(
     inst: &Inst,
     pc: u64,
     st: &mut State,
     calls: &mut Calls<'_, '_>,
     bounds: (u64, u64),
+    report: bool,
 ) -> (Vec<Kind>, Vec<Finding>) {
     let mut found = Vec::new();
     let mut inherited = Vec::new();
@@ -1558,8 +1560,12 @@ fn step(
         Op::Nothing => {}
     }
 
-    // The addresses on the stack that a callee gets in its argument registers.
-    let passed: Vec<Place> = ARGUMENTS.iter().filter_map(|&r| st.place(r)).collect();
+    // The addresses on the stack that a callee gets in its argument registers, at a call.
+    let passed: Vec<Place> = if call.is_some() || indirect_call {
+        ARGUMENTS.iter().filter_map(|&r| st.place(r)).collect()
+    } else {
+        Vec::new()
+    };
     let mut returns_secret = true;
     let helper = call.and_then(|target| (calls.helper)(pc, target)).flatten();
     if let Some(h) = helper {
@@ -1576,7 +1582,11 @@ fn step(
         match calls.follow(target, entry) {
             Some(summary) => {
                 returns_secret = summary.returns_secret;
-                inherited.extend(summary.findings.values().cloned());
+                // Only where the analysis reports: its passes to the fixed point follow the call
+                // again for every state, and would copy every finding of the callee each time.
+                if report {
+                    inherited.extend(summary.findings.values().cloned());
+                }
             }
             None => found.push(Kind::Call),
         }
@@ -1725,64 +1735,67 @@ pub(super) fn analyze(
     let word = if rv64 { 8 } else { 4 };
     // Steps the instruction at `offset`, with what it finds there, and says what follows it: a
     // branch narrows the values that it compares, on each edge.
-    let mut advance = |offset: u64, st: &mut State| -> (Next<State>, Vec<Kind>, Vec<Finding>) {
-        let (inst, len) = decode_at(offset);
-        let Some(inst) = inst else {
-            return (Next::Edges(Vec::new()), vec![Kind::Undecodable], Vec::new());
-        };
-        let pc = address + offset;
-        let flow = flow(&inst, pc, st);
-        let (kinds, inherited) = step(&inst, pc, st, calls, bounds);
-        let next = (offset + len < n).then_some(offset + len);
-        let mut successors = Vec::new();
-        match flow {
-            Flow::Next => successors.extend(next),
-            Flow::Return | Flow::Indirect => {}
-            Flow::Jump(t, also_next) => {
-                let inside = (bounds.0..bounds.1).contains(&t);
-                // A call goes on to the next instruction, as does a conditional branch. A jump
-                // within the function goes to its target.
-                let is_call =
-                    matches!(inst.op, Op::Jal { rd, .. } | Op::Jalr { rd, .. } if rd != ZERO);
-                if inside && !is_call {
-                    successors.push(t - address);
-                }
-                if also_next {
-                    successors.extend(next);
+    let mut advance =
+        |offset: u64, st: &mut State, report: bool| -> (Next<State>, Vec<Kind>, Vec<Finding>) {
+            let (inst, len) = decode_at(offset);
+            let Some(inst) = inst else {
+                return (Next::Edges(Vec::new()), vec![Kind::Undecodable], Vec::new());
+            };
+            let pc = address + offset;
+            let flow = flow(&inst, pc, st);
+            let (kinds, inherited) = step(&inst, pc, st, calls, bounds, report);
+            let next = (offset + len < n).then_some(offset + len);
+            let mut successors = Vec::new();
+            match flow {
+                Flow::Next => successors.extend(next),
+                Flow::Return | Flow::Indirect => {}
+                Flow::Jump(t, also_next) => {
+                    let inside = (bounds.0..bounds.1).contains(&t);
+                    // A call goes on to the next instruction, as does a conditional branch. A jump
+                    // within the function goes to its target.
+                    let is_call =
+                        matches!(inst.op, Op::Jal { rd, .. } | Op::Jalr { rd, .. } if rd != ZERO);
+                    if inside && !is_call {
+                        successors.push(t - address);
+                    }
+                    if also_next {
+                        successors.extend(next);
+                    }
                 }
             }
-        }
-        successors.retain(|&s| s < n);
-        let branch = match inst.op {
-            Op::Branch {
-                rs1,
-                rs2,
-                offset: imm,
-                cond,
-            } => Some((rs1, rs2, cond, imm)),
-            _ => None,
+            successors.retain(|&s| s < n);
+            let branch = match inst.op {
+                Op::Branch {
+                    rs1,
+                    rs2,
+                    offset: imm,
+                    cond,
+                } => Some((rs1, rs2, cond, imm)),
+                _ => None,
+            };
+            let next = match (successors.as_slice(), branch) {
+                ([s], None) => Next::One(*s),
+                _ => Next::Edges(
+                    successors
+                        .iter()
+                        .filter_map(|&s| {
+                            let edge = match branch {
+                                Some((rs1, rs2, cond, imm)) if imm != len as i64 => {
+                                    let taken = s as i64 == offset as i64 + imm;
+                                    refine(st, rs1, rs2, cond, taken, word)
+                                }
+                                _ => Some(st.clone()),
+                            };
+                            Some((s, edge?))
+                        })
+                        .collect(),
+                ),
+            };
+            (next, kinds, inherited)
         };
-        let next = match (successors.as_slice(), branch) {
-            ([s], None) => Next::One(*s),
-            _ => Next::Edges(
-                successors
-                    .iter()
-                    .filter_map(|&s| {
-                        let edge = match branch {
-                            Some((rs1, rs2, cond, imm)) if imm != len as i64 => {
-                                let taken = s as i64 == offset as i64 + imm;
-                                refine(st, rs1, rs2, cond, taken, word)
-                            }
-                            _ => Some(st.clone()),
-                        };
-                        Some((s, edge?))
-                    })
-                    .collect(),
-            ),
-        };
-        (next, kinds, inherited)
-    };
-    let analysis = Analysis::run(start, State::key, State::join, |o, st| advance(o, st).0);
+    let analysis = Analysis::run(start, State::key, State::join, |o, st| {
+        advance(o, st, false).0
+    });
 
     let mut summary = Summary::default();
     analysis.replay(|offset, st| {
@@ -1800,7 +1813,7 @@ pub(super) fn analyze(
                 }
             }
         }
-        let (next, kinds, inherited) = advance(offset, st);
+        let (next, kinds, inherited) = advance(offset, st, true);
         let instruction = inst.map(|i| i.text).unwrap_or_default();
         for kind in kinds {
             summary.add(pc, kind, || instruction.clone());

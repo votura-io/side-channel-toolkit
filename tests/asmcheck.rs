@@ -1399,3 +1399,85 @@ fn thumb_a_pointer_stepped_with_a_counter_stays_exact() {
     ];
     assert_eq!(thumb(&code), []);
 }
+
+/// Once an address on the stack has escaped, a word that the checker keeps no address for may
+/// hold one that points anywhere, since the code that got the address may have stored it there. A
+/// store of another address that may miss the word, through an index or on one of two paths,
+/// leaves that possible: a secret stored through the address loaded from the word may land
+/// anywhere, and the load from below the stored address is secret. ct-asmcheck 0.2.1 read the
+/// word as one that holds no address and kept only the address stored, so it missed that load.
+/// Where nothing escaped, the word holds no address before the store, and the load stays public.
+/// In the second case x8 holds one of two addresses, which the checker keeps as a range, and both
+/// paths clear x0, so that their states agree and meet as one.
+#[test]
+fn a64_a_word_of_an_escaped_stack_may_point_anywhere() {
+    let indexed = [
+        0xd10103ff, // 0: sub sp, sp, #0x40
+        0x9100c3e8, // 4: add x8, sp, #0x30
+        0xf9000048, // 8: str x8, [x2]
+        0xf100001f, // c: cmp x0, #0x0
+        0xd2800103, // 10: mov x3, #0x8
+        0x9a9f1063, // 14: csel x3, x3, xzr, ne
+        0x910043e9, // 18: add x9, sp, #0x10
+        0x9100a3ea, // 1c: add x10, sp, #0x28
+        0xf823692a, // 20: str x10, [x9, x3]
+        0xf9400beb, // 24: ldr x11, [sp, #0x10]
+        0xf940002c, // 28: ldr x12, [x1]
+        0xf900016c, // 2c: str x12, [x11]
+        0xf94013ed, // 30: ldr x13, [sp, #0x20]
+        0xf94001ae, // 34: ldr x14, [x13]
+        0x910103ff, // 38: add sp, sp, #0x40
+        0xd65f03c0, // 3c: ret
+    ];
+    assert_eq!(a64(&indexed), [(0x34, Kind::Address)]);
+    let mut kept = indexed;
+    kept[2] = 0xd503201f; // 8: nop
+    assert_eq!(a64(&kept), []);
+    let joined = [
+        0xd10103ff, // 0: sub sp, sp, #0x40
+        0xf100007f, // 4: cmp x3, #0x0
+        0xd2800104, // 8: mov x4, #0x8
+        0x9a9f1084, // c: csel x4, x4, xzr, ne
+        0x9100a3e9, // 10: add x9, sp, #0x28
+        0x8b040128, // 14: add x8, x9, x4
+        0xb4000080, // 18: cbz x0, 0x28
+        0xf9000be8, // 1c: str x8, [sp, #0x10]
+        0xaa1f03e0, // 20: mov x0, xzr
+        0x14000003, // 24: b 0x30
+        0xf9000049, // 28: str x9, [x2]
+        0xaa1f03e0, // 2c: mov x0, xzr
+        0xf9400beb, // 30: ldr x11, [sp, #0x10]
+        0xf940002c, // 34: ldr x12, [x1]
+        0xf900016c, // 38: str x12, [x11]
+        0xf94013ed, // 3c: ldr x13, [sp, #0x20]
+        0xf94001ae, // 40: ldr x14, [x13]
+        0x910103ff, // 44: add sp, sp, #0x40
+        0xd65f03c0, // 48: ret
+    ];
+    assert_eq!(a64(&joined), [(0x40, Kind::Address)]);
+    let mut kept = joined;
+    kept[10] = 0xd503201f; // 28: nop
+    assert_eq!(a64(&kept), []);
+}
+
+/// The same in Thumb for a store in an `IT` block, which may not happen.
+#[test]
+fn thumb_a_word_of_an_escaped_stack_may_point_anywhere() {
+    let code = [
+        0x90, 0xb0, // 0: sub sp, #0x40
+        0x0c, 0xab, // 2: add r3, sp, #0x30
+        0x13, 0x60, // 4: str r3, [r2]
+        0x0a, 0xab, // 6: add r3, sp, #0x28
+        0x00, 0x28, // 8: cmp r0, #0x0
+        0x18, 0xbf, // a: it ne
+        0x04, 0x93, // c: strne r3, [sp, #0x10]
+        0x04, 0x9b, // e: ldr r3, [sp, #0x10]
+        0x08, 0x68, // 10: ldr r0, [r1]
+        0x18, 0x60, // 12: str r0, [r3]
+        0x08, 0x9b, // 14: ldr r3, [sp, #0x20]
+        0x1b, 0x68, // 16: ldr r3, [r3]
+        0x10, 0xb0, // 18: add sp, #0x40
+        0x70, 0x47, // 1a: bx lr
+    ];
+    assert_eq!(thumb(&code), [(0x16, Kind::Address)]);
+}
