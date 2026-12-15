@@ -6,6 +6,12 @@ of the maintainer's local time zone.
 
 ## [Unreleased]
 
+`asmcheck` reads the 16-bit `stm` of Thumb right, which it read one word off since 0.1.10, follows
+a function that aligns its stack pointer and the copies of a loop counter on every architecture
+that it reads, and checks a library of voleith's probes that took it 155 s in 17 s. The probes of
+this crate, on the eight targets of CI and in its libraries for x86-64 and AArch64, give the
+reports of 0.2.1.
+
 ### Fixed
 
 - `asmcheck` put each word that the 16-bit `stm` of Thumb stores 4 bytes above where the
@@ -14,6 +20,24 @@ of the maintainer's local time zone.
   public word as secret. A version of the conversion to arithmetic shares with three shares whose
   two buffers trade places had 109 findings on the Cortex-M0 with Rust 1.85 for this alone, and
   has none.
+- `asmcheck` reported false findings on AArch64, 32-bit Arm and RISC-V in functions that align
+  their stack pointer, as rustc 1.100 compiles one with a local aligned to 64 bytes: `and sp, x9,
+  #-64` on AArch64, `bfc sp, #0, #6` on A32, `bfc` on a copy of the stack pointer on Thumb-2 and a
+  shift right and back left on Thumb-1, `andi sp, sp, -64` on RISC-V. The checker lost the stack
+  pointer there, and every load from the stack after it counted as secret: two false findings on
+  each of the six targets in a function that spills a public pointer next to a secret. They now
+  get what x86-64 got in 0.2.0. The offsets count from the aligned stack pointer, and what the
+  checker knew of the stack before may lie up to the alignment higher.
+- On RISC-V a return through a return address that seemed secret was a finding, as on no other
+  architecture, and after a function aligns its stack pointer the checker knows where the saved
+  return address lies only to within the alignment. The model takes the word where a function
+  saved it as restored untouched, so that a return is no branch on a secret on any architecture.
+- A branch that narrows a loop counter now also narrows the copies of it that `mov` makes on
+  x86-64 and 32-bit Arm and `mv` on RISC-V, and the register that a copy was made from, as on
+  AArch64 since 0.2.0. Without it, a counter that a loop moves back from its increment grows past
+  its array on the stack, as the new test of each architecture shows. The conditional moves `cmov`
+  of x86-64 and `czero.eqz` and `czero.nez` of Zicond give the values that they choose between, as
+  `csel` does on AArch64, where they gave none.
 - Once an address on the stack had gone where `asmcheck` does not follow it, a word that the
   checker kept no address for could hold one that points anywhere, as a load from the word said.
   A store of another address that may miss the word, through an index or in an `IT` block, and a

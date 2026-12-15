@@ -21,8 +21,8 @@ use yaxpeax_arm::armv7::{
 };
 
 use super::blocks::{Analysis, Key, Next};
-use super::stack::{Place, Stack, join_places};
-use super::values::{self, Comparison, Cond, Values, join_value_maps, sign_extend};
+use super::stack::{self, Place, Stack, join_places};
+use super::values::{self, Comparison, Cond, Moves, Values, join_value_maps, sign_extend};
 use super::{Callee, Finding, Helper, Helpers, Kind, Summary};
 
 /// Register ids: 0 to 15 the core registers, with [`SP`], [`LR`] and [`PC`] among them, and
@@ -77,6 +77,13 @@ struct State {
     /// The registers that hold the word that they were loaded from, by its offset, while neither
     /// changed: a branch that narrows the values of one narrows those of the other.
     copies: BTreeMap<u16, i64>,
+    /// The registers that `mov` copied another register into, while neither changed: a branch
+    /// that narrows the values of one narrows those of the other.
+    moves: Moves,
+    /// A register that the instruction before shifted right by `k` bits from an exact address on
+    /// the stack, at `offset`: a shift left by as many in the next aligns that address, as Thumb-1
+    /// aligns its stack pointer with `lsrs r4, r4, #k` and `lsls r4, r4, #k`.
+    shifted: Option<(u16, i64, u32)>,
 }
 
 impl State {
@@ -118,7 +125,37 @@ impl State {
             self.addresses = None;
         }
         self.copies.retain(|r, o| other.copies.get(r) == Some(o));
+        self.moves.retain(|r, m| other.moves.get(r) == Some(m));
+        if self.shifted != other.shifted {
+            self.shifted = None;
+        }
         *self != before
+    }
+
+    /// The state after the function aligns the address at `offset` on the stack down by up to
+    /// `by` bytes, an amount that it does not know, into `r`. The offsets count from the aligned
+    /// address from then on, as if it had not moved: what the analysis knew of the stack before,
+    /// the addresses that other registers hold among it, may lie up to `by` bytes higher, and the
+    /// values of the words spilled before are no longer known by their offset.
+    fn realign(&mut self, r: u16, offset: i64, by: i64) {
+        for p in self.places.values_mut() {
+            *p = p.spread(by);
+        }
+        if r != SP {
+            self.sp = None;
+        }
+        self.stack.realign(by);
+        self.slot_values.clear();
+        self.copies.clear();
+        self.addresses = None;
+        self.set_place(r, Some(Place::At(offset)), false);
+    }
+
+    /// Forgets what `r` copies, a word of the stack or another register, and the registers that
+    /// copy it, as `r` changes.
+    fn forget_copies(&mut self, r: u16) {
+        self.copies.remove(&r);
+        values::forget_moves(&mut self.moves, r);
     }
 
     fn secret(&self, r: u16) -> bool {
@@ -578,6 +615,56 @@ fn step(
     let constant = st.constant.clone();
     let at = ops.iter().position(|o| memory(o).is_some());
 
+    // An exact address on the stack aligned down to a multiple of 2^k, as a function with an
+    // object aligned above 8 bytes aligns its stack pointer: `bfc rd, #0, #k` (A32 `bfc sp`, or
+    // Thumb-2 on a copy that goes back to `sp`), `bic rd, rn, #2^k - 1`, and Thumb-1's `lsrs`
+    // then `lsls` of a register by the same `k`.
+    let shifted = st.shifted.take();
+    let exact = |r: &Operand| match *r {
+        Operand::Reg(r) => match st.place(u16::from(r.number())) {
+            Some(Place::At(o)) => Some((u16::from(r.number()), o)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let imm = |o: &Operand| match *o {
+        Operand::Imm12(x) => Some(i64::from(x)),
+        Operand::Imm32(x) => Some(i64::from(x)),
+        _ => None,
+    };
+    let aligned: Option<(u16, i64, i64)> = match (name, ops.as_slice()) {
+        _ if conditional => None,
+        ("BFC", [d, _, lsb, msb]) if imm(lsb) == Some(0) => imm(msb)
+            .map(|m| m + 1)
+            .filter(|&bits| bits < 32)
+            .and_then(|bits| exact(d).map(|(r, o)| (r, o, (1 << bits) - 1))),
+        ("BIC", [Operand::Reg(d), n, mask]) => imm(mask)
+            .filter(|&m| m > 0 && (m + 1).count_ones() == 1)
+            .and_then(|m| exact(n).map(|(_, o)| (u16::from(d.number()), o, m))),
+        ("AND", [Operand::Reg(d), n, mask]) => imm(mask)
+            .and_then(|m| stack::alignment(sign_extend(m, 4)))
+            .and_then(|by| exact(n).map(|(_, o)| (u16::from(d.number()), o, by))),
+        ("LSL", [Operand::Reg(d), Operand::Reg(n), k]) => match (shifted, imm(k)) {
+            (Some((r, o, bits)), Some(k))
+                if r == u16::from(n.number()) && i64::from(bits) == k && k > 0 && k < 32 =>
+            {
+                Some((u16::from(d.number()), o, (1 << k) - 1))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let shifts: Option<(u16, i64, u32)> = match (name, ops.as_slice()) {
+        _ if conditional => None,
+        ("LSR", [Operand::Reg(d), n, k]) => match (exact(n), imm(k)) {
+            (Some((_, o)), Some(k)) if k > 0 && k < 32 => {
+                Some((u16::from(d.number()), o, k as u32))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+
     // Destinations and sources.
     let (dsts, srcs): (Vec<u16>, Vec<u16>) = match class {
         Class::Load => (
@@ -964,12 +1051,16 @@ fn step(
         };
         keep_compared(st, r);
         st.set_values(r, values, conditional);
-        match loaded_copies.iter().find(|(reg, _)| *reg == r) {
-            Some(&(_, o)) if !conditional => {
+        st.forget_copies(r);
+        if let Some(&(_, o)) = loaded_copies.iter().find(|(reg, _)| *reg == r) {
+            if !conditional {
                 st.copies.insert(r, o);
             }
-            _ => {
-                st.copies.remove(&r);
+        }
+        // A move of a whole register, which runs, leaves a copy of it.
+        if let Some(source) = moved_from(name, &ops).filter(|_| !conditional) {
+            if ![r, SP, PC].contains(&source) && r != SP && r != PC {
+                st.moves.insert(r, (source, 8));
             }
         }
         if r == SP || r == PC {
@@ -986,6 +1077,10 @@ fn step(
             st.regs.remove(&r);
         }
     }
+    if let Some((r, offset, by)) = aligned {
+        st.realign(r, offset, by);
+    }
+    st.shifted = shifts;
     if let Some(h) = helper {
         call_helper(st, h);
     } else if call.is_some() || (name == "BLX" && target.is_none()) {
@@ -1005,12 +1100,12 @@ fn step(
             st.unchanged.remove(&r);
             st.set_place(r, None, false);
             st.values.remove(&r);
-            st.copies.remove(&r);
+            st.forget_copies(r);
         }
         for r in [0, 1] {
             st.set_place(r, result, false);
             st.values.remove(&r);
-            st.copies.remove(&r);
+            st.forget_copies(r);
         }
         // A callee that gets an address on the stack may change the words there.
         if !passed.is_empty() {
@@ -1033,7 +1128,7 @@ fn step(
         // The far branch leaves its return address, public, in `lr`.
         keep_compared(st, LR);
         st.values.remove(&LR);
-        st.copies.remove(&LR);
+        st.forget_copies(LR);
         st.regs.remove(&LR);
         st.unchanged.remove(&LR);
         st.set_place(LR, None, false);
@@ -1048,7 +1143,7 @@ fn step(
         st.unchanged.remove(&base);
         keep_compared(st, base);
         st.values.remove(&base);
-        st.copies.remove(&base);
+        st.forget_copies(base);
         if secret_index && base != SP {
             st.regs.insert(base);
         }
@@ -1406,11 +1501,37 @@ fn refine(st: &State, inst: &Instruction, name: &str, taken: bool) -> Option<Sta
     };
     let kept = cmp.narrow(values, cond, taken)?;
     let mut out = st.clone();
-    if let Some(&o) = st.copies.get(&cmp.loc) {
-        out.slot_values.insert(o, kept.clone());
-    }
     out.values.insert(cmp.loc, kept);
+    // The registers that copy it or that it copies, and the words that they were loaded from.
+    for r in values::narrow_moves(&mut out.values, &out.moves, cmp.loc)? {
+        if let (Some(&o), Some(v)) = (out.copies.get(&r), out.values.get(&r)) {
+            out.slot_values.insert(o, v.clone());
+        }
+    }
     Some(out)
+}
+
+/// The register that `inst` copies whole into its destination, if it moves one: `mov rd, rm`,
+/// which yaxpeax-arm gives A32 with the field Rn as a middle operand, and `lsl rd, rm, #0`, as
+/// Thumb encodes `movs rd, rm`.
+fn moved_from(name: &str, ops: &[&Operand]) -> Option<u16> {
+    let whole = |o: &Operand| match *o {
+        Operand::Reg(r) => Some(u16::from(r.number())),
+        Operand::RegShift(shift) => match shift.into_shift() {
+            RegShiftStyle::RegImm(s)
+                if s.imm() == 0 && s.stype() == yaxpeax_arm::armv7::ShiftStyle::LSL =>
+            {
+                Some(u16::from(s.shiftee().number()))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    match (name, ops) {
+        ("MOV", [_, source] | [_, _, source]) => whole(source),
+        ("LSL", [_, source, Operand::Imm32(0) | Operand::Imm12(0)]) => whole(source),
+        _ => None,
+    }
 }
 
 /// A call of a helper of the runtime: its effect on memory and on the registers, by what it does.
@@ -1454,7 +1575,7 @@ fn call_helper(st: &mut State, h: Helper) {
         st.unchanged.remove(&r);
         st.set_place(r, None, false);
         st.values.remove(&r);
-        st.copies.remove(&r);
+        st.forget_copies(r);
     }
 }
 
@@ -1577,7 +1698,17 @@ fn a32_fallback(word: u32) -> Option<Instruction> {
             0b11000 if op2 == 0 => (Opcode::USADA8, [md, mn, mm, ma]),
             0b11010 | 0b11011 if op2 & 0b011 == 0b010 => (Opcode::SBFX, [rd, rm, n, n]),
             0b11110 | 0b11111 if op2 & 0b011 == 0b010 => (Opcode::UBFX, [rd, rm, n, n]),
-            0b11100 | 0b11101 if op2 & 0b011 == 0 && field(0) == 15 => (Opcode::BFC, [rd, n, n, n]),
+            // `bfc rd, #lsb, #width` as yaxpeax-arm gives it in Thumb: Rd, the program counter as
+            // Rn, the lowest bit cleared and the highest.
+            0b11100 | 0b11101 if op2 & 0b011 == 0 && field(0) == 15 => (
+                Opcode::BFC,
+                [
+                    rd,
+                    Operand::Reg(Reg::from_u8(15)),
+                    Operand::Imm12(((word >> 7) & 0x1f) as u16),
+                    Operand::Imm32((word >> 16) & 0x1f),
+                ],
+            ),
             0b11100 | 0b11101 if op2 & 0b011 == 0 => (Opcode::BFI, [rd, rm, n, n]),
             _ => return None,
         }
@@ -1824,7 +1955,7 @@ fn step_vector(v: &Vector, conditional: bool, st: &mut State) -> Vec<Kind> {
                 st.unchanged.remove(base);
                 keep_compared(st, *base);
                 st.values.remove(base);
-                st.copies.remove(base);
+                st.forget_copies(*base);
                 if *base != SP && step.is_some_and(|x| st.secret(x)) {
                     st.regs.insert(*base);
                 }
@@ -1841,7 +1972,7 @@ fn step_vector(v: &Vector, conditional: bool, st: &mut State) -> Vec<Kind> {
                 st.set_place(r, None, conditional);
                 keep_compared(st, r);
                 st.values.remove(&r);
-                st.copies.remove(&r);
+                st.forget_copies(r);
                 if value || (conditional && st.regs.contains(&r)) {
                     st.regs.insert(r);
                 } else {

@@ -14,8 +14,8 @@ use std::vec;
 use std::vec::Vec;
 
 use super::blocks::{Analysis, Key, Next};
-use super::stack::{Place, Stack, join_places};
-use super::values::{self, Comparison, Cond, Values, join_value_maps, truncate};
+use super::stack::{self, Place, Stack, join_places};
+use super::values::{self, Comparison, Cond, Moves, Values, join_value_maps, truncate};
 use super::{Callee, Finding, Helper, Helpers, Kind, Summary};
 
 /// Register ids: 0 to 31 the integer registers, `x0` always zero, and 32 to 63 the floating-point
@@ -191,6 +191,9 @@ enum Alu {
     And,
     Or,
     Xor,
+    /// The first source, or 0 where the second is 0 (`czero.eqz`) or is not (`czero.nez`).
+    CzeroEqz,
+    CzeroNez,
     /// What `add` says, or nothing that the analysis follows.
     Other,
 }
@@ -518,6 +521,8 @@ fn full(w: u32, rv64: bool) -> Option<Inst> {
                 (false, 0x00, 4) => Alu::Xor,
                 (false, 0x00, 6) => Alu::Or,
                 (false, 0x00, 7) => Alu::And,
+                (false, 0x07, 5) => Alu::CzeroEqz,
+                (false, 0x07, 7) => Alu::CzeroNez,
                 _ => Alu::Other,
             };
             if divide {
@@ -1070,6 +1075,9 @@ struct State {
     values: BTreeMap<u16, Values>,
     /// The values of words spilled to the stack, by offset, with their size.
     slot_values: BTreeMap<i64, (i64, Values)>,
+    /// The registers that `mv` copied another register into, while neither changed: a branch
+    /// that narrows the values of one narrows those of the other.
+    moves: Moves,
 }
 
 impl State {
@@ -1113,6 +1121,7 @@ impl State {
                 Some((*o, (*size, values::join_values(v, w)?)))
             })
             .collect();
+        self.moves.retain(|r, m| other.moves.get(r) == Some(m));
         *self != before
     }
 
@@ -1127,6 +1136,7 @@ impl State {
         self.constant.remove(&r);
         self.unchanged.remove(&r);
         self.values.remove(&r);
+        values::forget_moves(&mut self.moves, r);
         if secret {
             self.regs.insert(r);
         } else {
@@ -1211,6 +1221,23 @@ impl State {
                 None => self.places.remove(&r),
             };
         }
+    }
+
+    /// The state after the function aligns the address at `offset` on the stack down by up to
+    /// `by` bytes, an amount that it does not know, into `r`. The offsets count from the aligned
+    /// address from then on, as if it had not moved: what the analysis knew of the stack before,
+    /// the addresses that other registers hold among it, may lie up to `by` bytes higher, and the
+    /// values of the words spilled before are no longer known by their offset.
+    fn realign(&mut self, r: u16, offset: i64, by: i64) {
+        for p in self.places.values_mut() {
+            *p = p.spread(by);
+        }
+        if r != SP {
+            self.sp = None;
+        }
+        self.stack.realign(by);
+        self.slot_values.clear();
+        self.set_place(r, Some(Place::At(offset)));
     }
 }
 
@@ -1301,6 +1328,20 @@ fn compute_values(
         Alu::And => both(|x, y| x & y),
         Alu::Or => both(|x, y| x | y),
         Alu::Xor => both(|x, y| x ^ y),
+        // The value of the first source or 0, by the values of the second where known.
+        Alu::CzeroEqz | Alu::CzeroNez => {
+            let kept = first?;
+            let zero_on = |c: i64| (c == 0) == matches!(alu, Alu::CzeroEqz);
+            let conditions = second.unwrap_or_else(|| Values::from([0, 1]));
+            let mut out = Values::new();
+            if conditions.iter().any(|&c| zero_on(c)) {
+                out.insert(0);
+            }
+            if conditions.iter().any(|&c| !zero_on(c)) {
+                out.extend(kept.iter().map(|&x| normal(x, word)));
+            }
+            values::fit(out)
+        }
         Alu::Other => None,
     }
 }
@@ -1323,12 +1364,20 @@ fn refine(st: &State, rs1: u16, rs2: u16, cond: Cond, taken: bool, word: usize) 
             .and_then(|v| v.first().copied())
     };
     let (a, b) = (st.value_of(rs1), st.value_of(rs2));
-    if let (Some(values), Some(c)) = (&a, single(&b)) {
+    // The register narrowed, and then the registers that copy it or that it copies.
+    let narrowed = if let (Some(values), Some(c)) = (&a, single(&b)) {
         let kept = Comparison::with(rs1, c, word).narrow(values, cond, taken)?;
         out.set_values(rs1, Some(kept));
+        Some(rs1)
     } else if let (Some(values), Some(c), Some(swapped)) = (&b, single(&a), cond.swapped()) {
         let kept = Comparison::with(rs2, c, word).narrow(values, swapped, taken)?;
         out.set_values(rs2, Some(kept));
+        Some(rs2)
+    } else {
+        None
+    };
+    if let Some(r) = narrowed.filter(|&r| r != ZERO) {
+        values::narrow_moves(&mut out.values, &out.moves, r)?;
     }
     if matches!(cond, Cond::Eq | Cond::Ne) {
         let equal = (cond == Cond::Eq) == taken;
@@ -1437,7 +1486,12 @@ fn step(
             }
         }
         Op::Jalr { rd, rs1, offset } => {
-            if st.secret(rs1) {
+            // A return goes back through the return address that the function got, which the
+            // model takes as restored from where the function saved it, as on the other
+            // architectures: after a function aligns its stack pointer, the analysis no longer
+            // knows exactly where that word lies.
+            let returns = rd == ZERO && rs1 == RA && offset == 0;
+            if st.secret(rs1) && !returns {
                 found.push(Kind::Branch);
             }
             let target = known_target(st, rs1, offset);
@@ -1456,6 +1510,12 @@ fn step(
             let value = srcs.iter().any(|&r| st.secret(r));
             let values = compute_values(st, &srcs, add, alu, word as usize);
             let base = srcs.first().copied();
+            // `andi` of an exact address on the stack with -2^k aligns it down, as a function
+            // with an object aligned above 16 bytes aligns its stack pointer: `andi sp, sp, -64`.
+            let aligned = match (alu, base.and_then(|b| st.place(b))) {
+                (Alu::AndImm(mask), Some(Place::At(o))) => stack::alignment(mask).map(|by| (o, by)),
+                _ => None,
+            };
             let known = base.and_then(|b| st.constant.get(&b).copied());
             // An address on the stack plus an immediate keeps its place, and anything else
             // computed from one may point anywhere.
@@ -1481,6 +1541,15 @@ fn step(
             st.set_place(rd, place);
             if place.is_none() {
                 st.set_values(rd, values);
+            }
+            if let Some((offset, by)) = aligned.filter(|_| rd != ZERO) {
+                st.realign(rd, offset, by);
+            }
+            // `mv rd, rs`, an addition of 0, copies the whole register.
+            if let ([source], Some(0), None) = (srcs.as_slice(), add, place) {
+                if rd != ZERO && *source != ZERO && *source != rd {
+                    st.moves.insert(rd, (*source, 8));
+                }
             }
             // Additions of an immediate to an address of constant data.
             if let (Some(i), Some(v), None) = (add, known, place) {
@@ -1916,7 +1985,7 @@ mod tests {
             rd: 10,
             srcs: vec![11, 12],
             add: None,
-            alu: Alu::Other,
+            alu: Alu::CzeroEqz,
         };
         assert_eq!(op(&[0x33, 0xd5, 0xc5, 0x0e], true), (czero, 4));
         // beq a0, a1 at 0x178 to 0x8, and bgeu a0, a1 at 0x184 to 0x8

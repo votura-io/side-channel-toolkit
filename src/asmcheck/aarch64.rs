@@ -17,7 +17,7 @@ use yaxpeax_arm::armv8::a64::{
 };
 
 use super::blocks::{Analysis, Key, Next};
-use super::stack::{Place, Stack, join_places};
+use super::stack::{self, Place, Stack, join_places};
 use super::values::{
     self, Comparison, Cond, Moves, Values, join_value_maps, sign_extend, truncate,
 };
@@ -203,6 +203,25 @@ impl State {
         self.compared = None;
         self.addresses = None;
         self.values.remove(&COMPARED);
+    }
+
+    /// The state after the function aligns the address at `offset` on the stack down by up to
+    /// `by` bytes, an amount that it does not know, into `r`. The offsets count from the aligned
+    /// address from then on, as if it had not moved: what the analysis knew of the stack before,
+    /// the addresses that other registers hold among it, may lie up to `by` bytes higher, and the
+    /// values of the words spilled before are no longer known by their offset.
+    fn realign(&mut self, r: u16, offset: i64, by: i64) {
+        for p in self.places.values_mut() {
+            *p = p.spread(by);
+        }
+        if r != SP {
+            self.sp = None;
+        }
+        self.stack.realign(by);
+        self.slot_values.clear();
+        self.copies.clear();
+        self.addresses = None;
+        self.set_place(r, Some(Place::At(offset)));
     }
 
     /// Records where `r` points on the stack.
@@ -456,6 +475,22 @@ fn step(
         None
     };
     let comparison = comparison(st, inst, name);
+    // `and` of an exact address on the stack with -2^k aligns it down, as a function with an
+    // object aligned above 16 bytes aligns its stack pointer: `and sp, x9, #-64`.
+    let aligned = match (name, ops[0], ops[1], ops[2]) {
+        (
+            "AND",
+            Operand::RegisterOrSP(SizeCode::X, d) | Operand::Register(SizeCode::X, d),
+            Operand::Register(SizeCode::X, s),
+            Operand::Imm64(mask),
+        ) if d < 31 || matches!(ops[0], Operand::RegisterOrSP(..)) => {
+            match (st.place(s), stack::alignment(mask as i64)) {
+                (Some(Place::At(o)), Some(by)) if s < 31 => Some((d, o, by)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
     // `subs` and `cmp` of two registers that hold exact addresses on the stack.
     let addresses = match (name, inst.operands[1], inst.operands[2]) {
         (
@@ -701,6 +736,9 @@ fn step(
                 st.regs.remove(&r);
             }
         }
+    }
+    if let Some((r, offset, by)) = aligned {
+        st.realign(r, offset, by);
     }
     if let Some(h) = helper {
         call_helper(st, h);

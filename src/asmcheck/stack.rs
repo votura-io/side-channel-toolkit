@@ -25,6 +25,14 @@ use super::values::Values;
 /// The most exact places that a range of places keeps: with more it is known from below only.
 const MAX_PLACES: i64 = 64;
 
+/// The bytes by which an AND with `mask` may move an address down, if `mask` is -2^k for k of 1
+/// or more, as a function aligns its stack pointer with: 2^k - 1.
+pub(super) fn alignment(mask: i64) -> Option<i64> {
+    mask.checked_neg()
+        .filter(|&a| a > 1 && a.count_ones() == 1)
+        .map(|a| a - 1)
+}
+
 /// The greatest common divisor, of `0` and `b` too.
 fn gcd(a: i64, b: i64) -> i64 {
     let (mut a, mut b) = (a.unsigned_abs(), b.unsigned_abs());

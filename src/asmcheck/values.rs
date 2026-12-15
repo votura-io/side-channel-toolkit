@@ -68,18 +68,23 @@ pub(super) fn sign_extend(v: i64, size: usize) -> i64 {
 
 /// The registers that hold a copy of another register, while neither changed: each with the
 /// register that it copied and the size of the copy, so that it holds `truncate(source, size)`.
-pub(super) type Moves = BTreeMap<u16, (u16, usize)>;
+pub(super) type Moves<K = u16> = BTreeMap<K, (K, usize)>;
+
+/// Forgets the copies that `r` holds or that hold `r`, as `r` changes.
+pub(super) fn forget_moves<K: Ord + Copy>(moves: &mut Moves<K>, r: K) {
+    moves.retain(|&copy, &mut (source, _)| copy != r && source != r);
+}
 
 /// Narrows along `moves` after a branch narrowed the values of `loc`: a copy of `loc` keeps the
 /// values of `loc` as the size of the copy holds them, the register that `loc` copied keeps the
 /// values whose copy `loc` may hold, and so on from each register narrowed. The registers
 /// narrowed, `loc` first, or `None` if one is left with no value, which only a path that the code
 /// never takes can do.
-pub(super) fn narrow_moves(
-    values: &mut BTreeMap<u16, Values>,
-    moves: &Moves,
-    loc: u16,
-) -> Option<Vec<u16>> {
+pub(super) fn narrow_moves<K: Ord + Copy>(
+    values: &mut BTreeMap<K, Values>,
+    moves: &Moves<K>,
+    loc: K,
+) -> Option<Vec<K>> {
     let mut narrowed = Vec::from([loc]);
     let mut next = 0;
     while let Some(&r) = narrowed.get(next) {
@@ -88,7 +93,7 @@ pub(super) fn narrow_moves(
             continue;
         };
         for (&copy, &(source, size)) in moves {
-            let (other, kept): (u16, Values) = if source == r && !narrowed.contains(&copy) {
+            let (other, kept): (K, Values) = if source == r && !narrowed.contains(&copy) {
                 let image: Values = held.iter().map(|&x| truncate(x, size)).collect();
                 let kept = match values.get(&copy) {
                     Some(old) => old.intersection(&image).copied().collect(),

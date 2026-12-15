@@ -1211,6 +1211,83 @@ fn a64_a_counter_moved_back_from_its_increment() {
     assert_eq!(a64(&code), []);
 }
 
+/// The loop of `a64_a_counter_moved_back_from_its_increment` on x86-64: a conditional move starts
+/// the counter at 0 or 1, and the branch on the increment narrows the copy that `mov` made of it.
+/// Without the narrowing the counter would reach 16 and put the secret byte into the public pointer
+/// above the array.
+#[test]
+fn x86_a_counter_moved_back_from_its_increment() {
+    let code = [
+        0x48, 0x83, 0xec, 0x18, // 0: sub rsp, 0x18
+        0x48, 0x89, 0x74, 0x24, 0x10, // 4: mov qword ptr [rsp + 0x10], rsi
+        0x0f, 0xb6, 0x3f, // 9: movzx edi, byte ptr [rdi]
+        0x31, 0xc0, // c: xor eax, eax
+        0xb9, 0x01, 0x00, 0x00, 0x00, // e: mov ecx, 0x1
+        0x48, 0x85, 0xd2, // 13: test rdx, rdx
+        0x48, 0x0f, 0x45, 0xc1, // 16: cmovne rax, rcx
+        0x48, 0x8d, 0x48, 0x01, // 1a: lea rcx, [rax + 0x1]
+        0x40, 0x88, 0x3c, 0x04, // 1e: mov byte ptr [rsp + rax], dil
+        0x48, 0x83, 0xf9, 0x10, // 22: cmp rcx, 0x10
+        0x48, 0x89, 0xc8, // 26: mov rax, rcx
+        0x75, 0xef, // 29: jne 0x1a
+        0x48, 0x8b, 0x74, 0x24, 0x10, // 2b: mov rsi, qword ptr [rsp + 0x10]
+        0x48, 0x8b, 0x36, // 30: mov rsi, qword ptr [rsi]
+        0x48, 0x83, 0xc4, 0x18, // 33: add rsp, 0x18
+        0xc3, // 37: ret
+    ];
+    assert_eq!(x86(&code), []);
+}
+
+/// The same loop in Thumb, the counter started at 0 or 1 by an `it` block.
+#[test]
+fn thumb_a_counter_moved_back_from_its_increment() {
+    let code = [
+        0x10, 0xb5, // 0: push {r4, lr}
+        0x86, 0xb0, // 2: sub sp, #0x18
+        0x04, 0x91, // 4: str r1, [sp, #0x10]
+        0x00, 0x78, // 6: ldrb r0, [r0]
+        0x6c, 0x46, // 8: mov r4, sp
+        0x00, 0x23, // a: movs r3, #0x0
+        0x00, 0x2a, // c: cmp r2, #0x0
+        0x18, 0xbf, // e: it ne
+        0x01, 0x23, // 10: movne r3, #0x1
+        0x5a, 0x1c, // 12: adds r2, r3, #0x1
+        0xe0, 0x54, // 14: strb r0, [r4, r3]
+        0x10, 0x2a, // 16: cmp r2, #0x10
+        0x13, 0x46, // 18: mov r3, r2
+        0xfa, 0xd1, // 1a: bne 0x12
+        0x04, 0x99, // 1c: ldr r1, [sp, #0x10]
+        0x09, 0x68, // 1e: ldr r1, [r1]
+        0x06, 0xb0, // 20: add sp, #0x18
+        0x10, 0xbd, // 22: pop {r4, pc}
+    ];
+    assert_eq!(thumb(&code), []);
+}
+
+/// The same loop on RV64, the counter started at 0 or 1 by Zicond's `czero.eqz`, and compared
+/// with a register that holds the bound.
+#[test]
+fn rv64_a_counter_moved_back_from_its_increment() {
+    let code = [
+        0x01, 0x11, // 0: addi sp, sp, -0x20
+        0x2e, 0xe8, // 2: sd a1, 0x10(sp)
+        0x03, 0x45, 0x05, 0x00, // 4: lbu a0, 0x0(a0)
+        0x85, 0x46, // 8: li a3, 0x1
+        0xb3, 0xd6, 0xc6, 0x0e, // a: czero.eqz a3, a3, a2
+        0x13, 0x87, 0x16, 0x00, // e: addi a4, a3, 0x1
+        0xb3, 0x07, 0xd1, 0x00, // 12: add a5, sp, a3
+        0x23, 0x80, 0xa7, 0x00, // 16: sb a0, 0x0(a5)
+        0x41, 0x48, // 1a: li a6, 0x10
+        0xba, 0x86, // 1c: mv a3, a4
+        0xe3, 0x18, 0x07, 0xff, // 1e: bne a4, a6, 0xe
+        0xc2, 0x65, // 22: ld a1, 0x10(sp)
+        0x8c, 0x61, // 24: ld a1, 0x0(a1)
+        0x05, 0x61, // 26: addi sp, sp, 0x20
+        0x82, 0x80, // 28: ret
+    ];
+    assert_eq!(rv64(&code), []);
+}
+
 /// The end of the array in a word on the stack, as rustc spills it.
 #[test]
 fn x86_a_pointer_loop_stops_at_the_end_of_its_array() {
@@ -1254,6 +1331,185 @@ fn x86_a_comparison_outlives_its_register() {
         0xc3, // ret
     ];
     assert_eq!(x86(&code), []);
+}
+
+/// AArch64 aligns its stack pointer with `and sp, x9, #-32` from a register that holds an address
+/// below it. A public pointer spilled next to a secret on the aligned stack comes back public, and
+/// the secret comes back secret.
+#[test]
+fn a64_a_realigned_stack_keeps_its_words_apart() {
+    let apart = [
+        0xa9bf7bfd, // 0: stp x29, x30, [sp, #-0x10]!
+        0x910003fd, // 4: mov x29, sp
+        0xd10103e9, // 8: sub x9, sp, #0x40
+        0x927be93f, // c: and sp, x9, #0xffffffffffffffe0
+        0xf90007e1, // 10: str x1, [sp, #0x8]
+        0xf9400008, // 14: ldr x8, [x0]
+        0xf9000be8, // 18: str x8, [sp, #0x10]
+        0xf94007ea, // 1c: ldr x10, [sp, #0x8]
+        0xf9000148, // 20: str x8, [x10]
+        0x910003bf, // 24: mov sp, x29
+        0xa8c17bfd, // 28: ldp x29, x30, [sp], #0x10
+        0xd65f03c0, // 2c: ret
+    ];
+    assert_eq!(a64(&apart), []);
+    let spilled = [
+        0xa9bf7bfd, // 0: stp x29, x30, [sp, #-0x10]!
+        0x910003fd, // 4: mov x29, sp
+        0xd10103e9, // 8: sub x9, sp, #0x40
+        0x927be93f, // c: and sp, x9, #0xffffffffffffffe0
+        0xf90007e1, // 10: str x1, [sp, #0x8]
+        0xf9400008, // 14: ldr x8, [x0]
+        0xf9000be8, // 18: str x8, [sp, #0x10]
+        0xf94007ea, // 1c: ldr x10, [sp, #0x8]
+        0xf9400beb, // 20: ldr x11, [sp, #0x10]
+        0xf86b694c, // 24: ldr x12, [x10, x11]
+        0x910003bf, // 28: mov sp, x29
+        0xa8c17bfd, // 2c: ldp x29, x30, [sp], #0x10
+        0xd65f03c0, // 30: ret
+    ];
+    assert_eq!(a64(&spilled), [(0x24, Kind::Address)]);
+}
+
+/// Thumb-2 aligns a copy of its stack pointer with `bfc` and moves it back, and Thumb-1 shifts the
+/// copy right and left by as many bits: the words on the aligned stack stay apart.
+#[test]
+fn thumb_a_realigned_stack_keeps_its_words_apart() {
+    let cleared = [
+        0xd0, 0xb5, // 0: push {r4, r6, r7, lr}
+        0x02, 0xaf, // 2: add r7, sp, #0x8
+        0x8a, 0xb0, // 4: sub sp, #0x28
+        0x6c, 0x46, // 6: mov r4, sp
+        0x6f, 0xf3, 0x04, 0x04, // 8: bfc r4, #0, #5
+        0xa5, 0x46, // c: mov sp, r4
+        0x01, 0x91, // e: str r1, [sp, #0x4]
+        0x02, 0x68, // 10: ldr r2, [r0]
+        0x02, 0x92, // 12: str r2, [sp, #0x8]
+        0x01, 0x9b, // 14: ldr r3, [sp, #0x4]
+        0x1a, 0x60, // 16: str r2, [r3]
+        0xa7, 0xf1, 0x08, 0x04, // 18: sub.w r4, r7, #0x8
+        0xa5, 0x46, // 1c: mov sp, r4
+        0xd0, 0xbd, // 1e: pop {r4, r6, r7, pc}
+    ];
+    assert_eq!(thumb(&cleared), []);
+    let shifted = [
+        0x90, 0xb5, // 0: push {r4, r7, lr}
+        0x01, 0xaf, // 2: add r7, sp, #0x4
+        0x8b, 0xb0, // 4: sub sp, #0x2c
+        0x6c, 0x46, // 6: mov r4, sp
+        0x64, 0x09, // 8: lsrs r4, r4, #0x5
+        0x64, 0x01, // a: lsls r4, r4, #0x5
+        0xa5, 0x46, // c: mov sp, r4
+        0x01, 0x91, // e: str r1, [sp, #0x4]
+        0x02, 0x68, // 10: ldr r2, [r0]
+        0x02, 0x92, // 12: str r2, [sp, #0x8]
+        0x01, 0x9b, // 14: ldr r3, [sp, #0x4]
+        0x1a, 0x60, // 16: str r2, [r3]
+        0x3c, 0x1f, // 18: subs r4, r7, #0x4
+        0xa5, 0x46, // 1a: mov sp, r4
+        0x90, 0xbd, // 1c: pop {r4, r7, pc}
+    ];
+    assert_eq!(thumb(&shifted), []);
+    let spilled = [
+        0x90, 0xb5, // 0: push {r4, r7, lr}
+        0x01, 0xaf, // 2: add r7, sp, #0x4
+        0x8b, 0xb0, // 4: sub sp, #0x2c
+        0x6c, 0x46, // 6: mov r4, sp
+        0x64, 0x09, // 8: lsrs r4, r4, #0x5
+        0x64, 0x01, // a: lsls r4, r4, #0x5
+        0xa5, 0x46, // c: mov sp, r4
+        0x01, 0x91, // e: str r1, [sp, #0x4]
+        0x02, 0x68, // 10: ldr r2, [r0]
+        0x02, 0x92, // 12: str r2, [sp, #0x8]
+        0x01, 0x9b, // 14: ldr r3, [sp, #0x4]
+        0x02, 0x9a, // 16: ldr r2, [sp, #0x8]
+        0x98, 0x58, // 18: ldr r0, [r3, r2]
+        0x3c, 0x1f, // 1a: subs r4, r7, #0x4
+        0xa5, 0x46, // 1c: mov sp, r4
+        0x90, 0xbd, // 1e: pop {r4, r7, pc}
+    ];
+    assert_eq!(thumb(&spilled), [(0x18, Kind::Address)]);
+}
+
+/// A32 aligns its stack pointer with `bfc sp, #0, #5`, which yaxpeax-arm leaves to the checker's
+/// own decoder.
+#[test]
+fn a32_a_realigned_stack_keeps_its_words_apart() {
+    let apart = [
+        0x10, 0x48, 0x2d, 0xe9, // 0: push {r4, r11, lr}
+        0x04, 0xb0, 0x8d, 0xe2, // 4: add r11, sp, #4
+        0x2c, 0xd0, 0x4d, 0xe2, // 8: sub sp, sp, #44
+        0x1f, 0xd0, 0xc4, 0xe7, // c: bfc sp, #0, #5
+        0x04, 0x10, 0x8d, 0xe5, // 10: str r1, [sp, #0x4]
+        0x00, 0x20, 0x90, 0xe5, // 14: ldr r2, [r0]
+        0x08, 0x20, 0x8d, 0xe5, // 18: str r2, [sp, #0x8]
+        0x04, 0x30, 0x9d, 0xe5, // 1c: ldr r3, [sp, #0x4]
+        0x00, 0x20, 0x83, 0xe5, // 20: str r2, [r3]
+        0x04, 0xd0, 0x4b, 0xe2, // 24: sub sp, r11, #4
+        0x10, 0x88, 0xbd, 0xe8, // 28: pop {r4, r11, pc}
+    ];
+    assert_eq!(a32(&apart), []);
+    let spilled = [
+        0x10, 0x48, 0x2d, 0xe9, // 0: push {r4, r11, lr}
+        0x04, 0xb0, 0x8d, 0xe2, // 4: add r11, sp, #4
+        0x2c, 0xd0, 0x4d, 0xe2, // 8: sub sp, sp, #44
+        0x1f, 0xd0, 0xc4, 0xe7, // c: bfc sp, #0, #5
+        0x04, 0x10, 0x8d, 0xe5, // 10: str r1, [sp, #0x4]
+        0x00, 0x20, 0x90, 0xe5, // 14: ldr r2, [r0]
+        0x08, 0x20, 0x8d, 0xe5, // 18: str r2, [sp, #0x8]
+        0x04, 0x30, 0x9d, 0xe5, // 1c: ldr r3, [sp, #0x4]
+        0x08, 0x20, 0x9d, 0xe5, // 20: ldr r2, [sp, #0x8]
+        0x02, 0x00, 0x93, 0xe7, // 24: ldr r0, [r3, r2]
+        0x04, 0xd0, 0x4b, 0xe2, // 28: sub sp, r11, #4
+        0x10, 0x88, 0xbd, 0xe8, // 2c: pop {r4, r11, pc}
+    ];
+    assert_eq!(a32(&spilled), [(0x24, Kind::Address)]);
+}
+
+/// RISC-V aligns its stack pointer with `andi sp, sp, -32`, and restores `ra` through the frame
+/// pointer, whose place the alignment leaves known to 31 bytes: the return is no finding.
+#[test]
+fn rv64_a_realigned_stack_keeps_its_words_apart() {
+    let apart = [
+        0x41, 0x11, // 0: addi sp, sp, -0x10
+        0x06, 0xe4, // 2: sd ra, 0x8(sp)
+        0x22, 0xe0, // 4: sd s0, 0x0(sp)
+        0x00, 0x08, // 6: addi s0, sp, 0x10
+        0x39, 0x71, // 8: addi sp, sp, -0x40
+        0x13, 0x71, 0x01, 0xfe, // a: andi sp, sp, -0x20
+        0x2e, 0xe4, // e: sd a1, 0x8(sp)
+        0x10, 0x61, // 10: ld a2, 0x0(a0)
+        0x32, 0xe8, // 12: sd a2, 0x10(sp)
+        0xa2, 0x66, // 14: ld a3, 0x8(sp)
+        0x90, 0xe2, // 16: sd a2, 0x0(a3)
+        0x13, 0x01, 0x04, 0xff, // 18: addi sp, s0, -0x10
+        0xa2, 0x60, // 1c: ld ra, 0x8(sp)
+        0x02, 0x64, // 1e: ld s0, 0x0(sp)
+        0x41, 0x01, // 20: addi sp, sp, 0x10
+        0x82, 0x80, // 22: ret
+    ];
+    assert_eq!(rv64(&apart), []);
+    let spilled = [
+        0x41, 0x11, // 0: addi sp, sp, -0x10
+        0x06, 0xe4, // 2: sd ra, 0x8(sp)
+        0x22, 0xe0, // 4: sd s0, 0x0(sp)
+        0x00, 0x08, // 6: addi s0, sp, 0x10
+        0x39, 0x71, // 8: addi sp, sp, -0x40
+        0x13, 0x71, 0x01, 0xfe, // a: andi sp, sp, -0x20
+        0x2e, 0xe4, // e: sd a1, 0x8(sp)
+        0x10, 0x61, // 10: ld a2, 0x0(a0)
+        0x32, 0xe8, // 12: sd a2, 0x10(sp)
+        0xa2, 0x66, // 14: ld a3, 0x8(sp)
+        0x42, 0x66, // 16: ld a2, 0x10(sp)
+        0x33, 0x87, 0xc6, 0x00, // 18: add a4, a3, a2
+        0x08, 0x63, // 1c: ld a0, 0x0(a4)
+        0x13, 0x01, 0x04, 0xff, // 1e: addi sp, s0, -0x10
+        0xa2, 0x60, // 22: ld ra, 0x8(sp)
+        0x02, 0x64, // 24: ld s0, 0x0(sp)
+        0x41, 0x01, // 26: addi sp, sp, 0x10
+        0x82, 0x80, // 28: ret
+    ];
+    assert_eq!(rv64(&spilled), [(0x1c, Kind::Address)]);
 }
 
 /// The prologue that LLVM gives a function that spills 32-byte vectors on x86-64 aligns the stack

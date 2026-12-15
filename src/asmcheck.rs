@@ -70,7 +70,7 @@
 //!   an index takes the places that the values of the index give, where the checker knows them:
 //!   it follows small sets of values of registers and spilled words, constants and the counters of
 //!   loops with constant bounds, narrowed at the branches that test them, also after the register
-//!   compared changes, and on AArch64 also in their copies made by `mov`. It keeps the passes of a
+//!   compared changes, and in their copies made by `mov` (`mv` on RISC-V). It keeps the passes of a
 //!   loop apart, up to 1,024 states at the head of a block, by their exact addresses on the stack
 //!   and the values of their counters, then by their addresses alone, so that an address stepped
 //!   with a counter stays exact, and two exact addresses compare as their offsets do, so that a
@@ -78,12 +78,14 @@
 //!   in a function, every head keeps one. An address plus an index of unknown value may point
 //!   anywhere on the stack: a secret stored there makes the whole stack secret, a cause of false
 //!   findings in loops over arrays on the stack that it cannot bound. A call that gets an address
-//!   on the stack may write from there up. On x86-64 a function that aligns its stack pointer
-//!   down, as `and rsp, -32` does, keeps the words that it addresses from it apart, and what the
-//!   checker knew of the stack before may lie up to 31 bytes higher.
+//!   on the stack may write from there up. A function that aligns its stack pointer down, as
+//!   `and rsp, -32` does on x86-64, `and sp, x9, #-32` on AArch64, `bfc`, `bic` or a shift right
+//!   and back left on 32-bit Arm and `andi sp, sp, -32` on RISC-V, keeps the words that it
+//!   addresses from it apart, and what the checker knew of the stack before may lie up to 31 bytes
+//!   higher.
 //! - It assumes that a function writes no stack object out of its bounds: no store through a
 //!   computed address reaches the words where the function saved a register that it restores, its
-//!   return address among them.
+//!   return address among them, so that a return is no branch on a secret.
 //! - It knows nothing of declassification: a branch on a value revealed on purpose is a finding.
 //! - It reads x86-64 and AArch64 code in ELF and Mach-O files, and 32-bit Arm (A32 and Thumb) and
 //!   RISC-V (RV32 and RV64 with C, M, A, F, D, Zba, Zbb, Zbc, Zbs, Zbkb, Zbkx and Zicond) code in

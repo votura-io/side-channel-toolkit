@@ -12,8 +12,8 @@ use iced_x86::{
 };
 
 use super::blocks::{Analysis, Key, Next};
-use super::stack::{Place, Stack, join_places};
-use super::values::{self, Comparison, Cond, Values, join_values, truncate};
+use super::stack::{self, Place, Stack, join_places};
+use super::values::{self, Comparison, Cond, Moves, Values, join_values, truncate};
 use super::{Callee, Finding, Helper, Helpers, Kind, Summary};
 
 /// The registers that carry arguments in the System V ABI, and those that carry results.
@@ -124,6 +124,9 @@ struct State {
     kept: Option<Values>,
     /// The offsets of two exact addresses on the stack, while the flags hold their comparison.
     addresses: Option<(i64, i64)>,
+    /// The full registers that `mov` copied another register into, while neither changed: a
+    /// branch that narrows the values of one narrows those of the other.
+    moves: Moves<Register>,
 }
 
 impl State {
@@ -196,6 +199,7 @@ impl State {
         if self.addresses != other.addresses {
             self.addresses = None;
         }
+        self.moves.retain(|r, m| other.moves.get(r) == Some(m));
         *self != before
     }
 
@@ -289,6 +293,7 @@ impl State {
     /// of its full register.
     fn set_values(&mut self, r: Register, values: Option<BTreeSet<i64>>) {
         let full = r.full_register();
+        values::forget_moves(&mut self.moves, full);
         let key = if r.size() >= 4 { full } else { r };
         self.values.retain(|k, _| k.full_register() != full);
         if let Some(v) = values {
@@ -632,6 +637,22 @@ fn step(
             *n = (*n).max(reg.size());
         }
     }
+    // `mov` of a 64-bit or 32-bit register copies it, the 32-bit one as its low half.
+    if instr.mnemonic() == Mnemonic::Mov
+        && instr.op_kind(0) == OpKind::Register
+        && instr.op_kind(1) == OpKind::Register
+    {
+        let (dst, src) = (instr.op0_register(), instr.op1_register());
+        let (copy, source) = (dst.full_register(), src.full_register());
+        if dst.is_gpr()
+            && src.is_gpr()
+            && dst.size() >= 4
+            && copy != source
+            && ![copy, source].contains(&Register::RSP)
+        {
+            st.moves.insert(copy, (source, dst.size()));
+        }
+    }
     if let Some(h) = helper {
         call_helper(st, h);
     } else if call.is_some() || instr.flow_control() == FlowControl::IndirectCall {
@@ -770,10 +791,7 @@ fn step(
         // `and rsp, -32`: the stack pointer aligned down by up to 31 bytes, an amount that the
         // analysis does not know. The offsets count from it from then on, as if it had not moved.
         Mnemonic::And if op0 == Register::RSP => {
-            let by = immediate(1)
-                .and_then(i64::checked_neg)
-                .filter(|&a| a > 0 && a.count_ones() == 1)
-                .map(|a| a - 1);
+            let by = immediate(1).and_then(stack::alignment);
             match (st.rsp, by) {
                 (Some(_), Some(by)) => st.realign(by),
                 _ => st.rsp = None,
@@ -847,8 +865,8 @@ fn immediate(instr: &Instruction, i: u32) -> Option<i64> {
 }
 
 /// The values that the destination register of `instr` holds after it, where the analysis knows
-/// them: from constants, moves, `lea`, additions, shifts and masks of known values, and values
-/// spilled and loaded back, `loaded`.
+/// them: from constants, moves and conditional moves, `lea`, additions, shifts and masks of known
+/// values, and values spilled and loaded back, `loaded`.
 fn computed_values(
     instr: &Instruction,
     st: &State,
@@ -871,6 +889,27 @@ fn computed_values(
         Mnemonic::Mov if instr.op_kind(1) == OpKind::Memory => loaded.and_then(fit),
         Mnemonic::Pop => loaded.and_then(fit),
         Mnemonic::Mov | Mnemonic::Movzx => op1().and_then(fit),
+        // A conditional move leaves the value that the register held or the one that it moves.
+        Mnemonic::Cmova
+        | Mnemonic::Cmovae
+        | Mnemonic::Cmovb
+        | Mnemonic::Cmovbe
+        | Mnemonic::Cmove
+        | Mnemonic::Cmovg
+        | Mnemonic::Cmovge
+        | Mnemonic::Cmovl
+        | Mnemonic::Cmovle
+        | Mnemonic::Cmovne
+        | Mnemonic::Cmovno
+        | Mnemonic::Cmovnp
+        | Mnemonic::Cmovns
+        | Mnemonic::Cmovo
+        | Mnemonic::Cmovp
+        | Mnemonic::Cmovs => {
+            let mut either = of(instr.op0_register())?;
+            either.extend(op1()?);
+            fit(either)
+        }
         Mnemonic::Lea => {
             if st.place(instr.memory_base()).is_some() || st.place(instr.memory_index()).is_some() {
                 return None;
@@ -1028,6 +1067,8 @@ fn refine(st: &State, instr: &Instruction, taken: bool) -> Option<State> {
                 }
             }
             out.values.insert(r, kept);
+            // The registers that copy it or that it copies.
+            values::narrow_moves(&mut out.values, &out.moves, full)?;
         }
         Compared::Slot(o) => {
             if let Some(entry) = out.slot_values.get_mut(&o) {
