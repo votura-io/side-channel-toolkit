@@ -416,9 +416,7 @@ pub(crate) fn bool_to_arith_into<W: Ring, const N: usize>(
     }
     // Each sum goes into a buffer of its own, the first reading `x` where it is: a copy of a
     // masking moves its shares one after the other, which a bus that keeps its last value shows.
-    // The passes are counted over constant bounds, so that every buffer has a fixed place: two
-    // buffers that traded places by their references left Rust 1.85 a loop whose pointer
-    // ct-asmcheck cannot follow.
+    // The passes are counted over constant bounds, so that every buffer has a fixed place.
     let mut sums = [[W::MASK_ZERO; N]; N];
     out[1] = W::mask_random(rng);
     let y = expand(out[1].mask_neg(), rng);

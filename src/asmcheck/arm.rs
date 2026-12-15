@@ -788,8 +788,11 @@ fn step(
                 .collect();
             let n = list.len() as i64;
             // Where the lowest register goes: increment after (`LDMIA`, `POP`), increment before,
-            // decrement after, decrement before (`STMDB`, `PUSH`).
+            // decrement after, decrement before (`STMDB`, `PUSH`). The 16-bit `ldm` and `stm` of
+            // Thumb increment after, though yaxpeax-arm 0.5 decodes that `stm` as one that
+            // increments before.
             let (add, pre) = match inst.opcode {
+                Opcode::LDM(..) | Opcode::STM(..) if thumb && len == 2 => (true, false),
                 Opcode::LDM(add, pre, _, _) | Opcode::STM(add, pre, _, _) => (add, pre),
                 _ if name == "PUSH" => (false, true),
                 _ => (true, false),

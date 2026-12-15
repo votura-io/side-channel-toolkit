@@ -722,6 +722,45 @@ fn thumb_a_store_through_an_address_of_the_stack() {
     assert_eq!(thumb(&code), [(0xc, Kind::Branch)]);
 }
 
+/// Thumb: `stm` puts its lowest register at the address in its base and the next ones above it,
+/// in the 16-bit encoding as in the 32-bit `stmdb`. The secret goes into the word that the first
+/// load reads, and the public zero into the word that the second one reads. yaxpeax-arm 0.5
+/// decodes the 16-bit `stm` as one that adds before it stores, which put each word 4 bytes higher:
+/// ct-asmcheck 0.1.10 to 0.2.1 missed the first load and flagged the second.
+#[test]
+fn thumb_a_store_multiple_puts_each_register_in_its_word() {
+    let short = [
+        0x10, 0xb5, // 0: push {r4, lr}
+        0x82, 0xb0, // 2: sub sp, #0x8
+        0x01, 0x68, // 4: ldr r1, [r0]
+        0x00, 0x22, // 6: movs r2, #0x0
+        0x6b, 0x46, // 8: mov r3, sp
+        0x06, 0xc3, // a: stm r3!, {r1, r2}
+        0x00, 0x9c, // c: ldr r4, [sp]
+        0x24, 0x68, // e: ldr r4, [r4]
+        0x01, 0x9c, // 10: ldr r4, [sp, #0x4]
+        0x24, 0x68, // 12: ldr r4, [r4]
+        0x02, 0xb0, // 14: add sp, #0x8
+        0x10, 0xbd, // 16: pop {r4, pc}
+    ];
+    assert_eq!(thumb(&short), [(0xe, Kind::Address)]);
+    let wide = [
+        0x10, 0xb5, // 0: push {r4, lr}
+        0x82, 0xb0, // 2: sub sp, #0x8
+        0x01, 0x68, // 4: ldr r1, [r0]
+        0x00, 0x22, // 6: movs r2, #0x0
+        0x02, 0xab, // 8: add r3, sp, #0x8
+        0x23, 0xe9, 0x06, 0x00, // a: stmdb r3!, {r1, r2}
+        0x00, 0x9c, // e: ldr r4, [sp]
+        0x24, 0x68, // 10: ldr r4, [r4]
+        0x01, 0x9c, // 12: ldr r4, [sp, #0x4]
+        0x24, 0x68, // 14: ldr r4, [r4]
+        0x02, 0xb0, // 16: add sp, #0x8
+        0x10, 0xbd, // 18: pop {r4, pc}
+    ];
+    assert_eq!(thumb(&wide), [(0x10, Kind::Address)]);
+}
+
 #[test]
 fn rv64_a_store_through_an_address_of_the_stack() {
     let code = [

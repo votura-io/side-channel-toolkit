@@ -4,6 +4,17 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
+## [Unreleased]
+
+### Fixed
+
+- `asmcheck` put each word that the 16-bit `stm` of Thumb stores 4 bytes above where the
+  instruction puts it, since 0.1.10: yaxpeax-arm 0.5 decodes that `stm` as one that adds before it
+  stores. A secret stored by it could then load back as public, which could hide a finding, and a
+  public word as secret. A version of the conversion to arithmetic shares with three shares whose
+  two buffers trade places had 109 findings on the Cortex-M0 with Rust 1.85 for this alone, and
+  has none.
+
 ## [0.2.1] - 2026-12-15
 
 A model of the buses of a processor for the simulation of `leakage`, and a check of its RV32
