@@ -145,17 +145,17 @@ Each module's documentation says what its check finds and what it cannot see.
 
 Every push checks each primitive of `ct`, on every integer type, under Memcheck on x86-64 and
 arm64 Linux and with the assembly checker on Linux and macOS, and times a selection of them with
-the timing self-test on all three systems. Each check also runs code with a planted leak that it
-must catch, so a check that stopped working fails the build. The tests also run under QEMU on
-five microcontrollers and on 32-bit Arm, RISC-V 64, PowerPC 64 and s390x Linux, and natively on
-32-bit x86. The masking gadgets, modulo 2^k and modulo a prime, also pass a probing check on
-every value of their randomness or a sample of it, as does the drawing of a shuffle, and both a
-simulation of their compiled code for the Cortex-M0, M3, M4 and M33 and for RV32. The
-countermeasures of `fault` pass a campaign of every single fault on data and every condition taken
-the other way in their compiled code for the same processors. The interpreters of the simulation
-run 20 functions compiled for each target to the results that the host computes, the Thumb-2 one
-agrees with QEMU on every instruction of the DSP extension, and the RV32 one on every instruction
-that it runs.
+the timing self-test on x86-64 and arm64 Linux, macOS and Windows. Each check also runs code with
+a planted leak that it must catch, so a check that stopped working fails the build. The tests
+also run under QEMU on five microcontrollers and on 32-bit Arm, RISC-V 64, PowerPC 64 and s390x
+Linux, and natively on 32-bit x86. The masking gadgets, modulo 2^k and modulo a prime, also pass
+a probing check on every value of their randomness or a sample of it, as does the drawing of a
+shuffle, and both a simulation of their compiled code for the Cortex-M0, M3, M4 and M33 and for
+RV32. The countermeasures of `fault` pass a campaign of every single fault on data and every
+condition taken the other way in their compiled code for the same processors. The interpreters of
+the simulation run 20 functions compiled for each target to the results that the host computes, the
+Thumb-2 one agrees with QEMU on every instruction of the DSP extension, and the RV32 one on every
+instruction that it runs.
 
 Nothing has run on a real microcontroller or RISC-V processor yet. See
 [`docs/testing.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/docs/testing.md)

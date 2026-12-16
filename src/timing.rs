@@ -74,7 +74,21 @@
 //!   of it, such as the 24 MHz counter of Apple silicon (about 42 ns a step). Such a clock rounds
 //!   a measurement to whole steps, and with 50 of them an effect of one step at the start of a
 //!   measurement made controls flag, and a constant-time operation fail, on GitHub's macOS
-//!   runners (docs/timing.md). The report gives the time per call.
+//!   runners (docs/timing.md). The report gives the time per call, the steps of the clock that a
+//!   measurement of the warm-up lasted (the median) and how many readings saw each value of the
+//!   clock.
+//! * **A random start.** Before each measurement the test waits for the clock to step and then
+//!   spins for a random part of a step, drawn the same way for both classes, so that nothing that
+//!   came before decides where in a step the measurement starts. A clock rounds a measurement to
+//!   whole steps, and how depends on that point: measurements that start at a point that depends
+//!   on their class, as after a preparation that takes longer for one class, get rounded
+//!   differently for each class. On a machine whose times repeat, so that the point does not
+//!   wander by itself, a control then flags: in a simulation of a clock of 42 units, a batch of
+//!   4,097 calls and a preparation 3 units an input longer for the fixed class, at |t| 4,135
+//!   without the random start and not at all with it (the unit test
+//!   `a_class_that_takes_longer_to_prepare_is_no_leak`). With a random start, a measurement also
+//!   counts the steps it lasts on average, not rounded one way. Whether this was the effect of one
+//!   step on GitHub's runners is not known, so the batch of 600 steps stays.
 //! * **Clocks.** [`Clock::best`] picks the cycles that the thread spends in user space where Linux
 //!   lets the program count them, and otherwise the counter that the processor offers to user
 //!   space. [`Clock::Instant`] works everywhere.
@@ -329,6 +343,13 @@ impl std::error::Error for Error {}
 /// One reading of a clock.
 trait Timer {
     fn now(&mut self) -> u64;
+
+    /// Waits `rounds` rounds of a loop that does nothing else, outside the timed windows.
+    fn spin(&mut self, rounds: u64) {
+        for round in 0..rounds {
+            black_box(round);
+        }
+    }
 }
 
 struct InstantTimer(Instant);
@@ -618,29 +639,100 @@ impl Test {
         op: &mut impl FnMut(&mut I),
     ) -> Report {
         let mut rng = Rng::new(self.seed);
+        let resolution = Resolution::of(timer);
+        let spins = spins_per_step(timer, resolution.step);
         let batch = self
             .batch
-            .unwrap_or_else(|| choose_batch(timer, &mut rng, prepare, op));
+            .unwrap_or_else(|| choose_batch(timer, &mut rng, prepare, op, resolution));
         let warmups = (self.measurements / 10).max(1000);
         let mut warmup = Vec::with_capacity(warmups);
-        measure(timer, &mut rng, warmups, batch, prepare, op, &mut warmup);
-        let mut measured = Vec::with_capacity(self.measurements);
-        measure(
+        let mut run = Run {
             timer,
-            &mut rng,
-            self.measurements,
+            rng: &mut rng,
             batch,
-            prepare,
-            op,
-            &mut measured,
-        );
+            spins,
+        };
+        run.measure(warmups, prepare, op, &mut warmup);
+        let mut measured = Vec::with_capacity(self.measurements);
+        run.measure(self.measurements, prepare, op, &mut measured);
         let warmup: Vec<f64> = warmup.into_iter().map(|(_, x)| x).collect();
+        let mut sorted = warmup.clone();
+        sorted.sort_by(f64::total_cmp);
+        let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
         Report {
             name: self.name.clone(),
             clock,
             batch,
+            step: resolution.step,
+            readings_per_step: resolution.readings,
+            steps: median * batch as f64 / resolution.step,
             analysis: analyze(&warmup, &measured),
         }
+    }
+}
+
+/// How a clock steps.
+#[derive(Clone, Copy, Debug)]
+struct Resolution {
+    /// The median of the nonzero differences of consecutive readings, in the unit of the clock.
+    step: f64,
+    /// The readings per change of the reading, on average: about 1 for a clock that every
+    /// reading sees move, such as rdtsc, and 4 to 5 for Apple's 24 MHz counter on an M4.
+    readings: f64,
+}
+
+impl Resolution {
+    fn of(timer: &mut impl Timer) -> Self {
+        let mut steps = Vec::with_capacity(256);
+        let mut reads = 0usize;
+        let mut last = timer.now();
+        for _ in 0..100_000 {
+            let now = timer.now();
+            reads += 1;
+            if now != last {
+                steps.push(now.wrapping_sub(last));
+                last = now;
+                if steps.len() == steps.capacity() {
+                    break;
+                }
+            }
+        }
+        let changes = steps.len().max(1);
+        steps.sort_unstable();
+        Self {
+            step: steps.get(steps.len() / 2).copied().unwrap_or(1).max(1) as f64,
+            readings: reads as f64 / changes as f64,
+        }
+    }
+
+    /// Whether two readings in a row see the clock unchanged, on average: a clock that rounds
+    /// every measurement to its steps.
+    fn coarse(self) -> bool {
+        self.readings >= 2.0
+    }
+}
+
+/// The rounds of [`Timer::spin`] that last about one step of the clock, at least 1, from the
+/// fastest of several tries.
+fn spins_per_step(timer: &mut impl Timer, step: f64) -> u64 {
+    let mut least = |rounds: u64| {
+        (0..5)
+            .map(|_| {
+                let start = timer.now();
+                timer.spin(rounds);
+                timer.now().wrapping_sub(start) as f64
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    least(1 << 10);
+    let mut rounds = 1u64 << 6;
+    loop {
+        let elapsed = least(rounds);
+        if elapsed >= 100.0 * step || rounds >= 1 << 40 {
+            let per_step = rounds as f64 * step / elapsed.max(f64::MIN_POSITIVE);
+            return (per_step.round() as u64).max(1);
+        }
+        rounds *= 2;
     }
 }
 
@@ -651,29 +743,14 @@ fn choose_batch<I>(
     rng: &mut Rng,
     prepare: &mut impl FnMut(Class, &mut Rng) -> I,
     op: &mut impl FnMut(&mut I),
+    resolution: Resolution,
 ) -> usize {
-    // the step of the clock: the median of the nonzero differences of consecutive readings
-    let mut steps = Vec::with_capacity(256);
-    let mut reads = 0usize;
-    let mut last = timer.now();
-    for _ in 0..100_000 {
-        let now = timer.now();
-        reads += 1;
-        if now != last {
-            steps.push(now.wrapping_sub(last));
-            last = now;
-            if steps.len() == steps.capacity() {
-                break;
-            }
-        }
-    }
-    steps.sort_unstable();
-    let step = steps.get(steps.len() / 2).copied().unwrap_or(1).max(1) as f64;
+    let step = resolution.step;
     // A clock that two readings in a row see unchanged, on average, rounds every measurement to
     // its steps (Apple's 24 MHz counter): a longer measurement makes one step a smaller part of
     // it. A clock that every reading sees move (rdtsc) keeps the shorter measurement, which a
     // larger batch made flag on an x86-64 runner.
-    let steps_per_measurement = if reads >= 2 * steps.len().max(1) {
+    let steps_per_measurement = if resolution.coarse() {
         STEPS_PER_MEASUREMENT_COARSE
     } else {
         STEPS_PER_MEASUREMENT
@@ -711,49 +788,75 @@ fn choose_batch<I>(
     }
 }
 
-/// Takes `count` measurements in blocks, each `(class, time per call)`. Each call of a
-/// measurement gets its own input of the measurement's class.
-fn measure<I>(
-    timer: &mut impl Timer,
-    rng: &mut Rng,
-    count: usize,
+/// What the measurements of a test share: the clock, the random numbers, the batch and the rounds
+/// of a spin that last a step of the clock.
+struct Run<'a, T> {
+    timer: &'a mut T,
+    rng: &'a mut Rng,
     batch: usize,
-    prepare: &mut impl FnMut(Class, &mut Rng) -> I,
-    op: &mut impl FnMut(&mut I),
-    out: &mut Vec<(Class, f64)>,
-) {
-    let per_block = (BLOCK_INPUTS / batch).clamp(1, BLOCK);
-    let mut classes = Vec::with_capacity(per_block + 1);
-    let mut inputs: Vec<I> = Vec::with_capacity((per_block + 1) * batch);
-    let mut done = 0;
-    while done < count {
-        let k = per_block.min(count - done);
-        // the first batch of the block opens it, untimed
-        classes.clear();
-        classes.extend((0..=k).map(|_| rng.class()));
-        // the inputs of the opening batch are prepared last, so that what their preparation leaves
-        // behind (caches, predictors) belongs to a class that is not measured
-        inputs.clear();
-        for &class in classes[1..].iter().chain(&classes[..1]) {
-            for _ in 0..batch {
-                inputs.push(prepare(class, rng));
+    spins: u64,
+}
+
+impl<T: Timer> Run<'_, T> {
+    /// Takes `count` measurements in blocks, each `(class, time per call)`. Each call of a
+    /// measurement gets its own input of the measurement's class.
+    fn measure<I>(
+        &mut self,
+        count: usize,
+        prepare: &mut impl FnMut(Class, &mut Rng) -> I,
+        op: &mut impl FnMut(&mut I),
+        out: &mut Vec<(Class, f64)>,
+    ) {
+        let batch = self.batch;
+        let per_block = (BLOCK_INPUTS / batch).clamp(1, BLOCK);
+        let mut classes = Vec::with_capacity(per_block + 1);
+        let mut inputs: Vec<I> = Vec::with_capacity((per_block + 1) * batch);
+        let mut done = 0;
+        while done < count {
+            let k = per_block.min(count - done);
+            // the first batch of the block opens it, untimed
+            classes.clear();
+            classes.extend((0..=k).map(|_| self.rng.class()));
+            // the inputs of the opening batch are prepared last, so that what their preparation
+            // leaves behind (caches, predictors) belongs to a class that is not measured
+            inputs.clear();
+            for &class in classes[1..].iter().chain(&classes[..1]) {
+                for _ in 0..batch {
+                    inputs.push(prepare(class, self.rng));
+                }
             }
-        }
-        let (timed, opening) = inputs.split_at_mut(k * batch);
-        for input in opening {
-            op(black_box(input));
-        }
-        for (&class, chunk) in classes[1..].iter().zip(timed.chunks_exact_mut(batch)) {
-            let start = timer.now();
-            for input in chunk {
+            let (timed, opening) = inputs.split_at_mut(k * batch);
+            for input in opening {
                 op(black_box(input));
             }
-            let end = timer.now();
-            out.push((class, end.wrapping_sub(start) as f64 / batch as f64));
+            for (&class, chunk) in classes[1..].iter().zip(timed.chunks_exact_mut(batch)) {
+                self.random_phase();
+                let start = self.timer.now();
+                for input in chunk {
+                    op(black_box(input));
+                }
+                let end = self.timer.now();
+                out.push((class, end.wrapping_sub(start) as f64 / batch as f64));
+            }
+            done += k;
         }
-        done += k;
+        black_box(&mut inputs);
     }
-    black_box(&mut inputs);
+
+    /// Waits for the clock to step, then a random part of a step, so that a measurement starts at
+    /// a point of a step that nothing before it decides, its class included: a clock rounds a
+    /// measurement to whole steps, and one that starts at a point that depends on the class gets
+    /// rounded differently for each class (module docs).
+    fn random_phase(&mut self) {
+        let edge = self.timer.now();
+        for _ in 0..1_000_000 {
+            if self.timer.now() != edge {
+                break;
+            }
+        }
+        let rounds = self.rng.below(self.spins);
+        self.timer.spin(rounds);
+    }
 }
 
 /// The order of a statistic.
@@ -970,6 +1073,14 @@ pub struct Report {
     pub clock: Clock,
     /// The calls per measurement.
     pub batch: usize,
+    /// The step of the clock, in its unit: the median of the nonzero differences of consecutive
+    /// readings, such as 1 for rdtsc and about 42 for Apple's counter.
+    pub step: f64,
+    /// How many readings saw each value of the clock, on average. From 2 on, the clock counts as
+    /// coarse, and a measurement chosen by default lasts about 600 of its steps, not 50.
+    pub readings_per_step: f64,
+    /// The steps of the clock that a measurement of the warm-up lasted, the median.
+    pub steps: f64,
     /// The statistics, in the unit of the clock per call.
     pub analysis: Analysis,
 }
@@ -982,15 +1093,17 @@ impl Report {
 }
 
 impl fmt::Display for Report {
-    /// One line: the verdict and the statistic that decides it, the measurements, the means per
-    /// call, their difference with its 95 % interval, and the detectable difference.
+    /// One line: the verdict and the statistic that decides it, the measurements and the steps of
+    /// the clock that one lasted, the means per call, their difference with its 95 % interval, and
+    /// the detectable difference.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let a = &self.analysis;
         let unit = self.clock.unit();
         write!(
             f,
-            "{}: {}, largest |t| {:.2} ({}), {} + {} measurements of {} call{}, fixed {} and \
-             random {} {unit} per call, difference {} (95 %: {} to {}), detectable {} {unit}",
+            "{}: {}, largest |t| {:.2} ({}), {} + {} measurements of {} call{} (a median of {} \
+             steps of {} {unit}, {} readings a step), fixed {} and random {} {unit} per call, \
+             difference {} (95 %: {} to {}), detectable {} {unit}",
             self.name,
             if self.leak() { "LEAK" } else { "no leak found" },
             a.largest.t.abs(),
@@ -999,6 +1112,9 @@ impl fmt::Display for Report {
             a.samples[1],
             self.batch,
             if self.batch == 1 { "" } else { "s" },
+            Value(self.steps),
+            Value(self.step),
+            Value(self.readings_per_step),
             Value(a.mean[0]),
             Value(a.mean[1]),
             Value(a.difference),
@@ -1048,6 +1164,10 @@ mod tests {
             self.time.set(self.time.get() + self.read);
             self.time.get() / self.step * self.step
         }
+
+        fn spin(&mut self, rounds: u64) {
+            self.time.set(self.time.get() + rounds);
+        }
     }
 
     /// The steps of the clock that a measurement of the chosen batch lasts, for a call of 2 units.
@@ -1058,11 +1178,13 @@ mod tests {
             read,
             step,
         };
+        let resolution = Resolution::of(&mut timer);
         let batch = choose_batch(
             &mut timer,
             &mut Rng::new(1),
             &mut |_, _| (),
             &mut |_: &mut ()| time.set(time.get() + 2),
+            resolution,
         );
         (batch * 2) as f64 / read.max(step) as f64
     }
@@ -1075,5 +1197,45 @@ mod tests {
         // A clock that moves once in about eight readings, as Apple's 24 MHz counter.
         let coarse = steps(5, 42);
         assert!((550.0..=650.0).contains(&coarse), "{coarse}");
+    }
+
+    /// A control on a clock of steps of 42 units, on a machine whose times repeat exactly and
+    /// which resumes at a step of the clock before each block, so that what comes before a
+    /// measurement decides where in a step it starts, as on a quiet virtual machine whose start
+    /// phase does not wander. A batch of more than 4096 calls makes every block time one
+    /// measurement, right after the preparation of its inputs, which takes 3 units an input longer
+    /// for the fixed class, as a read at a place that depends on the class may. The timed calls
+    /// take the same time in both classes, so no leak. Without the random start of each
+    /// measurement, the clock rounds the measurements of the two classes differently, and the test
+    /// reports a leak.
+    #[test]
+    fn a_class_that_takes_longer_to_prepare_is_no_leak() {
+        const BATCH: u64 = 4097;
+        let time = Cell::new(0);
+        let prepared = Cell::new(0u64);
+        let mut timer = Fake {
+            time: &time,
+            read: 1,
+            step: 42,
+        };
+        let report = Test::new("control")
+            .measurements(4000)
+            .batch(BATCH as usize)
+            .run_with(
+                Clock::Counter,
+                &mut timer,
+                &mut |class, _| {
+                    // a block prepares two batches: the timed one and the opening one
+                    if prepared.get() % (2 * BATCH) == 0 {
+                        time.set((time.get() / 42 + 1) * 42);
+                    }
+                    prepared.set(prepared.get() + 1);
+                    time.set(time.get() + if class == Class::Fixed { 4 } else { 1 });
+                },
+                &mut |_: &mut ()| time.set(time.get() + 3),
+            );
+        assert!(!report.leak(), "{report}");
+        // The measurements still take the time of the calls.
+        assert!((report.analysis.mean[0] - 3.0).abs() < 0.01, "{report}");
     }
 }

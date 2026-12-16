@@ -15,7 +15,9 @@ flag.
 cargo run --release --features timing --example timing_selftest
 ```
 
-CI runs it on every push on x86-64 Linux, arm64 Linux and macOS, with both back ends of `ct`.
+CI runs it on every push on x86-64 Linux, arm64 Linux, macOS and x86-64 Windows, with both back
+ends of `ct`: 100,000 measurements a test, and 25,000 on macOS, where the coarse clock makes a
+measurement last twelve times as long (False alarms, below).
 
 ## Results on an Apple M4 and an AMD EPYC
 
@@ -89,6 +91,21 @@ Seen on GitHub's runners so far:
   0.2.0 the batch makes a measurement last about 600 steps of a clock whose readings repeat, as
   this one. A clock that every reading sees move keeps 50: on an x86-64 runner with an Intel Xeon
   6975P-C, 16,384 calls made a control flag (|t| 10.13) where the shorter batch passed.
+- **A start that depends on the class, a possible cause.** Both effects of one step above, on
+  arm64 Linux at the first position of a block and on macOS with batches of more than 4,096
+  calls, where every block times one measurement, come right after the inputs of a block are
+  prepared. Preparing an input reads it from a place in a pair that depends on its class, so the
+  preparation may take a little longer for one class and move the point of a step at which the
+  measurement starts. A clock rounds each measurement to whole steps, and on a machine whose
+  times repeat that point does not wander by itself, so the two classes get rounded differently.
+  A simulation of that in the unit tests (a clock of 42 units, a batch of 4,097 calls, a
+  preparation 3 units an input longer for the fixed class) gives a control |t| 4,135. Since 0.2.3
+  each measurement waits for the clock to step and then spins a random part of a step, drawn the
+  same way for both classes, and the simulated control passes. Whether this was the cause on
+  GitHub's runners is not known, so the batch of about 600 steps for clocks whose readings repeat
+  stays. Each line of a report now gives the steps that a measurement lasted, the median, and
+  how many readings saw each value of the clock, so that CI's logs show how each runner's clock
+  was classed.
 
 Seen on the AMD EPYC (Zen 3) virtual machine of the measurements above, shared with other
 programs: on 10 and 11 December voleith ran a copy of this module's loop of measurements there,

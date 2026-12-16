@@ -154,19 +154,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # Apple's counter steps at 24 MHz, so a measurement there lasts about 600 steps, twelve
+      # times the 50 of a clock that every reading sees move, and 100,000 measurements a test
+      # took 28 minutes on macOS. 25,000 still find every planted leak far beyond the threshold
+      # (at 100,000 the least was |t| 339).
+      MEASUREMENTS: ${{ matrix.os == 'macos-latest' && '25000' || '100000' }}
     steps:
       - uses: actions/checkout@v7
       # Which processor ran the self-test: GitHub's runners differ, some in how they divide.
       - run: grep -m1 'model name' /proc/cpuinfo || sysctl -n machdep.cpu.brand_string || true
+        shell: bash
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
-      # Shared runners are noisy, which hides small leaks but cannot make a constant-time
-      # primitive fail, since both classes of a test share the noise.
-      - run: cargo run --locked --release --features timing --example timing_selftest
-      - run: cargo run --locked --release --features timing --example timing_selftest
+      # Each line gives the steps of the clock that a measurement lasted and the readings per
+      # step, which show how the runner's clock was classed. Shared runners are noisy: noise that
+      # does not depend on the class hides small leaks, and a test whose verdict is unexpected
+      # runs again in a new process before the self-test fails (docs/timing.md).
+      - run: >-
+          cargo run --locked --release --features timing --example timing_selftest --
+          --measurements ${{ env.MEASUREMENTS }}
+      - run: >-
+          cargo run --locked --release --features timing --example timing_selftest --
+          --measurements ${{ env.MEASUREMENTS }}
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
 

@@ -6,8 +6,30 @@ of the maintainer's local time zone.
 
 ## [Unreleased]
 
+### Added
+
+- `timing::Report::step`, `readings_per_step` and `steps`: the step of the clock, how many readings
+  saw each value of it, and the steps that a measurement of the warm-up lasted, the median. Each
+  line of a report gives them, so that a log shows whether the clock counted as coarse, as CI's
+  logs of the self-test now do on every runner.
+
 ### Changed
 
+- `timing` starts each measurement at a random point of a step of the clock: it waits for the
+  clock to step, then spins for a random part of a step, drawn the same way for both classes. A
+  clock rounds a measurement to whole steps, and a measurement that starts at a point of a step
+  that depends on its class, as after a preparation that takes longer for one class, gets
+  rounded differently for each class. A new unit test simulates that on a machine whose times
+  repeat, with a batch of 4,097 calls on a clock of 42 units: its control reports |t| 4,135
+  without the random start and passes with it. The effects of one step at the start of a
+  measurement that GitHub's runners showed (docs/timing.md) came right after such a preparation,
+  but whether this was their cause is not known, so the batch of about 600 steps of a coarse clock
+  stays. The cost is up to two steps of the clock a measurement, outside the timed window.
+- CI runs the timing self-test on Windows too, and on macOS with 25,000 measurements a test, where
+  100,000 took 28 minutes because Apple's coarse counter makes a measurement last about 600 steps.
+  Every planted leak still lies far beyond the threshold there (|t| 339 at least at 100,000). A
+  comment in the workflow that said noise cannot make a constant-time primitive fail, which the
+  docs withdrew in 0.1.9, is gone.
 - `wipe` writes with `memset` and then hands the address of the bytes to an empty block of inline
   assembly, which the compiler must take as reading them, where it made volatile writes of eight
   bytes, so that a wipe of 4 KB to 164 KB is two to five times faster (issue #1). Everything that

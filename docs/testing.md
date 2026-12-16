@@ -566,9 +566,9 @@ Not tested: a real RISC-V processor with Zkt. None was at hand.
 
 ## Timing tests (`timing`)
 
-The self-test (`examples/timing_selftest.rs`) runs on x86-64 Linux, arm64 Linux and macOS with
-both back ends of `ct`. Clean primitives must show no leak, functions with a planted leak must
-show one, and a control that gives both classes the same input must show none. See
+The self-test (`examples/timing_selftest.rs`) runs on x86-64 Linux, arm64 Linux, macOS and x86-64
+Windows with both back ends of `ct`. Clean primitives must show no leak, functions with a planted
+leak must show one, and a control that gives both classes the same input must show none. See
 [timing.md](timing.md) for the measurements and the false alarms seen so far.
 
 Not tested: timing on a microcontroller. That needs the cycle counter of a Cortex-M's DWT, and
