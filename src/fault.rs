@@ -34,22 +34,67 @@
 //! the bytes, as [`ct::Mask::eq_slices`](crate::ct::Mask::eq_slices) does, and its operands are
 //! only as safe from faults as the code that computed them.
 //!
-//! The simulation of the compiled code (`leakage`, `tests/leakage.rs`), on the Cortex-M0, M3, M4
-//! and M33 and on RV32, injects every single fault of its models into each function: skips of one
-//! to three instructions in a row, a flip of each bit of each register, load and store of each
-//! instruction, its results reset to zero and set to all ones, and a flip of each bit of each
-//! instruction as it is fetched, about 28,000 faults in a comparison of unequal 16-byte strings.
-//! No fault on data makes [`eq_slices`] or [`Verdict::and`] pass, or makes the output of
-//! [`release`] depend on the secret, on any of them, while the plain comparison of
-//! [`ct`](crate::ct) passes under 328 of its 7,688 on the Cortex-M0. A flipped bit of an
-//! instruction can turn it into a branch, which skips any part of a function, or into a store
-//! that rewrites an input, and compiled code cannot rule that out: on Thumb-2 one or two of the
-//! 28,020 such faults make [`eq_slices`] pass, and docs/testing.md lists each. Faults in the
-//! caller's moves of the arguments can make the comparison pass too, by making both lengths zero
-//! or both pointers equal, which is the limit above.
+//! The simulation (`leakage`, `tests/leakage.rs`), on the Cortex-M0, M3, M4 and M33 and on RV32,
+//! plain and for the Hazard3, injects every single fault of its models into each function: skips
+//! of one to three instructions in a row, a flip of each bit of each register, load and store of
+//! each instruction, its results reset to zero and set to all ones, its condition taken the other
+//! way, and a flip of each bit of each instruction as it is fetched, 18,000 to 24,000 faults in a
+//! comparison of unequal 16-byte strings. No fault of any model makes [`eq_slices`] or
+//! [`Verdict::and`] pass, or makes the output of [`release`] depend on the secret, on any of the
+//! six, while the plain comparison of [`ct`](crate::ct) passes under 329 of its 7,695 on the
+//! Cortex-M0. A flipped bit of an instruction can turn it into a branch, which skips any part of a
+//! function, into a store that rewrites an input, or into two instructions that write two
+//! registers, and compiled code cannot rule that out: up to 0.2.2 one or two such faults made
+//! [`eq_slices`] pass on Thumb-2. So on 32-bit Arm and RV32 the comparison is assembly, and on
+//! 32-bit Arm the combination too, written so that none does. The compiled code of the
+//! combination on RV32 and of [`release`] passes the same campaigns in the builds simulated, which
+//! another compiler may change. A flipped bit that turns an instruction into a load through the
+//! register of a byte of the secret can still make whether the run crashes depend on that byte:
+//! 55 such faults in [`release`] on the Cortex-M0, none on the other five. Faults in the caller's
+//! moves of the arguments can make the comparison pass too, by making both lengths zero or both
+//! pointers equal, which is the limit above. On other architectures the code is compiled and no
+//! simulation checks it.
 
 use crate::barrier;
-use crate::ct::Mask;
+
+#[cfg(all(
+    target_arch = "arm",
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+))]
+mod arm;
+#[cfg(all(
+    target_arch = "riscv32",
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+))]
+mod riscv;
+
+/// Items of the compiled versions of [`eq_slices`] and [`Verdict::and`], where they are not
+/// assembly: 32-bit Arm runs both in assembly (`fault/arm.rs`) and RV32 the comparison
+/// (`fault/riscv.rs`), outside Miri, MemorySanitizer and the portable build.
+macro_rules! compiled {
+    ($($item:item)*) => {$(
+        #[cfg(not(all(
+            target_arch = "arm",
+            not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+        )))]
+        $item
+    )*};
+}
+
+/// Items of the compiled version of [`eq_slices`] alone, where it is not assembly.
+macro_rules! compiled_comparison {
+    ($($item:item)*) => {$(
+        #[cfg(not(all(
+            any(target_arch = "arm", target_arch = "riscv32"),
+            not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+        )))]
+        $item
+    )*};
+}
+
+compiled! {
+    use crate::ct::Mask;
+}
 
 /// The outcome of a check that a single fault should not turn into a pass.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,37 +138,55 @@ const PASSED: [u32; 4] = [
 /// (`tests::failures_stay_far_from_the_pass_code`).
 const FAILED: [u32; 4] = [0xf0f0_3c3c, 0x0ff0_c3c3, 0x33cc_5aa5, 0xcc33_5aa5];
 
-/// The part of check `i`.
-#[inline(always)]
-fn part(i: usize, passed: Mask) -> u32 {
-    barrier::opaque_u32(passed.select(PASSED[i], PASSED[i] ^ FAILED[i]))
+compiled! {
+    /// The part of check `i`.
+    #[inline(always)]
+    fn part(i: usize, passed: Mask) -> u32 {
+        barrier::opaque_u32(passed.select(PASSED[i], PASSED[i] ^ FAILED[i]))
+    }
+
+    /// What the second comparison of a code with the pass code adds to both: the second
+    /// comparison is of `code ^ OTHER` with `PASS ^ OTHER`, a computation of its own.
+    const OTHER: u32 = 0x5f37_59df;
+
+    /// Two copies of a code in registers of their own, the first through a barrier and the second
+    /// loaded from memory, so that a fault on the register of one reaches one comparison only.
+    #[inline(always)]
+    fn copies(code: u32) -> (u32, u32) {
+        let first = barrier::opaque_u32(code);
+        // SAFETY: a read of a local variable.
+        let second = barrier::opaque_u32(unsafe { core::ptr::read_volatile(&code) });
+        (first, second)
+    }
+
+    /// The two comparisons of a code with the pass code, made apart.
+    #[inline(always)]
+    fn comparisons(code: u32) -> (Mask, Mask) {
+        let (first, second) = copies(code);
+        (
+            Mask::eq(first, barrier::opaque_u32(Verdict::PASS)),
+            Mask::eq(
+                barrier::opaque_u32(second ^ OTHER),
+                barrier::opaque_u32(Verdict::PASS ^ OTHER),
+            ),
+        )
+    }
 }
 
-/// What the second comparison of a code with the pass code adds to both: the second comparison
-/// is of `code ^ OTHER` with `PASS ^ OTHER`, a computation of its own.
-const OTHER: u32 = 0x5f37_59df;
-
-/// Two copies of a code in registers of their own, the first through a barrier and the second
-/// loaded from memory, so that a fault on the register of one reaches one comparison only.
+/// A copy of a code stored to memory and loaded back, into a register of its own. The place holds
+/// the code of a failure just before the code: a store of the code that a flipped bit turns into a
+/// load then loads that failure into the register of the code, and not what the place held
+/// before, such as the code of a verdict that passed, which an earlier copy left there.
 #[inline(always)]
-fn copies(code: u32) -> (u32, u32) {
-    let first = barrier::opaque_u32(code);
-    // SAFETY: a read of a local variable.
-    let second = barrier::opaque_u32(unsafe { core::ptr::read_volatile(&code) });
-    (first, second)
-}
-
-/// The two comparisons of a code with the pass code, made apart.
-#[inline(always)]
-fn comparisons(code: u32) -> (Mask, Mask) {
-    let (first, second) = copies(code);
-    (
-        Mask::eq(first, barrier::opaque_u32(Verdict::PASS)),
-        Mask::eq(
-            barrier::opaque_u32(second ^ OTHER),
-            barrier::opaque_u32(Verdict::PASS ^ OTHER),
-        ),
-    )
+fn spilled(code: u32) -> u32 {
+    let mut place = 0u32;
+    // SAFETY: writes and a read of a local variable.
+    let copy = unsafe {
+        core::ptr::write_volatile(&mut place, !Verdict::PASS);
+        core::ptr::write_volatile(&mut place, code);
+        core::ptr::read_volatile(&place)
+    };
+    barrier::opaque_u32(copy)
 }
 
 impl Verdict {
@@ -145,7 +208,33 @@ impl Verdict {
     /// assert!(!fault::eq_slices(&tag, &[8u8; 16]).and(both).passed());
     /// ```
     #[must_use]
+    #[cfg_attr(
+        all(
+            target_arch = "arm",
+            not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+        ),
+        inline(never)
+    )]
     pub fn and(self, other: Verdict) -> Verdict {
+        #[cfg(all(
+            target_arch = "arm",
+            not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+        ))]
+        return Verdict(arm::and(self.0, other.0));
+        #[cfg(not(all(
+            target_arch = "arm",
+            not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+        )))]
+        self.and_compiled(other)
+    }
+
+    /// [`Verdict::and`] in Rust, where it is not assembly.
+    #[cfg(not(all(
+        target_arch = "arm",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    )))]
+    #[inline(always)]
+    fn and_compiled(self, other: Verdict) -> Verdict {
         let (a1, a2) = comparisons(self.0);
         let (b1, b2) = comparisons(other.0);
         let code = part(0, a1) ^ part(1, a2) ^ part(2, b1) ^ part(3, b2);
@@ -174,10 +263,12 @@ fn pass_mask(code: u32, salt: u32) -> u32 {
 /// data only after the check of its tag.
 ///
 /// Every byte goes through four masks, all ones only for the pass code, each from a comparison of
-/// its own copy of the code. A single fault in this function can spoil one mask, drop the AND
-/// with one and overwrite the register of another, as an instruction turned into another one by
-/// a flipped bit can, or skip up to three instructions in a row, three ANDs, and a mask is left
-/// that clears the byte: nothing of the secret reaches `out` when the verdict failed. The bytes of
+/// its own copy of the code, made again for every byte, so that a fault that skips their making
+/// finds no mask of an earlier byte to use. A single fault in this function can spoil one mask,
+/// drop the AND with one and overwrite the register of another, as an instruction turned into
+/// another one by a flipped bit can, or skip up to three instructions in a row, three ANDs, and a
+/// mask is left that clears the byte: nothing of the secret reaches `out` when the verdict failed.
+/// The bytes of
 /// the secret pass one at a time through a register, as they must to be copied, and the
 /// simulation (`tests/leakage.rs`) checks that no single fault of its models makes `out` depend on
 /// the secret when the verdict failed. What it does not do: guard the pointers. A fault in the
@@ -204,19 +295,16 @@ pub fn release(verdict: Verdict, secret: &[u8], out: &mut [u8]) {
         out.len(),
         "fault::release: the secret and the output differ in length"
     );
-    let (first, second) = copies(verdict.0);
-    // SAFETY: reads of a local variable.
-    let (third, fourth) = unsafe {
-        (
-            barrier::opaque_u32(core::ptr::read_volatile(&verdict.0)),
-            barrier::opaque_u32(core::ptr::read_volatile(&verdict.0)),
-        )
-    };
-    let m1 = pass_mask(first, 0x3c96_5a0f);
-    let m2 = pass_mask(second, 0xa50f_c369);
-    let m3 = pass_mask(third, 0x0ff0_96c3);
-    let m4 = pass_mask(fourth, 0x6c3a_e55a);
+    let first = barrier::opaque_u32(verdict.0);
+    let (second, third, fourth) = (spilled(verdict.0), spilled(verdict.0), spilled(verdict.0));
+    // The masks are made again for every byte, from the copies: a fault that skips their making,
+    // as an instruction turned into a branch by a flipped bit can, finds no mask of an earlier byte
+    // in a register, and a branch past the copies leaves registers that hold no pass code.
     for (o, &s) in out.iter_mut().zip(secret) {
+        let m1 = pass_mask(first, 0x3c96_5a0f);
+        let m2 = pass_mask(second, 0xa50f_c369);
+        let m3 = pass_mask(third, 0x0ff0_96c3);
+        let m4 = pass_mask(fourth, 0x6c3a_e55a);
         let x = barrier::opaque_u32(u32::from(s) & m1);
         let x = barrier::opaque_u32(x & m2);
         let x = barrier::opaque_u32(x & m3);
@@ -224,29 +312,64 @@ pub fn release(verdict: Verdict, secret: &[u8], out: &mut [u8]) {
     }
 }
 
-/// A copy of a word that the compiler can tie neither to the word nor to another copy: it goes
-/// through a barrier whose input differs for each `salt`, and the compiler merges two barriers
-/// only when their inputs are the same.
-#[inline(always)]
-fn copy(x: usize, salt: usize) -> usize {
-    barrier::opaque(x ^ salt) ^ salt
-}
+compiled_comparison! {
+    /// A copy of a word that the compiler can tie neither to the word nor to another copy: it goes
+    /// through a barrier whose input differs for each `salt`, and the compiler merges two barriers
+    /// only when their inputs are the same.
+    #[inline(always)]
+    fn copy(x: usize, salt: usize) -> usize {
+        barrier::opaque(x ^ salt) ^ salt
+    }
 
-/// The salts of the copies of the operands of [`eq_slices`], one for each copy.
-const SALTS: [usize; 8] = [
-    0x5a5a_c3c3,
-    0xa5a5_3c3c,
-    0x0ff0_6996,
-    0xf00f_9669,
-    0x3c3c_a5a5,
-    0xc3c3_5a5a,
-    0x6996_0ff0,
-    0x9669_f00f,
-];
+    /// The salts of the copies of the operands of [`eq_slices`], one for each copy.
+    const SALTS: [usize; 8] = [
+        0x5a5a_c3c3,
+        0xa5a5_3c3c,
+        0x0ff0_6996,
+        0xf00f_9669,
+        0x3c3c_a5a5,
+        0xc3c3_5a5a,
+        0x6996_0ff0,
+        0x9669_f00f,
+    ];
+}
 
 /// Whether `a` and `b` are equal, as a [`Verdict`] that a single fault cannot turn into a pass. The
 /// lengths are public, and unequal lengths fail at once.
+///
+/// On 32-bit Arm and RV32 the comparison is assembly (module docs), elsewhere compiled code.
+#[cfg_attr(
+    all(
+        any(target_arch = "arm", target_arch = "riscv32"),
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    ),
+    inline(never)
+)]
 pub fn eq_slices(a: &[u8], b: &[u8]) -> Verdict {
+    #[cfg(all(
+        target_arch = "arm",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    ))]
+    return Verdict(arm::eq_slices(a, b));
+    #[cfg(all(
+        target_arch = "riscv32",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    ))]
+    return Verdict(riscv::eq_slices(a, b));
+    #[cfg(not(all(
+        any(target_arch = "arm", target_arch = "riscv32"),
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    )))]
+    eq_slices_compiled(a, b)
+}
+
+/// [`eq_slices`] in Rust, where it is not assembly.
+#[cfg(not(all(
+    any(target_arch = "arm", target_arch = "riscv32"),
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+)))]
+#[inline(always)]
+fn eq_slices_compiled(a: &[u8], b: &[u8]) -> Verdict {
     // The test of the lengths goes through a barrier, so that the compiler does not learn that
     // they are equal, which would let it merge them into one register below.
     if barrier::opaque(a.len() ^ b.len()) != 0 {

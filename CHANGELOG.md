@@ -44,6 +44,36 @@ of the maintainer's local time zone.
   the tests pass without the block too. Targets where the crate has no inline assembly, and builds
   for Miri or MemorySanitizer, keep the volatile writes.
 
+### Fixed
+
+- `fault::eq_slices` passed on unequal strings under one or two flips of a bit of an instruction on
+  Thumb-2 (Cortex-M3, M4 and M33), and under two on random strings for the Hazard3 build of RV32, in
+  the simulation of `leakage`. Compiled code cannot rule out an instruction that a flipped bit
+  turns into two that zero both lengths before any copy of them exists, a load turned into a store
+  over the byte where the strings differ, or a write of a difference into a pointer of the other
+  check. On 32-bit Arm and RV32 the comparison is now assembly: its first instruction on Arm copies
+  both pointers and both lengths for the second check at once, and RV32 stores them before anything
+  else, each register that a byte is loaded into holds all ones just before, the second check
+  takes its copies from memory, and the constants lie where a flipped bit of the offset of a load
+  cannot make the failure of one check cancel that of the other. No single fault of any model of
+  the simulation makes it pass now, on any of the six builds, and the campaign asserts it, with
+  three more cases: random strings, 3 bytes, and 16 bytes against their first 15.
+- `fault::Verdict::and` of a passed and a failed verdict passed under one flip of a bit of an
+  instruction on Thumb-2: a store of the second code to the stack turned into a load from the slot,
+  which still held the pass code of the first. On 32-bit Arm it is now assembly, whose first
+  instruction copies both codes to memory and whose code replaces the first verdict in its
+  register from the first part on. No single fault of any model makes it pass on the six builds.
+- `fault::release` on a failed verdict let the secret into the output under one flip of a bit of an
+  instruction on plain RV32, which turned a `lui` into a compressed branch over all four masks. The
+  masks are now made again for each byte, from the copies of the verdict, so that no fault of any
+  model makes the output depend on the secret on the six builds. Whether a run crashes can still
+  depend on a byte of the secret, under a flipped bit that turns an instruction into a load through
+  its register: 55 such faults on the Cortex-M0, where 0.2.2 had 25, and none on the other five.
+- A new test of the simulation checks that the comparison, the combination and the release run the
+  same instructions, take the same conditions and use the same addresses for any bytes, verdicts
+  and secrets, on the six builds, which covers their assembly, where the assembly checker reads only
+  compiled code of x86-64 and AArch64.
+
 ## [0.2.2] - 2026-12-16
 
 `asmcheck` reads the 16-bit `stm` of Thumb right, which it read one word off since 0.1.10, follows

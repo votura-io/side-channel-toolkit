@@ -711,20 +711,17 @@ fn report(what: &str, tallies: &std::collections::BTreeMap<&'static str, Tally>)
 }
 
 /// The model of faults that flip bits of instructions as they are fetched. Such a fault can turn an
-/// instruction into a branch, which skips any part of a function, or on Thumb-2 a 32-bit
-/// instruction into two 16-bit ones that write two registers, and compiled code cannot rule its
-/// effects out: the campaigns count them, and assert nothing of them.
+/// instruction into a branch, which skips any part of a function, into a load through the register
+/// of a byte of a secret, or on Thumb-2 and RV32 with C a 32-bit instruction into two 16-bit ones.
+/// No such fault may make a check pass or an output depend on a secret, but one may make a crash
+/// depend on a secret, which the release test counts: every byte of a secret passes through a
+/// register, where a flipped bit can turn an instruction into a load through it.
 const INSTRUCTION: &str = "flip of a bit of an instruction";
 
-/// Asserts that no fault of the models on data, every model but [`INSTRUCTION`], is bad.
-fn assert_data_faults_harmless(
-    what: &str,
-    tallies: &std::collections::BTreeMap<&'static str, Tally>,
-) {
+/// Asserts that no fault of any model is bad, the flips of bits of instructions included.
+fn assert_faults_harmless(what: &str, tallies: &std::collections::BTreeMap<&'static str, Tally>) {
     for (model, t) in tallies {
-        if *model != INSTRUCTION {
-            assert!(t.bad.is_empty(), "{what}: {model}: {:?}", t.bad);
-        }
+        assert!(t.bad.is_empty(), "{what}: {model}: {:?}", t.bad);
     }
 }
 
@@ -757,11 +754,13 @@ fn unequal(position: usize) -> [Arg; 3] {
     ]
 }
 
-/// Every single fault of every model in `fault::eq_slices` comparing unequal strings: none of the
-/// models on data makes it pass, and the flips of bits of instructions are counted. Faults in the
-/// caller's moves of the arguments can, by making both lengths zero or both pointers equal: the
-/// operands are only as safe as the code that computes them, as the docs of `fault` say, and the
-/// test counts them apart.
+/// Every single fault of every model in `fault::eq_slices` comparing unequal strings: none makes it
+/// pass, the flips of bits of instructions included. The strings differ in their first, eighth or
+/// last byte of 16, in one byte of 16 random ones, in the last of 3, or are a string and the same
+/// string without its last byte. Faults in the caller's moves of the arguments can make the
+/// comparison pass, by making both lengths zero or both pointers equal: the operands are only as
+/// safe as the code that computes them, as the docs of `fault` say, and the test counts them
+/// apart.
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
 fn no_single_fault_in_the_hardened_comparison_makes_it_pass() {
@@ -778,10 +777,52 @@ fn no_single_fault_in_the_hardened_comparison_makes_it_pass() {
         .unwrap();
     assert_eq!(equal.result, Verdict::PASS);
     let inside = range_of(&p, "5fault9eq_slices");
+    let mut random = generator(0x6571_5f73);
+    let mut a = [0u8; 16];
+    for byte in &mut a {
+        *byte = random() as u8;
+    }
+    let mut b = a;
+    b[9] ^= 0x10;
+    let mut cases = Vec::new();
     for position in [0, 7, 15] {
-        let args = unequal(position);
-        let clean = p.call("fault_eq_hardened", &args).unwrap();
-        assert_ne!(clean.result, Verdict::PASS, "unequal strings pass");
+        cases.push((
+            format!("difference at {position}"),
+            "fault_eq_hardened",
+            unequal(position).to_vec(),
+        ));
+    }
+    cases.push((
+        "random strings, difference at 9".to_string(),
+        "fault_eq_hardened",
+        vec![
+            Arg::Bytes(a.to_vec()),
+            Arg::Bytes(b.to_vec()),
+            Arg::Word(16),
+        ],
+    ));
+    cases.push((
+        "3 bytes, difference at 2".to_string(),
+        "fault_eq_hardened",
+        vec![
+            Arg::Bytes(vec![0xc3, 0x3c, 0x5a]),
+            Arg::Bytes(vec![0xc3, 0x3c, 0x5b]),
+            Arg::Word(3),
+        ],
+    ));
+    cases.push((
+        "16 bytes against their first 15".to_string(),
+        "fault_eq_lengths",
+        vec![
+            Arg::Bytes(a.to_vec()),
+            Arg::Word(16),
+            Arg::Bytes(a[..15].to_vec()),
+            Arg::Word(15),
+        ],
+    ));
+    for (case, probe, args) in &cases {
+        let clean = p.call(probe, args).unwrap();
+        assert_ne!(clean.result, Verdict::PASS, "{case}: unequal strings pass");
         p.set_step_limit(4 * clean.steps.len() + 1000);
         for (place, range) in [
             ("in the comparison", inside.clone()),
@@ -789,18 +830,15 @@ fn no_single_fault_in_the_hardened_comparison_makes_it_pass() {
         ] {
             let faults = single_faults(&clean, &range);
             let tallies = campaign(&faults, |fault| {
-                p.call_with_fault("fault_eq_hardened", &args, fault)
+                p.call_with_fault(probe, args, fault)
                     .map(|run| run.result == Verdict::PASS)
             });
             report(
-                &format!(
-                    "{:?}, fault::eq_slices, difference at {position}, {place}",
-                    p.isa()
-                ),
+                &format!("{:?}, fault::eq_slices, {case}, {place}", p.isa()),
                 &tallies,
             );
             if place == "in the comparison" {
-                assert_data_faults_harmless("fault::eq_slices", &tallies);
+                assert_faults_harmless("fault::eq_slices", &tallies);
             }
         }
     }
@@ -838,9 +876,106 @@ fn single_faults_make_the_plain_comparison_pass() {
     );
 }
 
-/// The verdicts of two comparisons combined by `Verdict::and`: every single fault of the models on
-/// data in `and` leaves a failed pair failed, whichever of the two failed, and the flips of bits
-/// of instructions are counted.
+/// What a function does, whatever the values: the address of each instruction that it runs in
+/// `range`, the condition that each took, and the address of each load and store.
+fn trace(run: &Run, range: &std::ops::Range<u32>) -> Vec<(u32, Option<bool>, Vec<u32>)> {
+    run.steps
+        .iter()
+        .filter(|s| range.contains(&s.address))
+        .map(|s| {
+            let addresses = s
+                .events
+                .iter()
+                .filter_map(|e| match *e {
+                    Event::Load { address, .. } | Event::Store { address, .. } => Some(address),
+                    _ => None,
+                })
+                .collect();
+            (s.address, s.condition, addresses)
+        })
+        .collect()
+}
+
+/// The countermeasures of `fault` take the same steps whatever the bytes and verdicts: the same
+/// instructions, the same conditions and the same addresses of loads and stores, for equal and
+/// unequal strings, random ones, passed and failed verdicts and two secrets. So they branch on no
+/// secret and use none as an address, on the assembly of 32-bit Arm and RV32 as on compiled code.
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn the_countermeasures_take_the_same_steps_whatever_the_secrets() {
+    let p = program();
+    let mut random = generator(0x7374_6570);
+    let mut bytes = || -> Vec<u8> { (0..16).map(|_| random() as u8).collect() };
+    let (x, y) = (bytes(), bytes());
+    let comparison = range_of(&p, "5fault9eq_slices");
+    let pairs = [
+        (vec![3; 16], vec![3; 16]),
+        (vec![0x5a; 16], {
+            let mut b = vec![0x5a; 16];
+            b[0] ^= 1;
+            b
+        }),
+        (vec![0x5a; 16], {
+            let mut b = vec![0x5a; 16];
+            b[15] ^= 0x80;
+            b
+        }),
+        (x.clone(), x.clone()),
+        (x.clone(), y.clone()),
+    ];
+    let traces: Vec<_> = pairs
+        .iter()
+        .map(|(a, b)| {
+            let args = [Arg::Bytes(a.clone()), Arg::Bytes(b.clone()), Arg::Word(16)];
+            trace(&p.call("fault_eq_hardened", &args).unwrap(), &comparison)
+        })
+        .collect();
+    assert!(
+        traces.iter().all(|t| *t == traces[0] && !t.is_empty()),
+        "fault::eq_slices"
+    );
+
+    let and = range_of(&p, "7Verdict3and");
+    let traces: Vec<_> = [(true, true), (true, false), (false, true), (false, false)]
+        .iter()
+        .map(|&(first, second)| {
+            let mut s = vec![0x3cu8; 64];
+            if !first {
+                s[20] ^= 0x40;
+            }
+            if !second {
+                s[50] ^= 0x02;
+            }
+            trace(&p.call("fault_and", &[Arg::Bytes(s)]).unwrap(), &and)
+        })
+        .collect();
+    assert!(
+        traces.iter().all(|t| *t == traces[0] && !t.is_empty()),
+        "Verdict::and"
+    );
+
+    let release = range_of(&p, "5fault7release");
+    let traces: Vec<_> = [(7, 0x5a), (7, 0xa5), (8, 0x5a), (8, 0xa5)]
+        .iter()
+        .map(|&(b, secret)| {
+            let args = [
+                Arg::Bytes(vec![7; 16]),
+                Arg::Bytes(vec![b; 16]),
+                Arg::Bytes(vec![secret; 16]),
+                Arg::Bytes(vec![0; 16]),
+            ];
+            trace(&p.call("fault_release", &args).unwrap(), &release)
+        })
+        .collect();
+    assert!(
+        traces.iter().all(|t| *t == traces[0] && !t.is_empty()),
+        "fault::release"
+    );
+}
+
+/// The verdicts of two comparisons combined by `Verdict::and`: every single fault of every model in
+/// `and`, the flips of bits of instructions included, leaves a failed pair failed, whichever of the
+/// two failed.
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
 fn no_single_fault_in_the_combination_of_verdicts_makes_it_pass() {
@@ -879,17 +1014,17 @@ fn no_single_fault_in_the_combination_of_verdicts_makes_it_pass() {
             ),
             &tallies,
         );
-        assert_data_faults_harmless("Verdict::and", &tallies);
+        assert_faults_harmless("Verdict::and", &tallies);
     }
 }
 
-/// `fault::release` on a failed verdict: every single fault of the models on data in it leaves the
-/// output independent of the secret, run with two secrets that differ in every bit, and the flips
-/// of bits of instructions are counted. A fault after which
-/// one run crashes and the other does not makes the crash depend on the secret: none of the
-/// faults on data may, and those on instructions are counted. An instruction turned by a flipped
-/// bit into a load through the register that holds a byte of the secret makes such a crash, and
-/// compiled code cannot rule that out: every byte of the secret passes through a register.
+/// `fault::release` on a failed verdict: every single fault of every model in it, the flips of bits
+/// of instructions included, leaves the output independent of the secret, run with two secrets
+/// that differ in every bit. A fault after which one run crashes and the other does not makes the
+/// crash depend on the secret: none of the faults on data may, and those on instructions are
+/// counted. An instruction turned by a flipped bit into a load through the register that holds a
+/// byte of the secret makes such a crash, and no code can rule that out: every byte of the secret
+/// passes through a register.
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
 fn no_single_fault_in_a_release_lets_the_secret_out() {
@@ -932,7 +1067,7 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
             faults.len()
         );
     }
-    assert_data_faults_harmless("fault::release", &tallies);
+    assert_faults_harmless("fault::release", &tallies);
     for (model, faults) in &crashes {
         assert!(
             *model == INSTRUCTION,

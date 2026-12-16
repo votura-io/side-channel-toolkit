@@ -326,21 +326,37 @@ architectures run the gadgets in Rust, which no simulation checks.
   instruction, its results reset to zero and set to all ones, its condition taken the other way
   where it has one, which sends a conditional branch the wrong way or runs an instruction of an IT
   block whose condition fails, and a flip of each bit of the instruction as it is fetched, which
-  makes it another instruction, or on Thumb-2 two 16-bit ones. A fault that the processor would
-  crash or hang on counts as such, and so does a run that meets an instruction that the interpreter
-  does not run, apart.
-- **`eq_slices`.** On unequal 16-byte strings, differing in the first, the eighth or the last byte,
-  28,609 faults inside the comparison on the Cortex-M0, 28,055 on Thumb-2, 28,370 on RV32 and 27,135
-  for the Hazard3, 35 of them a condition taken the other way. No fault on data and no condition
-  makes it return the pass code, on any of the six. Of the flips of instruction bits none does on
-  the Cortex-M0 and RV32, and one or two do on Thumb-2. One turns `eor.w r6, r3, r1`, the first
-  instruction, into two 16-bit instructions, a load into `r3` and a shift into `r1`, which makes
-  both lengths zero before the comparison copies them, a fault on the operands. On the M4 and M33
-  the other turns the load of a byte of the first loop, `ldrb r4, [r0, #1]!`, into a store of the
-  byte it loaded before, over the byte where the strings differ: here the bytes around it are equal,
-  so the strings become equal, and both checks read them so. The plain constant-time comparison of
-  `ct` passes under faults of every model but the flip of a stored bit: 329 of its 7,695 faults on
-  the Cortex-M0 for a difference in the first byte, one of its 7 conditions among them.
+  makes it another instruction, or on Thumb-2 and RV32 with C two 16-bit ones. A fault that the
+  processor would crash or hang on counts as such, and so does a run that meets an instruction that
+  the interpreter does not run, apart: its outcome is not known.
+- **`eq_slices`.** On unequal 16-byte strings, differing in the first, the eighth or the last byte
+  or in one byte of random strings, on 3 bytes differing in the last, and on 16 bytes against their
+  first 15: for each case of 16 bytes 18,296 faults inside the comparison on the Cortex-M0, 18,349
+  on Thumb-2 and 24,042 on RV32, plain and for the Hazard3, 35 of them a condition taken the other
+  way. No fault of any model, the flips of instruction bits included, makes it return the pass code,
+  on any of the six. A few of those flips meet an instruction that the interpreter does not run, 4
+  of 5,712 on the Cortex-M0, 7 to 10 of 5,760 on Thumb-2, 185 and 201 of 10,288 on RV32, and what
+  they would do is not known. The plain constant-time comparison of `ct` passes under faults of
+  every model but the flip of a stored bit: 329 of its 7,695 faults on the Cortex-M0 for a
+  difference in the first byte, one of its 7 conditions among them.
+
+  Up to 0.2.2 the comparison was compiled code, and one or two flips of instruction bits made it
+  pass on Thumb-2. One turned `eor.w r6, r3, r1`, its first instruction, into two 16-bit
+  instructions, a load into `r3` and a shift into `r1`, which made both lengths zero before the
+  comparison copied them. On the M4 and M33 the other turned the load of a byte of the first loop,
+  `ldrb r4, [r0, #1]!`, into a store of the byte it had loaded before, over the byte where the
+  strings differed: the bytes around it were equal, so the strings became equal, and both checks
+  read them so. Since 0.2.3 the comparison is assembly on 32-bit Arm and RV32 (`src/fault/arm.rs`,
+  `src/fault/riscv.rs`). On Arm its first instruction, `push {r0, r1, r2, r3}`, makes the copies of
+  both pointers and both lengths for the second check at once, and RV32 stores them before anything
+  else. Each register that a byte is loaded into holds all ones just before, and the checks compare
+  whole registers, so that a load turned into a store leaves its check a value that no byte equals.
+  The second check takes its copies from memory, so that an instruction of the first whose register
+  a flipped bit changes cannot reach it: on random strings the compiled code of the Hazard3 build
+  wrote a difference into a pointer of the second check that way. And what a failure changes in the
+  part of each check lies at places of the table of constants that differ in two bits, so that a
+  flipped bit in the offset of a load cannot make the change of one check cancel that of the
+  other, which the first version of the assembly allowed.
 
   The first hardened comparison, that of 0.1.8 to 0.1.11, withstood the skip of one instruction
   and the flip of a bit of a result, the two models of its campaign then, but 13 of these faults
@@ -354,36 +370,52 @@ architectures run the gadgets in Rust, which no simulation checks.
   the second loop, so that no value of one check is in a register while the other runs. A unit
   test checks that no XOR of some of the parts, with any checks failed, comes within 10 bits of
   the pass code, against a fault that drops a term.
-- **`Verdict::and`.** Two verdicts of comparisons of 16 bytes, one or both failed: 4,268 faults
-  inside on the Cortex-M0, 4,672 on Thumb-2, 4,122 on RV32 and 4,138 for the Hazard3, none a
-  condition since it has none, and no fault on data makes it pass. One flip of an instruction bit
-  does on Thumb-2, when the first verdict passed: it turns the store of the second code to the stack
-  into a load from the slot, which still held a pass code from the first comparison, into the
-  register of the copy.
+- **`Verdict::and`.** Two verdicts of comparisons of 16 bytes, one or both failed: 3,992 faults
+  inside on the Cortex-M0, 4,045 on Thumb-2, 4,122 on RV32 and 4,138 for the Hazard3, none a
+  condition since it has none. No fault of any model makes it pass. Up to 0.2.2 one flip of an
+  instruction bit did on Thumb-2, when the first verdict passed: it turned the store of the second
+  code to the stack into a load from the slot, which still held a pass code from the first
+  comparison, into the register of the copy. On 32-bit Arm it is assembly since 0.2.3: its first
+  instruction copies both codes to memory, each code is compared once from its register and once
+  from its copy, and the code builds up in the register of the first verdict from the first part
+  on, so that a skipped instruction cannot return that verdict as it came. On RV32 it is compiled
+  code.
 - **`release`.** On a failed verdict, each fault runs with two secrets that differ in every bit, and
-  the outputs must be the same: 23,103 faults inside on the Cortex-M0, 12,938 on Thumb-2, 12,045 on
-  RV32 and 11,949 for the Hazard3, 18 of them a condition taken the other way. No fault on data and
-  no condition makes the output depend on the secret, or makes a crash depend on it. Of the flips of
-  instruction bits, one on plain RV32 does: it turns a `lui` into a compressed branch that jumps
-  over all four masks into the copy, and 25 on the Cortex-M0 turn a move into a load through the
-  register that holds a byte of the secret, so that whether the run crashes depends on the byte. The
-  first version, with two masks made by selections, leaked under 69 faults on the Cortex-M0: the
-  compiler shared the constants of the two selections between the masks, and an AND of the copy
-  turned into another instruction could drop one mask and overwrite the register of the other. A
-  version with three masks lost to the skip of its three ANDs in a row, and the four masks now come
-  from arithmetic with a barrier at each step, which the compiler cannot turn into selections.
+  the outputs must be the same: 44,816 faults inside on the Cortex-M0, 46,335 on Thumb-2, 39,428 on
+  RV32 and 39,681 for the Hazard3, 18 of them a condition taken the other way. No fault of any model
+  makes the output depend on the secret, and no fault on data and no condition makes a crash depend
+  on it. Up to 0.2.2 one flip of an instruction bit made the output depend on it on plain RV32: it
+  turned a `lui` into a compressed branch that jumped over all four masks into the copy. Since 0.2.3
+  the masks are made again for each byte, from the copies of the code, so that a branch into the
+  copy finds the copies of a failed verdict, whose masks are zero. 55 flips on the Cortex-M0, where
+  0.2.2 had 25, turn an instruction into a load through the register that holds a byte of the
+  secret, so that whether the run crashes depends on the byte: making the masks for each byte keeps
+  the byte in a register while more instructions run. A version that loaded the byte after the masks
+  had 15 on the Cortex-M0, but let two flips leak on Thumb-2 and 15 make crashes depend on the
+  secret for the Hazard3, so it was not kept. The first version, with two masks made by selections,
+  leaked under 69 faults on the Cortex-M0: the compiler shared the constants of the two selections
+  between the masks, and an AND of the copy turned into another instruction could drop one mask and
+  overwrite the register of the other. A version with three masks lost to the skip of its three ANDs
+  in a row, and the four masks now come from arithmetic with a barrier at each step, which the
+  compiler cannot turn into selections.
 - **The code.** Unit tests check that the parts of the verdict give the pass code, that every set
   of failed checks changes it by at least 12 bits, the verdicts of equal and unequal strings, and
   `and` and `release` on every combination of verdicts.
 - **Constant time.** Memcheck reports nothing when the comparison, the combination and the release
-  run on secret bytes, and the assembly checker finds no branch or address that depends on them.
+  run on secret bytes, and the assembly checker finds no branch or address that depends on them, in
+  the compiled code of x86-64 and AArch64. In the simulation, on all six builds, each of the three
+  runs the same instructions, takes the same conditions and loads and stores at the same addresses
+  for equal and unequal strings, random ones, passed and failed verdicts and two secrets.
 
-Not covered: a fault that turns an instruction into a branch can skip any part of a function,
-and compiled code cannot rule it out: the campaigns count these faults and assert nothing of them.
-Faults on the operands before the countermeasures take them, in the caller's moves of the
-arguments, two faults in one run, the branch of the caller on the verdict, which a fault can
-skip, and real fault injection, by clock or voltage glitches or a laser, which may do things
-these models do not, and only a board says which.
+Not covered: architectures other than 32-bit Arm and RV32, where the countermeasures are compiled
+code that no simulation checks, and other compilers, whose code for the combination on RV32 and
+for `release` may let a flipped bit through where this one does not, which the campaigns in CI
+would show. A flipped bit that turns an instruction into a load through the register of a byte
+of a secret can make whether the run crashes depend on that byte. Faults on the operands before
+the countermeasures take them, in the caller's moves of the arguments, two faults in one run, the
+branch of the caller on the verdict, which a fault can skip, and real fault injection, by clock or
+voltage glitches or a laser, which may do things these models do not, and only a board says
+which.
 
 ## Shuffling (`shuffle`)
 

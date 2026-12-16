@@ -362,6 +362,20 @@ pub extern "C" fn fault_eq_hardened(a: *const u8, b: *const u8, len: usize) -> u
     fault::eq_slices(a, b).code()
 }
 
+/// The same comparison of `a_len` bytes at `a` and `b_len` bytes at `b`, lengths that may differ:
+/// the code of its verdict.
+#[unsafe(no_mangle)]
+pub extern "C" fn fault_eq_lengths(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> u32 {
+    // SAFETY: the simulation passes `a_len` readable bytes at `a` and `b_len` at `b`.
+    let (a, b) = unsafe {
+        (
+            core::slice::from_raw_parts(a, a_len),
+            core::slice::from_raw_parts(b, b_len),
+        )
+    };
+    fault::eq_slices(a, b).code()
+}
+
 /// The verdicts of two comparisons of 16 bytes, of the first two strings of `strings` and of the
 /// last two, combined: the code.
 #[unsafe(no_mangle)]
