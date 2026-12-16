@@ -4,7 +4,16 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
-## [Unreleased]
+## [0.2.3] - 2026-12-17
+
+`wipe` writes with `memset`, followed by a block of inline assembly that the compiler must take as
+reading the bytes, and a wipe of 4 KB to 164 KB is two to five times faster (issue #1). `timing`
+starts each measurement at a random point of a step of the clock, and CI runs its self-test on
+Windows too. The hardened comparison of `fault` is assembly on 32-bit Arm and RV32, and the
+combination of verdicts on 32-bit Arm, so that no single fault of the simulation, flips of the bits
+of instructions included, makes them pass or `release` leak on the six builds.
+`docs/threat-model.md` says, for each module, which attacker it assumes and what it protects and
+leaves out.
 
 ### Added
 
