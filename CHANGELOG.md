@@ -8,6 +8,9 @@ of the maintainer's local time zone.
 
 ### Added
 
+- `docs/threat-model.md`: for each module, the attacker it assumes, what it protects, what it
+  assumes of the compiler, the hardware and the operating system, what it leaves out, and the
+  evidence behind it.
 - `timing::Report::step`, `readings_per_step` and `steps`: the step of the clock, how many readings
   saw each value of it, and the steps that a measurement of the warm-up lasted, the median. Each
   line of a report gives them, so that a log shows whether the clock counted as coarse, as CI's

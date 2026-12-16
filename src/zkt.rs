@@ -11,11 +11,11 @@
 //! out of addresses, branches and divisors. Unlike Arm's DIT, Zkt is not a mode to set: the
 //! processor has it or does not.
 //!
-//! The primitives of [`ct`](crate::ct) use the portable back end on RISC-V, whose instructions
-//! are on the list: a check of the code that rustc 1.100 makes for riscv64gc and riscv32imc found
-//! only those, loads and stores at public addresses, and branches on public lengths. On a
-//! processor with Zkt, their time does not depend on their secrets, as far as the processor keeps
-//! its promise.
+//! The primitives of [`ct`](crate::ct) use instructions on the list on RISC-V, in their assembly
+//! and in the portable back end alike: a check of the code that rustc 1.100 makes for riscv64gc
+//! and riscv32imc, with either back end, found only those, loads and stores at public addresses,
+//! and branches on public lengths. On a processor with Zkt, their time does not depend on their
+//! secrets, as far as the processor keeps its promise.
 //!
 //! [`is_supported`] tells whether the processor has Zkt: at compile time where the target enables
 //! the feature `zkt`, otherwise at run time on Linux, which reports it through the system call

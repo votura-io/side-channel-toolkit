@@ -162,6 +162,8 @@ Nothing has run on a real microcontroller or RISC-V processor yet. See
 for what each check covers and its known gaps, and
 [`docs/timing.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/docs/timing.md)
 for timing measurements on an Apple M4 and an AMD EPYC.
+[`docs/threat-model.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/docs/threat-model.md)
+says, for each module, which attacker it assumes, what it protects and what it does not.
 
 `unsafe` is limited to inline assembly, volatile writes, the `memset` of `wipe`, the interfaces of
 Valgrind and MemorySanitizer, a few system calls, a move out of an array in `timing` and reads of
