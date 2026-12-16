@@ -1,15 +1,23 @@
 //! Wiping secrets from memory.
 //!
-//! [`wipe`] overwrites a byte slice with zeros by volatile writes, of eight bytes where the slice
-//! is aligned and of single bytes at its ends, followed by a compiler fence, so that the compiler
-//! neither removes the writes nor moves them after a later access. With the feature `alloc`,
-//! [`wipe_vec`] does the same to the whole allocation of a vector of plain values, spare capacity
-//! included, [`Scratch`] is a byte buffer wiped this way when it is dropped, and [`SecretVec`] is a
-//! vector of plain values that also wipes the allocation it moves out of when it grows and the
-//! values it drops when it shrinks. [`Secret`] wraps any value that `zeroize` can wipe and wipes it
-//! when it is dropped. With the feature `lock`, [`Locked`] is a byte buffer in pages of its own
-//! that the operating system keeps out of swap, on Linux out of core dumps and, if asked, out of
-//! forked children, and on Windows out of the reports of Windows Error Reporting.
+//! [`wipe`] overwrites a byte slice with zeros and hands its address to an empty block of inline
+//! assembly, which the compiler must take as reading the bytes, and a compiler fence follows, so
+//! that the compiler neither removes the writes nor moves them after a later access. The writes
+//! are those of `memset`, as wide as the platform's `memset` makes them: a wipe of 164 KB takes
+//! about 1 µs on an Apple M4 and 1.9 µs on an AMD EPYC Milan, where the volatile writes of eight
+//! bytes that the crate made up to 0.2.2 took about 5 µs and 3.7 µs (the ignored test
+//! `wipe_speed`). Where the crate has no inline assembly, on targets other than x86, x86-64,
+//! 32-bit Arm, AArch64, RISC-V, LoongArch and s390x, and in builds for Miri or MemorySanitizer, it
+//! still writes volatile, eight bytes at a time where the slice is aligned.
+//!
+//! With the feature `alloc`, [`wipe_vec`] does the same to the whole allocation of a vector of
+//! plain values, spare capacity included, [`Scratch`] is a byte buffer wiped this way when it is
+//! dropped, and [`SecretVec`] is a vector of plain values that also wipes the allocation it moves
+//! out of when it grows and the values it drops when it shrinks. [`Secret`] wraps any value that
+//! `zeroize` can wipe and wipes it when it is dropped. With the feature `lock`, [`Locked`] is a
+//! byte buffer in pages of its own that the operating system keeps out of swap, on Linux out of
+//! core dumps and, if asked, out of forked children, and on Windows out of the reports of Windows
+//! Error Reporting.
 //!
 //! [`wipe_stack`] overwrites the stack below its caller's frame, where the frames of the functions
 //! that the caller called kept their locals: copies of secrets that no type owns, such as the key
@@ -57,6 +65,8 @@ use core::{
     sync::atomic::{Ordering, compiler_fence},
 };
 
+use crate::barrier;
+
 #[cfg(feature = "alloc")]
 use alloc::{vec, vec::Vec};
 
@@ -80,27 +90,35 @@ unsafe fn wipe_raw(ptr: *mut u8, len: usize) {
     unsafe { fill_raw(ptr, len, 0) }
 }
 
-/// Writes `byte` into `len` bytes from `ptr` by volatile writes, of eight bytes where the bytes
-/// are aligned and of single bytes at their ends, followed by a compiler fence.
+/// Writes `byte` into `len` bytes from `ptr`, followed by a compiler fence (module docs). Where
+/// the crate has inline assembly, by `write_bytes`, which the compiler makes a call of `memset` or
+/// a few stores of a known small length, followed by [`barrier::written`]. Elsewhere by volatile
+/// writes, of eight bytes where the bytes are aligned and of single bytes at their ends.
 ///
 /// # Safety
 /// `ptr` is valid for writes of `len` bytes.
 unsafe fn fill_raw(ptr: *mut u8, len: usize, byte: u8) {
-    let head = ptr.align_offset(8).min(len);
-    let words = (len - head) / 8;
-    let word = u64::from_ne_bytes([byte; 8]);
-    // SAFETY: every write stays in the `len` bytes from `ptr` (the caller's promise), and the
-    // words are aligned, from `head` on.
-    unsafe {
-        for i in 0..head {
-            ptr.add(i).write_volatile(byte);
-        }
-        let middle = ptr.add(head).cast::<u64>();
-        for i in 0..words {
-            middle.add(i).write_volatile(word);
-        }
-        for i in head + 8 * words..len {
-            ptr.add(i).write_volatile(byte);
+    if barrier::KEEPS_WRITES {
+        // SAFETY: the `len` bytes from `ptr` are valid for writes (the caller's promise).
+        unsafe { ptr.write_bytes(byte, len) };
+        barrier::written(ptr);
+    } else {
+        let head = ptr.align_offset(8).min(len);
+        let words = (len - head) / 8;
+        let word = u64::from_ne_bytes([byte; 8]);
+        // SAFETY: every write stays in the `len` bytes from `ptr` (the caller's promise), and the
+        // words are aligned, from `head` on.
+        unsafe {
+            for i in 0..head {
+                ptr.add(i).write_volatile(byte);
+            }
+            let middle = ptr.add(head).cast::<u64>();
+            for i in 0..words {
+                middle.add(i).write_volatile(word);
+            }
+            for i in head + 8 * words..len {
+                ptr.add(i).write_volatile(byte);
+            }
         }
     }
     compiler_fence(Ordering::SeqCst);

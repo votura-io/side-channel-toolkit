@@ -576,6 +576,14 @@ QEMU models neither the DWT nor the register that turns it on.
 
 ## Wiping (`wipe`)
 
+- Every length from 0 to 39 at every start from 0 to 8, and buffers of 64 KB to 200 KB at starts
+  that are not aligned, must be zero after a wipe, and nothing around them may change. Since 0.2.3
+  a wipe is a `memset` followed by an empty block of inline assembly that takes its address, which
+  the compiler must take as reading the bytes. In the disassembly of release builds for AArch64 and
+  x86-64 (16 December), the `memset` of an array on the stack that nothing read again disappeared
+  without the block and stayed with it. No test here catches a compiler that drops a wipe: they all
+  pass without the block, since the allocator below reads each block it frees and the arrays of the
+  stack tests escape through `black_box`.
 - An allocator that inspects each freed block checks that `Secret`, `Scratch` and `SecretVec`
   hand their memory back as zeros with the feature `zeroize`, and untouched without it. It also
   checks that a plain `Vec` that grows leaves its old values behind, which is why `SecretVec`

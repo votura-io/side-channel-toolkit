@@ -123,6 +123,81 @@ fn wipe_clears_every_byte_and_no_other() {
     }
 }
 
+/// The same for buffers of the size that `memset` writes with its widest stores.
+#[test]
+fn wipe_clears_large_buffers() {
+    let mut buffer = vec![0xa5u8; 200_000];
+    for (start, len) in [(0, 167_936), (3, 167_936), (5, 199_990), (1, 65_537)] {
+        buffer.fill(0xa5);
+        wipe::wipe(&mut buffer[start..start + len]);
+        assert!(buffer[..start].iter().all(|&b| b == 0xa5), "{start} {len}");
+        assert!(
+            buffer[start..start + len].iter().all(|&b| b == 0),
+            "{start} {len}"
+        );
+        assert!(
+            buffer[start + len..].iter().all(|&b| b == 0xa5),
+            "{start} {len}"
+        );
+    }
+}
+
+/// Not a check: prints how long a wipe takes, against the volatile writes of eight bytes that
+/// `wipe` made up to 0.2.2, the median of 30 rounds at an unaligned start.
+/// `cargo test --release --test wipe -- --ignored --nocapture wipe_speed`
+#[test]
+#[ignore]
+fn wipe_speed() {
+    /// The fill of 0.2.2.
+    #[inline(never)]
+    fn volatile(bytes: &mut [u8]) {
+        let (ptr, len) = (bytes.as_mut_ptr(), bytes.len());
+        let head = ptr.align_offset(8).min(len);
+        let words = (len - head) / 8;
+        // SAFETY: every write stays in the slice, and the words are aligned, from `head` on.
+        unsafe {
+            for i in 0..head {
+                ptr.add(i).write_volatile(0);
+            }
+            let middle = ptr.add(head).cast::<u64>();
+            for i in 0..words {
+                middle.add(i).write_volatile(0);
+            }
+            for i in head + 8 * words..len {
+                ptr.add(i).write_volatile(0);
+            }
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+    fn median(mut ns: Vec<f64>) -> f64 {
+        ns.sort_by(f64::total_cmp);
+        ns[ns.len() / 2]
+    }
+    println!("{:>9} {:>12} {:>12}", "bytes", "0.2.2 ns", "wipe ns");
+    for len in [32, 256, 4096, 52_224, 84_992, 167_936, 1 << 20] {
+        let mut buffer = vec![0xa5u8; len + 3];
+        let reps = (4_000_000 / len).clamp(20, 100_000);
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        for round in 0..31 {
+            let start = std::time::Instant::now();
+            for _ in 0..reps {
+                volatile(std::hint::black_box(&mut buffer[3..]));
+            }
+            let a = start.elapsed().as_nanos() as f64 / reps as f64;
+            let start = std::time::Instant::now();
+            for _ in 0..reps {
+                wipe::wipe(std::hint::black_box(&mut buffer[3..]));
+            }
+            let b = start.elapsed().as_nanos() as f64 / reps as f64;
+            if round > 0 {
+                old.push(a);
+                new.push(b);
+            }
+        }
+        println!("{len:>9} {:>12.1} {:>12.1}", median(old), median(new));
+    }
+}
+
 /// A wiped vector is empty, and its allocation, spare capacity included, is zero.
 #[test]
 fn wipe_vec_clears_the_allocation() {

@@ -163,9 +163,9 @@ for what each check covers and its known gaps, and
 [`docs/timing.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/docs/timing.md)
 for timing measurements on an Apple M4 and an AMD EPYC.
 
-`unsafe` is limited to inline assembly, volatile writes, the interfaces of Valgrind and
-MemorySanitizer, a few system calls, a move out of an array in `timing` and reads of bytes below a
-known length in `fault`, each with a comment that says why it is sound.
+`unsafe` is limited to inline assembly, volatile writes, the `memset` of `wipe`, the interfaces of
+Valgrind and MemorySanitizer, a few system calls, a move out of an array in `timing` and reads of
+bytes below a known length in `fault`, each with a comment that says why it is sound.
 
 ## Status
 

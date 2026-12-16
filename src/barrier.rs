@@ -127,3 +127,62 @@ pub(crate) fn opaque(x: usize) -> usize {
 pub(crate) fn opaque_u32(x: u32) -> u32 {
     opaque(x as usize) as u32
 }
+
+/// Whether [`written`] keeps the writes before it: on the targets above, and not under Miri,
+/// which runs no assembly, or MemorySanitizer. Elsewhere `wipe` writes volatile.
+pub(crate) const KEEPS_WRITES: bool = cfg!(all(
+    not(any(miri, side_channel_toolkit_msan)),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x",
+    )
+));
+
+/// Hands `ptr` to a block that the compiler must take as reading the memory behind it, so that it
+/// makes every write to that memory before the block, and keeps it, even when nothing reads the
+/// memory afterwards, as before a free or at the end of a frame.
+#[cfg(all(
+    not(any(miri, side_channel_toolkit_msan)),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x",
+    )
+))]
+#[inline(always)]
+pub(crate) fn written(ptr: *mut u8) {
+    // SAFETY: the block holds no instruction, only a comment that names the register, and leaves
+    // the registers, memory, the stack and the flags as they were. Without `nomem` or `readonly`,
+    // the compiler must assume that it reads and writes memory, that behind `ptr` among it.
+    unsafe {
+        core::arch::asm!("/* {0} */", in(reg) ptr, options(nostack, preserves_flags));
+    }
+}
+
+/// Elsewhere nothing: there `KEEPS_WRITES` is false.
+#[cfg(not(all(
+    not(any(miri, side_channel_toolkit_msan)),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x",
+    )
+)))]
+#[inline(always)]
+pub(crate) fn written(_: *mut u8) {}

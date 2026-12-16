@@ -4,6 +4,24 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
+## [Unreleased]
+
+### Changed
+
+- `wipe` writes with `memset` and then hands the address of the bytes to an empty block of inline
+  assembly, which the compiler must take as reading them, where it made volatile writes of eight
+  bytes, so that a wipe of 4 KB to 164 KB is two to five times faster (issue #1). Everything that
+  wipes goes through it: `wipe_vec`, the drops of `Scratch`, `SecretVec` and `Locked`, what a
+  `SecretVec` leaves behind, `wipe_stack` and the paint of `stack_depth`. A wipe of 164 KB, about
+  the buffer that a MAYO_5 signature keeps in a `SecretVec`, took 4.7 to 6.1 µs on an Apple M4 and
+  3.7 to 3.8 µs on an AMD EPYC Milan, and takes 0.9 to 1.4 µs and 1.8 to 1.9 µs: the medians of 30
+  rounds of the new ignored test `wipe_speed`, in four runs on the M4 and two on the EPYC, a
+  shared virtual machine under load. Without the block, the compiler removes the `memset` of an
+  array on the stack that is not read again, in the disassembly of release builds for AArch64 and
+  x86-64 alike, and with it every store stays. No test catches a compiler that drops the wipe:
+  the tests pass without the block too. Targets where the crate has no inline assembly, and builds
+  for Miri or MemorySanitizer, keep the volatile writes.
+
 ## [0.2.2] - 2026-12-16
 
 `asmcheck` reads the 16-bit `stm` of Thumb right, which it read one word off since 0.1.10, follows
