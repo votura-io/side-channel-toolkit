@@ -217,28 +217,26 @@ No feature.
   clock or the supply or with a laser, to turn a failed check into a pass or to get a secret out.
 - **Protects.** `eq_slices` compares two byte strings in two separate loops, each with copies of
   its own, and returns a 32-bit code with 16 bits set only when both comparisons pass.
-  `Verdict::and` combines two verdicts so that a failed one stays failed. `release` copies a
-  secret only for a verdict that passed, through four masks made again for every byte. Since 0.2.3
-  the comparison is assembly on 32-bit Arm and RV32, and the combination on 32-bit Arm, written so
-  that no flipped bit of an instruction makes them pass. In the simulation on the Cortex-M0, M3, M4
-  and M33 and on RV32, plain and for the Hazard3, no single fault of any of its models makes
-  `eq_slices` or `Verdict::and` pass, or makes the output of `release` depend on the secret: a skip
-  of one to three instructions, a flipped bit of a result, a result reset to zero or set to all
-  ones, a flipped bit of a load or a store, a condition taken the other way, or a flipped bit of an
-  instruction as it is fetched. No fault on data and no condition makes whether `release` crashes
-  depend on the secret.
+  `Verdict::and` combines two verdicts so that a failed one stays failed. `release` copies a secret
+  only for a verdict that passed, through four masks made again for every byte. Since 0.2.3 the
+  comparison is assembly on 32-bit Arm and RV32, and the combination on 32-bit Arm, written so that
+  no flipped bit of an instruction makes them pass, and since 0.2.4 the release on 32-bit Arm too.
+  In the simulation on the Cortex-M0, M3, M4 and M33 and on RV32, plain and for the Hazard3, no
+  single fault of any of its models makes `eq_slices` or `Verdict::and` pass, or makes the output of
+  `release`, or whether a run of it crashes, depend on the secret: a skip of one to three
+  instructions, a flipped bit of a result, a result reset to zero or set to all ones, a flipped bit
+  of a load or a store, a condition taken the other way, or a flipped bit of an instruction as it is
+  fetched.
 - **Assumes.** One fault in a run. Operands that are right when the countermeasures take them:
   faults in the caller's moves of the arguments, which can make both lengths zero or both pointers
   equal, are outside. A caller that checks the verdict again on the path that acts on a pass, acts
   on the code itself, or lets `release` act on it. Lengths are public.
 - **Does not protect.** Two faults in one run. The caller's branch on the verdict, which one fault
-  can skip. Faults in the code that computed the operands or the verdict. A flipped bit that turns
-  an instruction into a load through the register of a byte of the secret, which makes whether
-  `release` crashes depend on that byte: 55 such faults on the Cortex-M0 in the simulation, none on
-  the other five builds. Code that another compiler makes for the combination on RV32 and for
-  `release`, which the simulation checks only as this one compiles them. Other architectures, where
-  the countermeasures are compiled code that no simulation checks. Real fault injection, which may
-  do things that these models do not, and only a board can say which.
+  can skip. Faults in the code that computed the operands or the verdict. Code that another compiler
+  makes for the combination and the release on RV32, which the simulation checks only as this one
+  compiles them. Other architectures, where the countermeasures are compiled code that no simulation
+  checks. Real fault injection, which may do things that these models do not, and only a board can
+  say which.
 
 - **Evidence.** Every single fault of every model at every instruction of a run of each function,
   on unequal strings of 16 and 3 bytes and on 16 bytes against their first 15 for `eq_slices`, on

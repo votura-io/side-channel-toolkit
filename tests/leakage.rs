@@ -710,14 +710,6 @@ fn report(what: &str, tallies: &std::collections::BTreeMap<&'static str, Tally>)
     }
 }
 
-/// The model of faults that flip bits of instructions as they are fetched. Such a fault can turn an
-/// instruction into a branch, which skips any part of a function, into a load through the register
-/// of a byte of a secret, or on Thumb-2 and RV32 with C a 32-bit instruction into two 16-bit ones.
-/// No such fault may make a check pass or an output depend on a secret, but one may make a crash
-/// depend on a secret, which the release test counts: every byte of a secret passes through a
-/// register, where a flipped bit can turn an instruction into a load through it.
-const INSTRUCTION: &str = "flip of a bit of an instruction";
-
 /// Asserts that no fault of any model is bad, the flips of bits of instructions included.
 fn assert_faults_harmless(what: &str, tallies: &std::collections::BTreeMap<&'static str, Tally>) {
     for (model, t) in tallies {
@@ -1021,10 +1013,11 @@ fn no_single_fault_in_the_combination_of_verdicts_makes_it_pass() {
 /// `fault::release` on a failed verdict: every single fault of every model in it, the flips of bits
 /// of instructions included, leaves the output independent of the secret, run with two secrets
 /// that differ in every bit. A fault after which one run crashes and the other does not makes the
-/// crash depend on the secret: none of the faults on data may, and those on instructions are
-/// counted. An instruction turned by a flipped bit into a load through the register that holds a
-/// byte of the secret makes such a crash, and no code can rule that out: every byte of the secret
-/// passes through a register.
+/// crash depend on the secret, and none may. Up to 0.2.3 an instruction that a flipped bit turned
+/// into a load or a store through the register of a byte of the secret did so on the Cortex-M0,
+/// whose loads of a word or a halfword fault at an address that is no multiple of their size: 55
+/// flips. On 32-bit Arm the release is now assembly in which the register of the byte is never
+/// that of an address (src/fault/arm.rs).
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
 fn no_single_fault_in_a_release_lets_the_secret_out() {
@@ -1068,12 +1061,10 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
         );
     }
     assert_faults_harmless("fault::release", &tallies);
-    for (model, faults) in &crashes {
-        assert!(
-            *model == INSTRUCTION,
-            "{model} in release makes a crash depend on the secret: {faults:?}"
-        );
-    }
+    assert!(
+        crashes.is_empty(),
+        "release makes a crash depend on the secret: {crashes:?}"
+    );
 }
 
 /// The random 32-bit words of the probes with three shares, `WORDS3` in embedded/leakage.

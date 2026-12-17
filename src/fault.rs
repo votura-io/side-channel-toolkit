@@ -46,14 +46,15 @@
 //! function, into a store that rewrites an input, or into two instructions that write two
 //! registers, and compiled code cannot rule that out: up to 0.2.2 one or two such faults made
 //! [`eq_slices`] pass on Thumb-2. So on 32-bit Arm and RV32 the comparison is assembly, and on
-//! 32-bit Arm the combination too, written so that none does. The compiled code of the
-//! combination on RV32 and of [`release`] passes the same campaigns in the builds simulated, which
-//! another compiler may change. A flipped bit that turns an instruction into a load through the
-//! register of a byte of the secret can still make whether the run crashes depend on that byte:
-//! 55 such faults in [`release`] on the Cortex-M0, none on the other five. Faults in the caller's
-//! moves of the arguments can make the comparison pass too, by making both lengths zero or both
-//! pointers equal, which is the limit above. On other architectures the code is compiled and no
-//! simulation checks it.
+//! 32-bit Arm the combination and the release too, written so that none does. The compiled code of
+//! the combination and the release on RV32 passes the same campaigns in the builds simulated, which
+//! another compiler may change. No fault of any model makes whether a run of [`release`] crashes
+//! depend on the secret either, on any of the six. Up to 0.2.3 an instruction that a flipped bit
+//! turned into a load or a store through the register of a byte of the secret did, 55 times on the
+//! Cortex-M0, whose loads and stores of a word or a halfword fault at an address that is no
+//! multiple of their size. Faults in the caller's moves of the arguments can make the comparison
+//! pass too, by making both lengths zero or both pointers equal, which is the limit above. On other
+//! architectures the code is compiled and no simulation checks it.
 
 use crate::barrier;
 
@@ -173,22 +174,6 @@ compiled! {
     }
 }
 
-/// A copy of a code stored to memory and loaded back, into a register of its own. The place holds
-/// the code of a failure just before the code: a store of the code that a flipped bit turns into a
-/// load then loads that failure into the register of the code, and not what the place held
-/// before, such as the code of a verdict that passed, which an earlier copy left there.
-#[inline(always)]
-fn spilled(code: u32) -> u32 {
-    let mut place = 0u32;
-    // SAFETY: writes and a read of a local variable.
-    let copy = unsafe {
-        core::ptr::write_volatile(&mut place, !Verdict::PASS);
-        core::ptr::write_volatile(&mut place, code);
-        core::ptr::read_volatile(&place)
-    };
-    barrier::opaque_u32(copy)
-}
-
 impl Verdict {
     /// Whether both checks passed: [`Verdict::PASS`] if both did, a failure otherwise, which a
     /// single fault in this function does not turn into a pass.
@@ -242,20 +227,40 @@ impl Verdict {
     }
 }
 
-/// All ones if `code` is the pass code and zero otherwise, from a comparison of its own: by
-/// arithmetic on the difference with the pass code, both salted with `salt`, so that two masks
-/// share no constant and no register, as two selections between the same two constants would.
-/// Each step goes through a barrier and takes only immediates: the compiler recognizes the
-/// arithmetic of a test for zero and turns it into such a selection, and it keeps a constant
-/// such as -1 in one register for all the masks.
-#[inline(always)]
-fn pass_mask(code: u32, salt: u32) -> u32 {
-    let difference = barrier::opaque_u32(code ^ salt) ^ barrier::opaque_u32(Verdict::PASS ^ salt);
-    let negated = barrier::opaque_u32(difference.wrapping_neg());
-    // The top bit is set unless the difference is zero, and the arithmetic shift spreads it.
-    let spread = barrier::opaque_u32(difference | negated);
-    let failed = barrier::opaque_u32(((spread as i32) >> 31) as u32);
-    barrier::opaque_u32(!failed)
+compiled! {
+    /// A copy of a code stored to memory and loaded back, into a register of its own. The place
+    /// holds the code of a failure just before the code: a store of the code that a flipped bit
+    /// turns into a load then loads that failure into the register of the code, and not what the
+    /// place held before, such as the code of a verdict that passed, which an earlier copy left
+    /// there.
+    #[inline(always)]
+    fn spilled(code: u32) -> u32 {
+        let mut place = 0u32;
+        // SAFETY: writes and a read of a local variable.
+        let copy = unsafe {
+            core::ptr::write_volatile(&mut place, !Verdict::PASS);
+            core::ptr::write_volatile(&mut place, code);
+            core::ptr::read_volatile(&place)
+        };
+        barrier::opaque_u32(copy)
+    }
+
+    /// All ones if `code` is the pass code and zero otherwise, from a comparison of its own: by
+    /// arithmetic on the difference with the pass code, both salted with `salt`, so that two masks
+    /// share no constant and no register, as two selections between the same two constants would.
+    /// Each step goes through a barrier and takes only immediates: the compiler recognizes the
+    /// arithmetic of a test for zero and turns it into such a selection, and it keeps a constant
+    /// such as -1 in one register for all the masks.
+    #[inline(always)]
+    fn pass_mask(code: u32, salt: u32) -> u32 {
+        let difference =
+            barrier::opaque_u32(code ^ salt) ^ barrier::opaque_u32(Verdict::PASS ^ salt);
+        let negated = barrier::opaque_u32(difference.wrapping_neg());
+        // The top bit is set unless the difference is zero, and the arithmetic shift spreads it.
+        let spread = barrier::opaque_u32(difference | negated);
+        let failed = barrier::opaque_u32(((spread as i32) >> 31) as u32);
+        barrier::opaque_u32(!failed)
+    }
 }
 
 /// Copies `secret` to `out` if `verdict` passed, and writes zeros to `out` if it failed: what acts
@@ -268,12 +273,13 @@ fn pass_mask(code: u32, salt: u32) -> u32 {
 /// drop the AND with one and overwrite the register of another, as an instruction turned into
 /// another one by a flipped bit can, or skip up to three instructions in a row, three ANDs, and a
 /// mask is left that clears the byte: nothing of the secret reaches `out` when the verdict failed.
-/// The bytes of
-/// the secret pass one at a time through a register, as they must to be copied, and the
-/// simulation (`tests/leakage.rs`) checks that no single fault of its models makes `out` depend on
-/// the secret when the verdict failed. What it does not do: guard the pointers. A fault in the
-/// caller that points `secret` at other data, or `out` elsewhere, is beyond it, as are faults on
-/// the code that computed the verdict.
+/// The bytes of the secret pass one at a time through a register, as they must to be copied, and
+/// the simulation (`tests/leakage.rs`) checks that no single fault of its models makes `out`, or
+/// whether a run crashes, depend on the secret when the verdict failed. On 32-bit Arm the release
+/// is assembly (module docs), in which the masks of a byte are made before the byte is loaded and
+/// the register of the byte is never that of an address. What it does not do: guard the pointers. A
+/// fault in the caller that points `secret` at other data, or `out` elsewhere, is beyond it, as are
+/// faults on the code that computed the verdict.
 ///
 /// ```
 /// use side_channel_toolkit::fault;
@@ -295,20 +301,38 @@ pub fn release(verdict: Verdict, secret: &[u8], out: &mut [u8]) {
         out.len(),
         "fault::release: the secret and the output differ in length"
     );
-    let first = barrier::opaque_u32(verdict.0);
-    let (second, third, fourth) = (spilled(verdict.0), spilled(verdict.0), spilled(verdict.0));
-    // The masks are made again for every byte, from the copies: a fault that skips their making,
-    // as an instruction turned into a branch by a flipped bit can, finds no mask of an earlier byte
-    // in a register, and a branch past the copies leaves registers that hold no pass code.
-    for (o, &s) in out.iter_mut().zip(secret) {
-        let m1 = pass_mask(first, 0x3c96_5a0f);
-        let m2 = pass_mask(second, 0xa50f_c369);
-        let m3 = pass_mask(third, 0x0ff0_96c3);
-        let m4 = pass_mask(fourth, 0x6c3a_e55a);
-        let x = barrier::opaque_u32(u32::from(s) & m1);
-        let x = barrier::opaque_u32(x & m2);
-        let x = barrier::opaque_u32(x & m3);
-        *o = barrier::opaque_u32(x & m4) as u8;
+    #[cfg(all(
+        target_arch = "arm",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    ))]
+    arm::release(verdict.0, secret, out);
+    #[cfg(not(all(
+        target_arch = "arm",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    )))]
+    compiled_release(verdict.0, secret, out);
+}
+
+compiled! {
+    /// The compiled version of [`release`], where it is not assembly.
+    #[inline(always)]
+    fn compiled_release(code: u32, secret: &[u8], out: &mut [u8]) {
+        let first = barrier::opaque_u32(code);
+        let (second, third, fourth) = (spilled(code), spilled(code), spilled(code));
+        // The masks are made again for every byte, from the copies: a fault that skips their
+        // making, as an instruction turned into a branch by a flipped bit can, finds no mask of an
+        // earlier byte in a register, and a branch past the copies leaves registers that hold no
+        // pass code.
+        for (o, &s) in out.iter_mut().zip(secret) {
+            let m1 = pass_mask(first, 0x3c96_5a0f);
+            let m2 = pass_mask(second, 0xa50f_c369);
+            let m3 = pass_mask(third, 0x0ff0_96c3);
+            let m4 = pass_mask(fourth, 0x6c3a_e55a);
+            let x = barrier::opaque_u32(u32::from(s) & m1);
+            let x = barrier::opaque_u32(x & m2);
+            let x = barrier::opaque_u32(x & m3);
+            *o = barrier::opaque_u32(x & m4) as u8;
+        }
     }
 }
 

@@ -43,6 +43,16 @@ corrected.
 
 ### Fixed
 
+- `fault::release` on the Cortex-M0: 55 flips of a bit of an instruction turned an instruction
+  into a load or a store through the register that held a byte of the secret, so that whether the
+  run crashed depended on the byte, since the Cortex-M0 faults on a word or a halfword at an address
+  that is no multiple of its size. On 32-bit Arm the release is now assembly: the four masks of a
+  byte are made before the byte is loaded, into a register that then appears in no instruction but
+  as the one written or stored, and the release leaves 0, 1, 2 and 3 in r0 to r3, so that a flipped
+  bit of its return address, which sends the return into other code, finds no pointer to the secret
+  or the output and no equal lengths to compare. In the simulation no single fault of any model
+  makes whether a run of it crashes depend on the secret, on any of the six builds, and the test
+  asserts it.
 - The account of the assembly block of `wipe` in 0.2.3. Its CHANGELOG said that without the block
   the compiler removes the `memset` of an array on the stack that is not read again. In that
   disassembly the compiler had removed the writes of the secret to the array as well, so no

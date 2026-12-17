@@ -270,3 +270,122 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
     }
     code
 }
+
+/// The pass code salted and the salt, from which [`release`] makes the pass code in a register, so
+/// that no table holds it, where a flipped bit of the offset of a load of another table could
+/// reach it.
+static RELEASE_CONSTANTS: [u32; 2] = [super::Verdict::PASS ^ RELEASE_SALT, RELEASE_SALT];
+
+/// The salt of [`RELEASE_CONSTANTS`].
+const RELEASE_SALT: u32 = 0x3c96_5a0f;
+
+/// [`release`](super::release): the bytes of `secret` to `out` if `code` is the pass code, zeros if
+/// it is not. The lengths are equal.
+///
+/// The compiled version kept each byte of the secret in a register while it made the masks of the
+/// byte, and the Cortex-M0 faults on a load or a store of a word or a halfword at an address that
+/// is not a multiple of its size: an instruction that a flipped bit turned into a load or a store
+/// through that register made whether the run crashed depend on the byte, 55 flips in the
+/// simulation of 0.2.3. Here the four masks of a byte are made before the byte is loaded, into r3,
+/// and r3 then appears in no instruction but as the register written or stored: `ands r3, rN` four
+/// times and the `strb`. A flipped bit that turns one of those into a load or a store makes r3 the
+/// register that it loads or stores, never its address. The masks come, as in the compiled
+/// version, from four copies of the code in memory, each place holding the code of a failure
+/// before the code, and are made again for every byte.
+#[inline(always)]
+pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
+    // SAFETY: the loads read `secret` below its length and the constants, and the stores write
+    // `out` below its length, which is the same (the caller checks it). The block pushes 40 bytes
+    // of its own and drops them again, and restores r4 to r8 and r10, which it saves first.
+    unsafe {
+        core::arch::asm!(
+            // r4 to r7, and r8 and r10 through r5 and r6.
+            "push {{r4, r5, r6, r7}}",
+            "mov r5, r8",
+            "mov r6, r10",
+            "push {{r5, r6}}",
+            // The length in r8, the pass code in r10, made from its two constants.
+            "mov r8, r2",
+            "ldr r5, [r4, #0]",
+            "ldr r6, [r4, #4]",
+            "eors r5, r6",
+            "mov r10, r5",
+            // Four copies of the code at [sp] to [sp, #12], each place holding the code of a
+            // failure first.
+            "sub sp, #16",
+            "mvns r5, r5",
+            "str r5, [sp, #0]",
+            "str r3, [sp, #0]",
+            "str r5, [sp, #4]",
+            "str r3, [sp, #4]",
+            "str r5, [sp, #8]",
+            "str r3, [sp, #8]",
+            "str r5, [sp, #12]",
+            "str r3, [sp, #12]",
+            "movs r2, #0",
+            "b 2f",
+            "1:",
+            // The masks in r4 to r7, all ones for the pass code and zero otherwise, from the
+            // copies, with r3 as scratch: the difference with the pass code, its sign spread.
+            "ldr r4, [sp, #0]",
+            "mov r3, r10",
+            "eors r4, r3",
+            "rsbs r3, r4, #0",
+            "orrs r4, r3",
+            "asrs r4, r4, #31",
+            "mvns r4, r4",
+            "ldr r5, [sp, #4]",
+            "mov r3, r10",
+            "eors r5, r3",
+            "rsbs r3, r5, #0",
+            "orrs r5, r3",
+            "asrs r5, r5, #31",
+            "mvns r5, r5",
+            "ldr r6, [sp, #8]",
+            "mov r3, r10",
+            "eors r6, r3",
+            "rsbs r3, r6, #0",
+            "orrs r6, r3",
+            "asrs r6, r6, #31",
+            "mvns r6, r6",
+            "ldr r7, [sp, #12]",
+            "mov r3, r10",
+            "eors r7, r3",
+            "rsbs r3, r7, #0",
+            "orrs r7, r3",
+            "asrs r7, r7, #31",
+            "mvns r7, r7",
+            // The byte, in r3 only as the register written or stored.
+            "ldrb r3, [r0, r2]",
+            "ands r3, r4",
+            "ands r3, r5",
+            "ands r3, r6",
+            "ands r3, r7",
+            "strb r3, [r1, r2]",
+            "adds r2, #1",
+            "2:",
+            "cmp r2, r8",
+            "blo 1b",
+            // r0 to r3 left with 0, 1, 2 and 3: no pointer to the secret or the output, two
+            // lengths that differ and a code that is no pass. A flipped bit of the return address,
+            // as it is pushed or popped, sends the return into other code, such as the caller
+            // before its call of `eq_slices`: with the pointers it would read the secret and write
+            // the output, and with equal lengths it would compare nothing and pass.
+            "movs r0, #0",
+            "movs r1, #1",
+            "movs r2, #2",
+            "movs r3, #3",
+            // The frame dropped, r8 and r10 back, then r4 to r7.
+            "add sp, #16",
+            "pop {{r5, r6}}",
+            "mov r8, r5",
+            "mov r10, r6",
+            "pop {{r4, r5, r6, r7}}",
+            inout("r0") secret.as_ptr() => _,
+            inout("r1") out.as_mut_ptr() => _,
+            inout("r2") secret.len() => _,
+            inout("r3") code => _,
+            in("r4") RELEASE_CONSTANTS.as_ptr(),
+        );
+    }
+}

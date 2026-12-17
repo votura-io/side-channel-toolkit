@@ -380,24 +380,31 @@ architectures run the gadgets in Rust, which no simulation checks.
   from its copy, and the code builds up in the register of the first verdict from the first part
   on, so that a skipped instruction cannot return that verdict as it came. On RV32 it is compiled
   code.
-- **`release`.** On a failed verdict, each fault runs with two secrets that differ in every bit, and
-  the outputs must be the same: 44,816 faults inside on the Cortex-M0, 46,335 on Thumb-2, 39,428 on
-  RV32 and 39,681 for the Hazard3, 18 of them a condition taken the other way. No fault of any model
-  makes the output depend on the secret, and no fault on data and no condition makes a crash depend
-  on it. Up to 0.2.2 one flip of an instruction bit made the output depend on it on plain RV32: it
-  turned a `lui` into a compressed branch that jumped over all four masks into the copy. Since 0.2.3
-  the masks are made again for each byte, from the copies of the code, so that a branch into the
-  copy finds the copies of a failed verdict, whose masks are zero. 55 flips on the Cortex-M0, where
-  0.2.2 had 25, turn an instruction into a load through the register that holds a byte of the
-  secret, so that whether the run crashes depends on the byte: making the masks for each byte keeps
-  the byte in a register while more instructions run. A version that loaded the byte after the masks
-  had 15 on the Cortex-M0, but let two flips leak on Thumb-2 and 15 make crashes depend on the
-  secret for the Hazard3, so it was not kept. The first version, with two masks made by selections,
-  leaked under 69 faults on the Cortex-M0: the compiler shared the constants of the two selections
-  between the masks, and an AND of the copy turned into another instruction could drop one mask and
-  overwrite the register of the other. A version with three masks lost to the skip of its three ANDs
-  in a row, and the four masks now come from arithmetic with a barrier at each step, which the
-  compiler cannot turn into selections.
+- **`release`.** On a failed verdict, each fault runs with two secrets that differ in every bit,
+  and the outputs must be the same: 35,423 faults inside on the Cortex-M0, 35,489 to 35,492 on
+  Thumb-2, 39,428 on RV32 and 39,681 for the Hazard3. No fault of any model makes the output depend
+  on the secret, or makes whether the run crashes depend on it. Up to 0.2.2 one flip of an
+  instruction bit made the output depend on it on plain RV32: it turned a `lui` into a compressed
+  branch that jumped over all four masks into the copy. Since 0.2.3 the masks are made again for
+  each byte, from the copies of the code, so that a branch into the copy finds the copies of a
+  failed verdict, whose masks are zero. Up to 0.2.3, 55 flips on the Cortex-M0 turned an instruction
+  into a load or a store through the register that held a byte of the secret, so that whether the
+  run crashed depended on the byte, since the Cortex-M0 faults on a word or a halfword at an address
+  that is no multiple of its size. Since 0.2.4 the release on 32-bit Arm is assembly: the four masks
+  of a byte are made before the byte is loaded, into a register that then appears in no instruction
+  but as the one written or stored, so that a flipped bit makes it the register that a load or a
+  store carries, never its address. Two more faults showed in its first versions, a flipped bit of
+  the return address as it was pushed or popped, which sent the return into other code with the
+  registers that the release left: a probe that read the secret and wrote the output through the
+  pointers still in r0 and r1, and, once those were zero, the caller before its call of `eq_slices`,
+  which compared two empty strings and passed. The release now leaves 0, 1, 2 and 3 in r0 to r3: no
+  pointer, two lengths that differ and no pass code. On RV32 the compiled release keeps its count of
+  none. The first version, with two masks made by selections, leaked under 69 faults on the
+  Cortex-M0: the compiler shared the constants of the two selections between the masks, and an AND
+  of the copy turned into another instruction could drop one mask and overwrite the register of the
+  other. A version with three masks lost to the skip of its three ANDs in a row, and the four masks
+  come from arithmetic, which in the compiled code has a barrier at each step, so that the compiler
+  cannot turn it into selections.
 - **The code.** Unit tests check that the parts of the verdict give the pass code, that every set
   of failed checks changes it by at least 12 bits, the verdicts of equal and unequal strings, and
   `and` and `release` on every combination of verdicts.
@@ -408,14 +415,12 @@ architectures run the gadgets in Rust, which no simulation checks.
   for equal and unequal strings, random ones, passed and failed verdicts and two secrets.
 
 Not covered: architectures other than 32-bit Arm and RV32, where the countermeasures are compiled
-code that no simulation checks, and other compilers, whose code for the combination on RV32 and
-for `release` may let a flipped bit through where this one does not, which the campaigns in CI
-would show. A flipped bit that turns an instruction into a load through the register of a byte
-of a secret can make whether the run crashes depend on that byte. Faults on the operands before
-the countermeasures take them, in the caller's moves of the arguments, two faults in one run, the
-branch of the caller on the verdict, which a fault can skip, and real fault injection, by clock or
-voltage glitches or a laser, which may do things these models do not, and only a board says
-which.
+code that no simulation checks, and other compilers, whose code for the combination and the release
+on RV32 may let a flipped bit through where this one does not, which the campaigns in CI would show.
+Faults on the operands before the countermeasures take them, in the caller's moves of the arguments,
+two faults in one run, the branch of the caller on the verdict, which a fault can skip, and real
+fault injection, by clock or voltage glitches or a laser, which may do things these models do not,
+and only a board says which.
 
 ## Shuffling (`shuffle`)
 
