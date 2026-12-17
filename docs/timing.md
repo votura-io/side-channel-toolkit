@@ -101,9 +101,9 @@ Seen on GitHub's runners so far:
   A simulation of that in the unit tests (a clock of 42 units, a batch of 4,097 calls, a
   preparation 3 units an input longer for the fixed class) gives a control |t| 4,135. Since 0.2.3
   each measurement waits for the clock to step and then spins a random part of a step, drawn the
-  same way for both classes, and the simulated control passes. Whether this was the cause on
-  GitHub's runners is not known, so the batch of about 600 steps for clocks whose readings repeat
-  stays. Each line of a report now gives the steps that a measurement lasted, the median, and
+  same way for both classes, and the simulated control passes. On GitHub's macOS runners it
+  explains a part of the effect and not all of it (below), so the batch of about 600 steps for
+  clocks whose readings repeat stays. Each line of a report now gives the steps that a measurement lasted, the median, and
   how many readings saw each value of the clock, so that CI's logs show how each runner's clock
   was classed.
 - **Which runners the batch of 600 steps concerns.** In CI's run of 0.2.3 (16 December), only the
@@ -119,6 +119,16 @@ Seen on GitHub's runners so far:
   M4 does not show the effect of one step that GitHub's macOS runners showed, with the random
   start or without it, and cannot tell whether the random start removed it: that takes runs with
   a shorter batch on those runners.
+- **50 steps on GitHub's macOS runners, 17 December.** A temporary job of CI ran the self-test
+  with that batch at 50 steps on four Apple M1 virtual machines, two with the random start and two
+  without it. At 100,000 measurements a test, 1 of the 40 clean tests and controls flagged without
+  the random start (the clean test of `Mask::lt` on `u64`, |t| 5.07) and none with it (at most
+  3.23). At a million measurements of the three fastest targets, 3 of 12 flagged without the
+  random start, all on `Mask::lt` on `u64` (|t| 34.15 for the clean test, 15.90 and 12.35 for
+  controls), and 2 of 12 with it, the same target in one job (7.60 for the clean test, 4.98 for a
+  control). Every planted leak showed, at 38.4 or more. So on these runners the random start
+  weakens the effect at 50 steps and does not remove it, and the batch of about 600 steps for
+  clocks whose readings repeat stays.
 
 Seen on the AMD EPYC (Zen 3) virtual machine of the measurements above, shared with other
 programs: on 10 and 11 December voleith ran a copy of this module's loop of measurements there,

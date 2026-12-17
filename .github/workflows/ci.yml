@@ -193,38 +193,6 @@ jobs:
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
 
-  # A temporary experiment, for 0.2.4 only: whether the batch of a clock whose readings repeat can
-  # shrink from about 600 steps to 50 now that each measurement starts at a random point of a
-  # step. It patches its own checkout to 50 steps, and in the variant `fixed` also takes the random
-  # start out, the positive control. Its verdicts never fail the workflow: the logs are the data.
-  timing-coarse:
-    strategy:
-      fail-fast: false
-      matrix:
-        start: [random, fixed]
-        repeat: [1, 2]
-    runs-on: macos-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-      - run: sysctl -n machdep.cpu.brand_string hw.model || true
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-      - name: 50 steps, and no random start in the variant fixed
-        shell: bash
-        run: |
-          perl -0pi -e 's/(STEPS_PER_MEASUREMENT_COARSE: f64 = )600\.0;/${1}50.0;/ or die "no batch"' src/timing.rs
-          if [ "${{ matrix.start }}" = fixed ]; then
-            perl -0pi -e 's/(fn random_phase\(&mut self\) \{\n).*?\n    \}\n/${1}        let _ = self.rng.below(self.spins);\n    }\n/s or die "no random start"' src/timing.rs
-          fi
-          git diff
-      - run: cargo build --locked --release --features timing --example timing_selftest
-      - name: the self-test, 100,000 measurements a test
-        run: target/release/examples/timing_selftest --measurements 100000 || true
-      - name: the fast targets, a million measurements a test
-        run: target/release/examples/timing_selftest --measurements 1000000 "and select" || true
-
   # The tests on x86, RISC-V 64, PowerPC 64 and s390x: natively for x86, under QEMU's user mode for
   # the others, in the Debian release that scripts/cross-test.sh was written against.
   cross:

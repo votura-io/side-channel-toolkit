@@ -87,8 +87,9 @@
 //!   4,097 calls and a preparation 3 units an input longer for the fixed class, at |t| 4,135
 //!   without the random start and not at all with it (the unit test
 //!   `a_class_that_takes_longer_to_prepare_is_no_leak`). With a random start, a measurement also
-//!   counts the steps it lasts on average, not rounded one way. Whether this was the effect of one
-//!   step on GitHub's runners is not known, so the batch of 600 steps stays.
+//!   counts the steps it lasts on average, not rounded one way. On GitHub's macOS runners, with 50
+//!   steps, it weakened that effect of one step and did not remove it, at a million measurements
+//!   (docs/timing.md), so the batch of 600 steps stays.
 //! * **Clocks.** [`Clock::best`] picks the cycles that the thread spends in user space where Linux
 //!   lets the program count them, and otherwise the counter that the processor offers to user
 //!   space. [`Clock::Instant`] works everywhere.
@@ -169,7 +170,8 @@ const STEPS_PER_MEASUREMENT: f64 = 50.0;
 /// A measurement lasts about this many steps of a coarse clock, one whose readings repeat, when
 /// the batch is chosen by default. With 50 steps of Apple's 24 MHz counter, an effect of one
 /// step at the start of a measurement made controls and constant-time code flag on GitHub's
-/// macOS runners, and with about 590 it did not (module docs).
+/// macOS runners, and with about 590 it did not. With the random start, 50 steps still made them
+/// flag there (module docs).
 const STEPS_PER_MEASUREMENT_COARSE: f64 = 600.0;
 
 /// The largest batch chosen by default.

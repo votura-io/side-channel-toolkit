@@ -27,10 +27,13 @@ of the maintainer's local time zone.
   `SecretVec` or a `Scratch`, and the docs show a type of one's own whose `Zeroize` calls `wipe`,
   which wipes as fast in a `Secret`.
 - `docs/timing.md` says which runners of CI the batch of 600 steps of a coarse clock concerns,
-  only macOS in the run of 0.2.3, and gives runs of the self-test on an Apple M4 with that batch
-  at 50, 150 and 600 steps. At 50 steps it passed with the random start and without it, so the M4
-  does not show the effect that led to 600 steps on GitHub's macOS runners, and the batch stays
-  until runs on those runners decide.
+  only macOS in the run of 0.2.3, and whether it can shrink to 50 steps now that each
+  measurement starts at a random point of a step. On an Apple M4 the self-test passed at 50
+  steps with the random start and without it, so the M4 cannot tell. On four of GitHub's macOS
+  runners, Apple M1 virtual machines, a million measurements of `Mask::lt` on `u64` flagged at 50
+  steps without the random start (|t| up to 34.15) and with it too (up to 7.60, and a control at
+  4.98). So the random start weakens the effect there and does not remove it, and the batch stays
+  at about 600 steps.
 
 ### Fixed
 
