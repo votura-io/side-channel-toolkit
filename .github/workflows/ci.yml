@@ -201,7 +201,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        repeat: [1, 2, 3]
+        repeat: [1, 2, 3, 4, 5, 6]
     runs-on: macos-latest
     continue-on-error: true
     steps:
@@ -210,24 +210,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
-      - run: cargo build --locked --release --features timing --example timing_diag
-      - name: the procedure and analysis of timing, then one thing changed at a time
-        shell: bash
-        run: |
-          d=target/release/examples/timing_diag
-          $d --clean
-          $d
-          $d --keep zero
-          $d --clean --call
-          $d --call
-          $d --no-phase
-          $d --clean --target eq
-      - name: the self-test at 50 steps, the target alone, a million measurements
+      - name: batches of 50 steps of a coarse clock
         shell: bash
         run: |
           perl -0pi -e 's/(STEPS_PER_MEASUREMENT_COARSE: f64 = )600\.0;/${1}50.0;/ or die "no batch"' src/timing.rs
-          cargo build --locked --release --features timing --example timing_selftest
-          target/release/examples/timing_selftest --measurements 1000000 "lt and select, u64" || true
+          cargo build --locked --release --features timing --example timing_diag --example timing_selftest
+      - name: Test::run against the loop of the diagnostic at its batch, then forced batches
+        shell: bash
+        run: |
+          d=target/release/examples/timing_diag
+          $d --both 2 --clean
+          $d --both 2
+          $d --clean --batch 2768
+          $d --batch 2768
+          $d --clean --batch 840
 
   # The tests on x86, RISC-V 64, PowerPC 64 and s390x: natively for x86, under QEMU's user mode for
   # the others, in the Debian release that scripts/cross-test.sh was written against.

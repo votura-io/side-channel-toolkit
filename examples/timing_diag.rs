@@ -126,6 +126,8 @@ mod diag {
         phase: bool,
         keep_by_class: bool,
         opening: bool,
+        /// A batch to use instead of the one that `choose_batch` finds.
+        batch: Option<usize>,
     }
 
     /// The step of the clock (the median change) and the readings per step.
@@ -268,11 +270,72 @@ mod diag {
         black_box(&mut inputs);
     }
 
+    /// `rounds` rounds in this process, each `Test::run` of the target, with the closures of the
+    /// self-test, then the loop of the diagnostic on the batch that `Test::run` chose: what differs
+    /// between the two, on one runner, lies in `Test::run`.
+    fn both(setup: &Setup, rounds: usize) {
+        let control = !setup.clean;
+        let (step, _) = resolution();
+        let spins = spins_per_step(step);
+        for round in 0..rounds {
+            let fixed = |rng: &mut Rng| (shares(0, rng), shares(0, rng));
+            let random = |rng: &mut Rng| {
+                let (a, b) = (rng.next_u64(), rng.next_u64());
+                (shares(a, rng), shares(b, rng))
+            };
+            let mut draw = move |rng: &mut Rng| {
+                if control { fixed(rng) } else { random(rng) }
+            };
+            let report = timing::Test::new("ct::Mask::lt and select, u64, equal against random")
+                .measurements(setup.measurements)
+                .clock(timing::Clock::Counter)
+                .run(fixed, &mut draw, |(a, b): &mut Input| {
+                    black_box(Mask::lt(join(*a), join(*b)).select(1u64, 2u64));
+                })
+                .expect("the counter");
+            println!(
+                "round {round} Test::run: batch {}, {:.1} steps, largest {}",
+                report.batch, report.steps, report.analysis.largest
+            );
+            let mut rng = Rng::new(0x5eed_0024 + round as u64);
+            let mut op = |x: &mut Input| {
+                black_box(Mask::lt(join(x.0), join(x.1)).select(1u64, 2u64));
+            };
+            let mut warm = Vec::new();
+            let warm_count = (setup.measurements / 10).max(1000);
+            measure(
+                setup,
+                &mut rng,
+                (report.batch, spins),
+                warm_count,
+                &mut op,
+                &mut warm,
+            );
+            let warmup: Vec<f64> = warm.iter().map(|&(_, x)| x).collect();
+            let mut measured = Vec::with_capacity(setup.measurements);
+            measure(
+                setup,
+                &mut rng,
+                (report.batch, spins),
+                setup.measurements,
+                &mut op,
+                &mut measured,
+            );
+            let analysis = timing::analyze(&warmup, &measured);
+            println!(
+                "round {round} diagnostic: batch {}, largest {}",
+                report.batch, analysis.largest
+            );
+        }
+    }
+
     fn run(setup: &Setup, op: &mut impl FnMut(&mut Input)) {
         let mut rng = Rng::new(0x5eed_0024);
         let (step, readings) = resolution();
         let spins = spins_per_step(step);
-        let batch = choose_batch(setup, &mut rng, op, step);
+        let batch = setup
+            .batch
+            .unwrap_or_else(|| choose_batch(setup, &mut rng, op, step));
         let started = Instant::now();
         let mut warm = Vec::new();
         let warm_count = (setup.measurements / 10).max(1000);
@@ -313,6 +376,32 @@ mod diag {
         );
         println!("  largest:   {}", analysis.largest);
         println!("  uncropped: {}", analysis.uncropped);
+        // the share of each class at each of the fewest steps of the clock that a measurement
+        // lasted
+        let ticks = |class: Class| -> Vec<u64> {
+            let mut t: Vec<u64> = measured
+                .iter()
+                .filter(|&&(c, _)| c == class)
+                .map(|&(_, x)| (x * batch as f64 / step).round() as u64)
+                .collect();
+            t.sort_unstable();
+            t
+        };
+        let (fixed_ticks, random_ticks) = (ticks(Class::Fixed), ticks(Class::Random));
+        let lowest = fixed_ticks[0].min(random_ticks[0]);
+        let share = |t: &[u64], v: u64| {
+            100.0 * t.iter().filter(|&&x| x == v).count() as f64 / t.len() as f64
+        };
+        let line: Vec<String> = (lowest..lowest + 6)
+            .map(|v| {
+                format!(
+                    "{v}: {:.3}/{:.3}%",
+                    share(&fixed_ticks, v),
+                    share(&random_ticks, v)
+                )
+            })
+            .collect();
+        println!("  fewest:    {} (fixed/random)", line.join(" "));
         let mut all = analysis.statistics.clone();
         all.sort_by(|a, b| b.t.abs().total_cmp(&a.t.abs()));
         for statistic in all.iter().take(4) {
@@ -330,10 +419,14 @@ mod diag {
             phase: true,
             keep_by_class: true,
             opening: true,
+            batch: None,
         };
+        let mut rounds = 0usize;
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--both" => rounds = args.next().and_then(|n| n.parse().ok()).unwrap_or(3),
+                "--batch" => setup.batch = args.next().and_then(|n| n.parse().ok()),
                 "--target" => {
                     setup.target = match args.next().as_deref() {
                         Some("eq") => Target::Eq,
@@ -358,8 +451,9 @@ mod diag {
                 "--no-opening" => setup.opening = false,
                 _ => {
                     eprintln!(
-                        "usage: timing_diag [--target lt|eq] [--clean] [--call] [--keep zero] \
-                         [--no-phase] [--no-opening] [--steps N] [--measurements N]"
+                        "usage: timing_diag [--both ROUNDS] [--batch N] [--target lt|eq] [--clean] \
+                         [--call] [--keep zero] [--no-phase] [--no-opening] [--steps N] \
+                         [--measurements N]"
                     );
                     std::process::exit(2);
                 }
@@ -367,6 +461,10 @@ mod diag {
         }
         // DIT where the processor has it, as the self-test sets it
         let _dit = side_channel_toolkit::dit::DitGuard::new();
+        if rounds > 0 {
+            both(&setup, rounds);
+            return;
+        }
         match (setup.target, setup.call) {
             (Target::Lt, false) => run(&setup, &mut |x: &mut Input| {
                 black_box(Mask::lt(join(x.0), join(x.1)).select(1u64, 2u64));
