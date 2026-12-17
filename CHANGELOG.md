@@ -4,7 +4,13 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
-## [Unreleased]
+## [0.2.4] - 2026-12-18
+
+`wipe` has a test in CI that fails if the compiler drops its writes, and the docs of `Secret`
+give what its wipe through `zeroize` costs and how a type of one's own gets the fast one. The
+batch of a coarse clock stays at about 600 steps: on GitHub's macOS runners a batch of 50 steps
+still flagged a constant-time target with the random start of 0.2.3. Two statements of 0.2.3 are
+corrected.
 
 ### Added
 
