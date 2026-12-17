@@ -421,6 +421,29 @@ impl<T: Copy> core::fmt::Debug for SecretVec<T> {
 /// the frame it leaves, which [`wipe_stack`] reaches and the drop does not. And it derefs to the
 /// value itself: a `Secret<Vec<T>>` that grows through `DerefMut` leaves its old allocation
 /// unwiped, as a `Vec` does, so a vector that grows is a [`SecretVec`].
+///
+/// The wipe is the value's own: `zeroize` writes the elements of an array or a vector one at a
+/// time, each a volatile write, where [`wipe`] writes with `memset`. On an Apple M4, 164 KB took
+/// 42 µs that way and 1.1 to 1.2 µs with [`wipe`] (the ignored test `wipe_speed`). So a large
+/// buffer of plain values is better kept in a [`SecretVec`] or a [`Scratch`], whose drops wipe as
+/// [`wipe`] does, and a type of one's own wipes as fast in a `Secret` when its `Zeroize` calls
+/// [`wipe`] on its bytes:
+///
+/// ```
+/// use side_channel_toolkit::wipe::{self, Secret};
+///
+/// struct Seed([u8; 4096]);
+///
+/// impl zeroize::Zeroize for Seed {
+///     fn zeroize(&mut self) {
+///         wipe::wipe(&mut self.0);
+///     }
+/// }
+///
+/// let seed = Secret::new(Seed([7; 4096]));
+/// assert_eq!(seed.0[4095], 7);
+/// // The drop wipes the 4096 bytes with `memset`, not one at a time.
+/// ```
 pub struct Secret<T: Zeroize>(T);
 
 impl<T: Zeroize> Secret<T> {

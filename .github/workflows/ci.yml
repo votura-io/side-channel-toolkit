@@ -80,6 +80,16 @@ jobs:
       # `subtle::Choice` of 2 that only a release build of subtle accepts. And the stack, which
       # optimized frames use otherwise.
       - run: cargo test --locked --release --features subtle,lock
+      # The writes of `wipe` stay where the compiler drops plain ones: fat LTO inlines them into a
+      # function whose array nothing reads again. The test fails if neither the assembly block nor
+      # the compiler fence follows the writes. Rust 1.85 keeps even plain writes there, so stable.
+      - run: >-
+          cargo test --locked --release --features subtle,lock --test wipe --
+          --ignored the_compiler_keeps_the_writes_of_wipe
+        if: matrix.toolchain == 'stable'
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
       # The probing check of the masking gadgets at orders 2 and 3, and the planted flaws it must
       # find there, too slow for a debug build (about two and a half minutes in release).
       - run: cargo test --locked --release --lib mask -- --ignored

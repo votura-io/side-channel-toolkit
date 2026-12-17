@@ -143,11 +143,17 @@ fn wipe_clears_large_buffers() {
 }
 
 /// Not a check: prints how long a wipe takes, against the volatile writes of eight bytes that
-/// `wipe` made up to 0.2.2, the median of 30 rounds at an unaligned start.
-/// `cargo test --release --test wipe -- --ignored --nocapture wipe_speed`
+/// `wipe` made up to 0.2.2 and the volatile writes of one element at a time with which `zeroize`
+/// wipes the arrays and vectors that a `Secret` holds, the median of 30 rounds at an unaligned
+/// start. `cargo test --release --test wipe -- --ignored --nocapture wipe_speed`
 #[test]
 #[ignore]
 fn wipe_speed() {
+    /// What `zeroize` does to the elements of an array or a vector.
+    #[inline(never)]
+    fn per_element(bytes: &mut [u8]) {
+        zeroize::Zeroize::zeroize(&mut bytes.iter_mut());
+    }
     /// The fill of 0.2.2.
     #[inline(never)]
     fn volatile(bytes: &mut [u8]) {
@@ -173,11 +179,14 @@ fn wipe_speed() {
         ns.sort_by(f64::total_cmp);
         ns[ns.len() / 2]
     }
-    println!("{:>9} {:>12} {:>12}", "bytes", "0.2.2 ns", "wipe ns");
+    println!(
+        "{:>9} {:>12} {:>12} {:>12}",
+        "bytes", "0.2.2 ns", "wipe ns", "zeroize ns"
+    );
     for len in [32, 256, 4096, 52_224, 84_992, 167_936, 1 << 20] {
         let mut buffer = vec![0xa5u8; len + 3];
         let reps = (4_000_000 / len).clamp(20, 100_000);
-        let (mut old, mut new) = (Vec::new(), Vec::new());
+        let (mut old, mut new, mut each) = (Vec::new(), Vec::new(), Vec::new());
         for round in 0..31 {
             let start = std::time::Instant::now();
             for _ in 0..reps {
@@ -189,12 +198,23 @@ fn wipe_speed() {
                 wipe::wipe(std::hint::black_box(&mut buffer[3..]));
             }
             let b = start.elapsed().as_nanos() as f64 / reps as f64;
+            let start = std::time::Instant::now();
+            for _ in 0..reps {
+                per_element(std::hint::black_box(&mut buffer[3..]));
+            }
+            let c = start.elapsed().as_nanos() as f64 / reps as f64;
             if round > 0 {
                 old.push(a);
                 new.push(b);
+                each.push(c);
             }
         }
-        println!("{len:>9} {:>12.1} {:>12.1}", median(old), median(new));
+        println!(
+            "{len:>9} {:>12.1} {:>12.1} {:>12.1}",
+            median(old),
+            median(new),
+            median(each)
+        );
     }
 }
 
@@ -455,6 +475,105 @@ fn stack_wipes_remove_what_functions_leave() {
     wipe::wipe_stack_after::<4096>();
     let after = wipe::find_on_stack::<8192>(&SECRET);
     assert_eq!(after, if ENABLED { None } else { found });
+}
+
+/// The XOR of `bytes`, in a function of its own, so that the bytes are in memory when it is called
+/// and the compiler can see that it keeps no pointer to them.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "s390x"
+))]
+#[inline(never)]
+fn xor_of(bytes: &[u8; 64]) -> u8 {
+    bytes.iter().fold(0, |acc, &b| acc ^ b)
+}
+
+/// Holds `secret` in a local array, uses it, and wipes the array with `wipe::wipe` before it
+/// returns: writes to an array that nothing reads again and whose address no other code holds,
+/// which a compiler that sees them may drop. An array whose address escaped, to `black_box` for
+/// one, would not do: the compiler fence of `wipe` keeps the writes to it on its own.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "s390x"
+))]
+#[inline(never)]
+fn wipe_before_return(secret: &[u8; 32]) -> u8 {
+    let secret = core::hint::black_box(secret);
+    let mut key = [0u8; 64];
+    key[..32].copy_from_slice(secret);
+    key[32..].copy_from_slice(secret);
+    let x = xor_of(&key);
+    wipe::wipe(&mut key);
+    x
+}
+
+/// The leaky twin of [`wipe_before_return`]: the same with plain writes, which an optimizing
+/// compiler drops.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "s390x"
+))]
+#[inline(never)]
+fn zero_before_return(secret: &[u8; 32]) -> u8 {
+    let secret = core::hint::black_box(secret);
+    let mut key = [0u8; 64];
+    key[..32].copy_from_slice(secret);
+    key[32..].copy_from_slice(secret);
+    let x = xor_of(&key);
+    key.fill(0);
+    x
+}
+
+/// The compiler keeps the writes of `wipe` where it drops plain ones: before a return, to an array
+/// that nothing reads again. Only a build that inlines the writes of `wipe` into the function
+/// that holds the array can drop them, so CI runs this test on stable in release with fat LTO.
+/// There it fails if neither the assembly block nor the compiler fence follows the writes, and
+/// either of the two keeps them, on rustc 1.100. The twin must leave its key behind, which shows
+/// that the build is one that drops such writes: Rust 1.85 keeps even plain writes here.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "arm",
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "s390x"
+))]
+#[test]
+#[ignore]
+fn the_compiler_keeps_the_writes_of_wipe() {
+    assert_eq!(
+        wipe::find_on_stack::<8192>(&SECRET),
+        None,
+        "a key before the test"
+    );
+    core::hint::black_box(wipe_before_return(&SECRET));
+    assert_eq!(
+        wipe::find_on_stack::<8192>(&SECRET),
+        None,
+        "`wipe` left the key on the stack"
+    );
+    core::hint::black_box(zero_before_return(&SECRET));
+    assert!(
+        wipe::find_on_stack::<8192>(&SECRET).is_some(),
+        "the compiler kept the plain writes too, so this build cannot show a dropped wipe: run the \
+         test on stable in release with fat LTO"
+    );
 }
 
 /// A `Locked` buffer starts as zeros, holds what is written to it, does not print it, and refuses

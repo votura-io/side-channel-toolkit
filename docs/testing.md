@@ -609,13 +609,25 @@ QEMU models neither the DWT nor the register that turns it on.
 ## Wiping (`wipe`)
 
 - Every length from 0 to 39 at every start from 0 to 8, and buffers of 64 KB to 200 KB at starts
-  that are not aligned, must be zero after a wipe, and nothing around them may change. Since 0.2.3
-  a wipe is a `memset` followed by an empty block of inline assembly that takes its address, which
-  the compiler must take as reading the bytes. In the disassembly of release builds for AArch64 and
-  x86-64 (16 December), the `memset` of an array on the stack that nothing read again disappeared
-  without the block and stayed with it. No test here catches a compiler that drops a wipe: they all
-  pass without the block, since the allocator below reads each block it frees and the arrays of the
-  stack tests escape through `black_box`.
+  that are not aligned, must be zero after a wipe, and nothing around them may change.
+- **The compiler keeps the writes.** Since 0.2.3 a wipe is a `memset` followed by an empty block of
+  inline assembly that takes its address, which the compiler must take as reading the bytes, and a
+  compiler fence. A test holds a key in an array that it passes to a function of its own, which
+  keeps no pointer to it, and wipes the array before it returns, where nothing reads it again. A
+  twin does the same with plain writes. CI runs the test on stable in release with fat LTO, which
+  inlines the writes of `wipe` into that function: the key must be gone from the stack, and the twin
+  must leave it there, which shows that the build drops such writes. With neither the block nor the
+  fence after the writes, the test fails, with fat LTO and without it (a `fill_raw` that small is
+  inlined across crates), on an Apple M4 (rustc 1.100.1) and on an AMD EPYC Milan under Linux
+  (1.100.0), and with fat LTO on x86-64 under Rosetta (17 December 2026). Either of the two alone
+  keeps the writes there, on the M4. Only the block does so by a rule of the language: a fence
+  orders the accesses that other threads and signal handlers can make, and that the compiler keeps
+  the writes before it is a property of today's compiler. Rust 1.85 keeps even the plain writes of
+  the twin, so the test runs on stable only. The other tests pass without the block and the fence,
+  since the allocator below reads each block it frees and the arrays of the stack tests escape
+  through `black_box`. The disassembly that 0.2.3 cited, where an array on the stack disappeared
+  with its `memset` without the block, showed no secret left behind: the compiler had removed the
+  writes of the secret to that array too.
 - An allocator that inspects each freed block checks that `Secret`, `Scratch` and `SecretVec`
   hand their memory back as zeros with the feature `zeroize`, and untouched without it. It also
   checks that a plain `Vec` that grows leaves its old values behind, which is why `SecretVec`

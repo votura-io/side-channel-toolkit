@@ -4,6 +4,41 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
+## [Unreleased]
+
+### Added
+
+- A test that the compiler keeps the writes of `wipe` where it drops plain ones. A function holds
+  a key in an array that it passes to another function, which keeps no pointer to it, and wipes
+  the array before it returns, where nothing reads it again. The key must be gone from the stack,
+  and a twin that wipes with plain writes must leave it there, which shows that the build drops
+  such writes. CI runs the test on stable in release with fat LTO, which inlines the writes of
+  `wipe` into that function. It fails if neither the assembly block nor the compiler fence follows
+  the writes, on an Apple M4, on an AMD EPYC Milan under Linux and on x86-64 under Rosetta (rustc
+  1.100). Rust 1.85 keeps even the plain writes there, so the test cannot show anything on it.
+- The ignored test `wipe_speed` also prints the volatile writes of one element at a time with
+  which `zeroize` wipes arrays and vectors.
+
+### Changed
+
+- The docs of `Secret` say that its wipe is the value's own. `zeroize` writes the elements of an
+  array or a vector one at a time, which took 42 µs for 164 KB on an Apple M4, where `wipe` took
+  1.1 to 1.2 µs (`wipe_speed`, two runs). So a large buffer of plain values is better kept in a
+  `SecretVec` or a `Scratch`, and the docs show a type of one's own whose `Zeroize` calls `wipe`,
+  which wipes as fast in a `Secret`.
+
+### Fixed
+
+- The account of the assembly block of `wipe` in 0.2.3. Its CHANGELOG said that without the block
+  the compiler removes the `memset` of an array on the stack that is not read again. In that
+  disassembly the compiler had removed the writes of the secret to the array as well, so no
+  secret was left behind. In the new test, where an array does hold a secret, the compiler fence
+  that follows the writes keeps them on its own too (an Apple M4, rustc 1.100.1), which the
+  language does not promise, and the block keeps them by the semantics of inline assembly.
+  `docs/testing.md` and `docs/threat-model.md` say so.
+- The speedup that 0.2.3 gave for a wipe of 4 KB to 164 KB, two to five times. In its six runs
+  of `wipe_speed` it was 2.0 to 2.3 times on the EPYC and 3.8 to 5.7 times on the M4.
+
 ## [0.2.3] - 2026-12-17
 
 `wipe` writes with `memset`, followed by a block of inline assembly that the compiler must take as

@@ -155,9 +155,9 @@ default, makes the drops and `wipe_stack_after` wipe by themselves (`ENABLED`). 
   microcontrollers, `/proc/self/smaps` on Linux, a refused lock under `ulimit -l 0`, a forked child
   that must read zeros, and the table of Windows Error Reporting
   ([testing.md](testing.md#wiping-wipe)). CI runs these tests in release builds as well as debug
-  ones. That the compiler keeps the writes rests on the semantics of inline assembly and on a
-  reading of the disassembly, since the tests pass without the assembly block too. That a dump on
-  Windows really lacks the bytes is not tested.
+  ones. That the compiler keeps the writes rests on the semantics of inline assembly, and a test
+  that CI runs on stable with fat LTO fails if neither the assembly block nor the compiler fence
+  follows them (rustc 1.100). That a dump on Windows really lacks the bytes is not tested.
 
 ## `mask`
 
