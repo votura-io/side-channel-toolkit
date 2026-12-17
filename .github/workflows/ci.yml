@@ -193,28 +193,6 @@ jobs:
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
 
-  # A temporary diagnostic, for 0.2.4 only: whether the tests of `Mask::lt` on `u64`, which flag
-  # now and then on macOS runners at a million measurements of about 50 steps of the coarse clock,
-  # flag at the batch of about 600 steps as well (docs/timing.md). Its verdicts never fail the
-  # workflow.
-  timing-diag:
-    strategy:
-      fail-fast: false
-      matrix:
-        repeat: [1, 2, 3, 4, 5, 6]
-    runs-on: macos-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-      - run: sysctl -n machdep.cpu.brand_string hw.model || true
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-      - name: the self-test at its batch of about 600 steps, a million measurements of Mask::lt
-        run: >-
-          cargo run --locked --release --features timing --example timing_selftest --
-          --measurements 1000000 "lt and select, u64" || true
-
   # The tests on x86, RISC-V 64, PowerPC 64 and s390x: natively for x86, under QEMU's user mode for
   # the others, in the Debian release that scripts/cross-test.sh was written against.
   cross:

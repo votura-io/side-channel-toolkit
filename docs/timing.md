@@ -129,6 +129,31 @@ Seen on GitHub's runners so far:
   control). Every planted leak showed, at 38.4 or more. So on these runners the random start
   weakens the effect at 50 steps and does not remove it, and the batch of about 600 steps for
   clocks whose readings repeat stays.
+- **The flags at 50 steps, followed up, 17 December.** Four more runs of CI tried the self-test and
+  a diagnostic at 50 steps on GitHub's macOS runners, a million measurements a test. In the
+  self-test, `Mask::lt` on `u64` flagged in 10 of its 16 runs at batches of 2,560 to 2,768 calls
+  (|t| 5.16 to 39.12) and in none of 7 at 840 to 2,227 calls. Controls flagged as well as clean
+  tests (up to 14.49), every flag was on a cropped statistic, at 29.3 % to 82.3 %, and the mean
+  times of the two classes differed by at most 0.0011 ticks a call. So these are false alarms of the
+  procedure on these machines, not a leak of `Mask::lt`. The diagnostic, a copy of the loop of
+  measurements, flagged one of its 33 runs of that target with the analysis of `timing`, a clean one
+  at 2,768 calls (|t| 5.10, cropped at 64.6 %), none of the others at 820 to 2,768 calls, four of
+  them with the call not inlined, and one of its 2 runs of `Mask::eq` on bytes (|t| 23.33, cropped
+  at 29.3 %). Before that, with four statistics of its own, it had changed one part of the loop at a
+  time, the random start, the opening batch and the place of the kept input, in 21 runs of that
+  target at 592 to 1,988 calls, the largest |t| 4.51 in a control. In the fourth run three runners
+  ran `Test::run` with the self-test's closures twelve times, alternating with the copy at the batch
+  that it chose (820 to 2,577 calls), and neither flagged (|t| at most 4.33), and in the copy's runs
+  the shares of the two classes at each of the fewest steps that a measurement lasted differed by at
+  most 0.14 percentage points. The flags came at the largest batches, but how often they came also
+  changed from one run of CI to the next, from 6 of 6 clean tests in the first to none of 12 tests
+  in the fourth, which these runs cannot tell apart. What makes a control flag here, where the class
+  of each measurement is drawn at random, was not found. In a fifth run, at the batch of about 600
+  steps that the self-test keeps, five runners ran it the same way, the clean test and the control
+  of `Mask::lt` on `u64` at a million measurements each, and none of the 10 flagged (|t| at most
+  2.63, at 10,240 to 33,666 calls, 169 to 620 steps). Since the flags at 50 steps had stayed away in
+  the fourth run as well, this shows that they did not come at 600 steps, not that 600 steps keep
+  them away. The batch stays at about 600 steps.
 
 Seen on the AMD EPYC (Zen 3) virtual machine of the measurements above, shared with other
 programs: on 10 and 11 December voleith ran a copy of this module's loop of measurements there,

@@ -151,8 +151,9 @@ also run under QEMU on five microcontrollers and on 32-bit Arm, RISC-V 64, Power
 Linux, and natively on 32-bit x86. The masking gadgets, modulo 2^k and modulo a prime, also pass
 a probing check on every value of their randomness or a sample of it, as does the drawing of a
 shuffle, and both a simulation of their compiled code for the Cortex-M0, M3, M4 and M33 and for
-RV32. The countermeasures of `fault` pass a campaign of every single fault for the same
-processors, of every model of the simulation, flips of the bits of instructions included. The
+RV32. The countermeasures of `fault` pass a campaign of every single fault for the same processors,
+of every model of the simulation, flips of the bits of instructions included, and one run on the
+processor itself on x86-64 and AArch64 Linux, of the same models but flips of loads and stores. The
 interpreters of the simulation run 20 functions compiled for each target to the results that the
 host computes, the Thumb-2 one agrees with QEMU on every instruction of the DSP extension, and the
 RV32 one on every instruction that it runs.

@@ -100,10 +100,6 @@ name = "timing_repeated_values"
 required-features = ["timing"]
 
 [[example]]
-name = "timing_diag"
-required-features = ["timing"]
-
-[[example]]
 name = "asmcheck_probes"
 crate-type = ["cdylib"]
 required-features = ["std"]

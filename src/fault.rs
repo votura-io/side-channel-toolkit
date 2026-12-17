@@ -58,11 +58,12 @@
 //! On x86-64 and AArch64, `tests/fault_native.rs` injects the faults of the same models but the
 //! flipped bits of loads and stores into the code as it runs on Linux, through `ptrace`. There the
 //! combination and the release are assembly too since 0.2.4: on x86-64 the compiled combination
-//! passed under 9 of 13,389 faults, and the compiled release let the secret out under 286 of
-//! 58,259. No fault makes the assembly pass or let anything out, on either, nor the compiled
-//! comparison pass. Faults in the caller's moves of the arguments can make the comparison pass too,
-//! by making both lengths zero or both pointers equal, which is the limit above. On other
-//! architectures the code is compiled and nothing checks it.
+//! passed under 9 of 13,389 faults and the compiled release let the secret out under 286 of 58,259,
+//! and on AArch64 the compiled combination passed under 9 of 19,059. No fault makes the assembly
+//! pass or let anything out, on either, nor the compiled comparison pass. Faults in the caller's
+//! moves of the arguments can make the comparison pass too, by making both lengths zero or both
+//! pointers equal, which is the limit above. On other architectures the code is compiled and
+//! nothing checks it.
 
 use crate::barrier;
 

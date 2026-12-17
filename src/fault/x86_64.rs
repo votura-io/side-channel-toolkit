@@ -25,15 +25,15 @@
 //!
 //! The compiled release made its four masks as four comparisons, but inverted all four with one
 //! constant in one register, and a flipped bit of it, or the register reset to zero, opened all
-//! four at once (286 of 58,523 faults let the secret out or made a crash depend on it). Here each
-//! mask is made in a register of its own from a copy of its own, with constants of its own, the
-//! copies before anything else, and the masks before the first byte is loaded. Each byte is in eax
-//! only, loaded by an instruction with no REX prefix, so that a flipped bit of its destination
-//! writes rcx, rdx or rsp instead: the pointer of the output, whose store then faults whatever the
-//! byte, the length, which the loop no longer reads, or the stack pointer. The pointers move and
-//! the loop ends at the end of the secret, in r8. With an index in r8 and the length in rdx, 32
-//! faults loaded a byte into one or the other, and the stores wrote past the output at places that
-//! depend on the byte.
+//! four at once (286 of 58,259 faults let the secret out, 1 made a crash depend on it and 16 a
+//! write past the output). Here each mask is made in a register of its own from a copy of its own,
+//! with constants of its own, the copies before anything else, and the masks before the first byte
+//! is loaded. Each byte is in eax only, loaded by an instruction with no REX prefix, so that a
+//! flipped bit of its destination writes rcx, rdx or rsp instead: the pointer of the output, whose
+//! store then faults whatever the byte, the length, which the loop no longer reads, or the stack
+//! pointer. The pointers move and the loop ends at the end of the secret, in r8. With an index in
+//! r8 and the length in rdx, 32 faults loaded a byte into one or the other, and the stores wrote
+//! past the output at places that depend on the byte.
 
 /// The constants of [`and`], as on 32-bit Arm: two salts with the pass code salted by each, then
 /// the parts of the code, with what a failure changes in them at 4, 7, 9 and 10. The table holds no

@@ -6,14 +6,32 @@ of the maintainer's local time zone.
 
 ## [0.2.4] - 2026-12-18
 
+`fault` has a campaign of every single fault on x86-64 and AArch64, run on the processor itself,
+and its combination and release are assembly there: the compiled combination did not withstand it
+on either, nor the compiled release on x86-64.
+The release also keeps what it writes past its output independent of the secret, which a guard in
+both campaigns now checks and which the compiled release of 0.2.3 did not on the M3, M4 and M33.
 `wipe` has a test in CI that fails if the compiler drops its writes, and the docs of `Secret`
 give what its wipe through `zeroize` costs and how a type of one's own gets the fast one. The
 batch of a coarse clock stays at about 600 steps: on GitHub's macOS runners a batch of 50 steps
-still flagged a constant-time target with the random start of 0.2.3. Two statements of 0.2.3 are
-corrected.
+still flagged a constant-time target with the random start of 0.2.3, and controls flagged too,
+for a cause not found. Two statements of 0.2.3 are corrected.
 
 ### Added
 
+- `tests/fault_native.rs`, a campaign of every single fault on x86-64 and AArch64 Linux, on the
+  processor itself. A child that the test traces with `ptrace` runs `eq_slices`, `Verdict::and` or
+  `release`, and the test steps it to each instruction in turn and skips one to three
+  instructions, flips a bit of the instruction or of a register that it writes, resets that
+  register to zero or sets it to all ones, or takes a conditional branch the other way, the models
+  of the simulation but the flipped bits of loads and stores. The release runs with two secrets
+  that differ in every bit, and neither its output, nor 512 bytes after it, nor whether the run
+  crashes may differ between the two. A job of CI runs it on GitHub's ubuntu-latest and
+  ubuntu-24.04-arm runners, and measures the compiled combination and release for comparison.
+- The same guard after the output in the release's campaign of the simulation.
+- Unit tests, in assembly where there is some, of the combination of every pair of the pass code,
+  its complement, zero, all ones, every code one bit from the pass code and every code of the
+  parts, and of the release of each of those codes at every length up to 40 and at 255.
 - A test that the compiler keeps the writes of `wipe` where it drops plain ones. A function holds
   a key in an array that it passes to another function, which keeps no pointer to it, and wipes
   the array before it returns, where nothing reads it again. The key must be gone from the stack,
@@ -27,6 +45,19 @@ corrected.
 
 ### Changed
 
+- `Verdict::and` and `fault::release` are assembly on x86-64 and AArch64, after that of 32-bit Arm,
+  and `release` is not inlined there. The compiled ones, measured in the portable build that CI runs
+  for comparison (rustc 1.100), did not all withstand the native campaign. On x86-64 the combination
+  passed under 9 of 13,389 faults, and the release let the secret out under 286 of 58,259, made a
+  crash depend on it under 1 and a write past the output under 16: it inverted its four masks with
+  one constant in one register, whose flipped bit or reset opened all four. On AArch64 the
+  combination passed under 9 of 19,059, by a skip or a flipped bit of its last write into w0, where
+  the first code waits on entry, and the release withstood the campaign, 60,114 faults, and is
+  assembly all the same. No fault of the campaign makes the assembly pass, or makes the output, a
+  crash or a write past the output depend on the secret, on either: 3,305 to 3,701 faults of the
+  combination in three cases and 12,015 of the release on x86-64, 4,557 to 4,821 and 13,357 on
+  AArch64. The compiled comparison passes its campaigns on both, 33,983 and 33,146 faults for a
+  difference in the first byte.
 - The docs of `Secret` say that its wipe is the value's own. `zeroize` writes the elements of an
   array or a vector one at a time, which took 42 µs for 164 KB on an Apple M4, where `wipe` took
   1.1 to 1.2 µs (`wipe_speed`, two runs). So a large buffer of plain values is better kept in a
@@ -40,9 +71,23 @@ corrected.
   steps without the random start (|t| up to 34.15) and with it too (up to 7.60, and a control at
   4.98). So the random start weakens the effect there and does not remove it, and the batch stays
   at about 600 steps.
+- `docs/timing.md` follows those flags up. In the self-test at 50 steps, controls of `Mask::lt` on
+  `u64` flagged as well as clean tests, on cropped statistics only, in 10 of 16 runs at the
+  largest batches, so they are false alarms of the procedure on those runners and not a leak. A
+  copy of the loop of measurements that changed one part of it at a time did not reproduce them,
+  nor did `Test::run` on demand, and their cause was not found. At the batch of about 600 steps,
+  which stays, none of 10 runs of the same tests flagged on five runners.
 
 ### Fixed
 
+- `fault::release` on x86-64: the compiled release of 0.2.3, the same code in every build, let the
+  secret out under 286 of 58,259 single faults of the native campaign. It is assembly now (above).
+- `fault::release` on the M3, M4 and M33 wrote past its output at places that depend on the
+  secret under 31 flipped bits of instructions each, which neither the output nor a crash showed.
+  The assembly keeps each byte in r3, and no register one bit from r3 holds an index or a count:
+  the pointers move, and the loop ends at the end of the secret, in r8. In the simulation no single
+  fault of any model makes the release write past its output by the secret on any of the six
+  builds, and the test asserts it.
 - `fault::release` on the Cortex-M0: 55 flips of a bit of an instruction turned an instruction
   into a load or a store through the register that held a byte of the secret, so that whether the
   run crashed depended on the byte, since the Cortex-M0 faults on a word or a halfword at an address

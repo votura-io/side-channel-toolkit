@@ -497,7 +497,7 @@ unsafe fn call_clean(victim: fn()) {
 /// As on x86-64, with x19 to x29.
 #[cfg(target_arch = "aarch64")]
 unsafe fn call_clean(victim: fn()) {
-    // SAFETY: as on x86-64; the frame keeps sp aligned to 16 bytes.
+    // SAFETY: as on x86-64, with a frame that keeps sp aligned to 16 bytes.
     unsafe {
         core::arch::asm!(
             "stp x19, x20, [sp, #-96]!",
