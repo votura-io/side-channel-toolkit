@@ -13,7 +13,9 @@
 //!     [--target lt|eq] [--steps N] [--measurements N] [--no-phase] [--keep zero] [--no-opening]
 //! ```
 //!
-//! Both classes get the fixed input, as in the control of the self-test.
+//! Both classes get the fixed input, as in the control of the self-test, unless `--clean`, which
+//! gives the random class random inputs. The targets other than `lt` change one thing each: what
+//! the random class draws, the fixed input, or what becomes of the result.
 
 #![allow(missing_docs)]
 
@@ -80,7 +82,20 @@ mod diag {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Target {
+        /// `Mask::lt(a, b).select(1, 2)` on `u64`, the result stored by `black_box`: the target
+        /// of the self-test.
         Lt,
+        /// The same, with the random class drawing `b = 0`, so that its result is always 2, as
+        /// that of the fixed class is.
+        LtA0,
+        /// The same, with the fixed class comparing 0 with 1, so that its result is always 1.
+        Lt01,
+        /// The same inputs as `Lt`, the results added up in a register and stored once a batch.
+        LtAcc,
+        /// The same inputs as `Lt`, the mask stored by `black_box` instead of the selection.
+        LtMask,
+        /// `Mask::eq(a, b).select(1, 2)` on `u8`, whose result is almost always the same in both
+        /// classes.
         Eq,
     }
 
@@ -98,14 +113,37 @@ mod diag {
     /// The fixed input of the target, which the control gives both classes.
     fn fixed(target: Target, rng: &mut Rng) -> Input {
         match target {
-            Target::Lt => (shares(0, rng), shares(0, rng)),
+            Target::Lt | Target::LtA0 | Target::LtAcc | Target::LtMask => {
+                (shares(0, rng), shares(0, rng))
+            }
+            Target::Lt01 => (shares(0, rng), shares(1, rng)),
             Target::Eq => (shares(0x5a, rng), shares(0x5a, rng)),
+        }
+    }
+
+    /// The random input of the target.
+    fn random(target: Target, rng: &mut Rng) -> Input {
+        let (a, b) = (rng.next_u64(), rng.next_u64());
+        match target {
+            Target::LtA0 => (shares(a, rng), shares(0, rng)),
+            Target::Eq => (shares(a & 0xff, rng), shares(b & 0xff, rng)),
+            _ => (shares(a, rng), shares(b, rng)),
         }
     }
 
     #[inline(never)]
     fn op_lt(x: &mut Input) {
         black_box(Mask::lt(join(x.0), join(x.1)).select(1u64, 2u64));
+    }
+
+    #[inline(never)]
+    fn op_lt_mask(x: &mut Input) {
+        let _ = black_box(Mask::lt(join(x.0), join(x.1)));
+    }
+
+    #[inline(never)]
+    fn op_lt_value(x: &mut Input) -> u64 {
+        Mask::lt(join(x.0), join(x.1)).select(1u64, 2u64)
     }
 
     #[inline(never)]
@@ -116,6 +154,7 @@ mod diag {
 
     struct Setup {
         target: Target,
+        clean: bool,
         steps: f64,
         measurements: usize,
         phase: bool,
@@ -183,7 +222,11 @@ mod diag {
 
     fn run(setup: &Setup) {
         let op: fn(&mut Input) = match setup.target {
-            Target::Lt => op_lt,
+            Target::Lt | Target::LtA0 | Target::Lt01 => op_lt,
+            Target::LtMask => op_lt_mask,
+            Target::LtAcc => |x| {
+                black_box(op_lt_value(x));
+            },
             Target::Eq => op_eq,
         };
         let mut rng = Rng::new(0x5eed_0024);
@@ -222,10 +265,13 @@ mod diag {
             inputs.clear();
             for &c in classes[1..].iter().chain(&classes[..1]) {
                 for _ in 0..batch {
-                    let mut pair = core::mem::ManuallyDrop::new([
-                        fixed(setup.target, &mut rng),
-                        fixed(setup.target, &mut rng),
-                    ]);
+                    let other = if setup.clean {
+                        random(setup.target, &mut rng)
+                    } else {
+                        fixed(setup.target, &mut rng)
+                    };
+                    let mut pair =
+                        core::mem::ManuallyDrop::new([other, fixed(setup.target, &mut rng)]);
                     let keep = if setup.keep_by_class {
                         usize::from(c == Class::Fixed)
                     } else {
@@ -257,8 +303,16 @@ mod diag {
                     spin(rng.below(spins));
                 }
                 let start = counter();
-                for input in chunk.iter_mut() {
-                    op(black_box(input));
+                if setup.target == Target::LtAcc {
+                    let mut sum = 0u64;
+                    for input in chunk.iter_mut() {
+                        sum = sum.wrapping_add(op_lt_value(black_box(input)));
+                    }
+                    black_box(sum);
+                } else {
+                    for input in chunk.iter_mut() {
+                        op(black_box(input));
+                    }
                 }
                 let end = counter();
                 records.push(Record {
@@ -274,12 +328,17 @@ mod diag {
         let seconds = started.elapsed().as_secs_f64();
 
         println!(
-            "diag {} phase={} keep={} opening={} steps={}: batch {batch} calls, step {step} \
+            "diag {} {} phase={} keep={} opening={} steps={}: batch {batch} calls, step {step} \
              ticks, {readings:.2} readings a step, {} measurements in {seconds:.1} s",
             match setup.target {
                 Target::Lt => "lt-u64",
+                Target::LtA0 => "lt-u64-a0",
+                Target::Lt01 => "lt-u64-01",
+                Target::LtAcc => "lt-u64-acc",
+                Target::LtMask => "lt-u64-mask",
                 Target::Eq => "eq-u8",
             },
+            if setup.clean { "clean" } else { "control" },
             if setup.phase { "on" } else { "off" },
             if setup.keep_by_class { "class" } else { "zero" },
             if setup.opening { "on" } else { "off" },
@@ -405,6 +464,7 @@ mod diag {
     pub(super) fn main() {
         let mut setup = Setup {
             target: Target::Lt,
+            clean: false,
             steps: 50.0,
             measurements: 1_000_000,
             phase: true,
@@ -417,9 +477,14 @@ mod diag {
                 "--target" => {
                     setup.target = match args.next().as_deref() {
                         Some("eq") => Target::Eq,
+                        Some("lt-a0") => Target::LtA0,
+                        Some("lt01") => Target::Lt01,
+                        Some("lt-acc") => Target::LtAcc,
+                        Some("lt-mask") => Target::LtMask,
                         _ => Target::Lt,
                     }
                 }
+                "--clean" => setup.clean = true,
                 "--steps" => {
                     setup.steps = args.next().and_then(|n| n.parse().ok()).unwrap_or(50.0);
                 }
@@ -436,8 +501,8 @@ mod diag {
                 "--no-opening" => setup.opening = false,
                 _ => {
                     eprintln!(
-                        "usage: timing_diag [--target lt|eq] [--steps N] [--measurements N] \
-                         [--no-phase] [--keep zero] [--no-opening]"
+                        "usage: timing_diag [--target lt|lt-a0|lt01|lt-acc|lt-mask|eq] [--clean] \
+                         [--steps N] [--measurements N] [--no-phase] [--keep zero] [--no-opening]"
                     );
                     std::process::exit(2);
                 }

@@ -211,16 +211,17 @@ jobs:
         with:
           toolchain: stable
       - run: cargo build --locked --release --features timing --example timing_diag
-      - name: the procedure of timing, then one part out at a time
+      - name: the clean test, then one thing changed at a time
         shell: bash
         run: |
           d=target/release/examples/timing_diag
-          $d
-          $d --keep zero
-          $d --no-phase
-          $d --no-phase --keep zero
-          $d --no-opening
-          $d --target eq
+          $d --clean --target lt
+          $d --clean --target lt-a0
+          $d --clean --target lt01
+          $d --clean --target lt-acc
+          $d --clean --target lt-mask
+          $d --clean --target eq
+          $d --target lt
       - name: the self-test at 50 steps, the target alone, a million measurements
         shell: bash
         run: |
