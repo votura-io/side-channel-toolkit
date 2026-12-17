@@ -1,8 +1,8 @@
-//! Single faults in the countermeasures of `fault` on x86-64 and AArch64, on the processor itself:
-//! the simulation of `leakage` covers 32-bit Arm and RV32 only. On both, `Verdict::and` and
-//! `release` are assembly and `eq_slices` compiled code. Built with
-//! `RUSTFLAGS="--cfg side_channel_toolkit_portable"`, the tests measure the compiled versions of
-//! all three instead.
+//! Single faults in the countermeasures of `fault` on x86-64, AArch64 and x86, on the processor
+//! itself: the simulation of `leakage` covers 32-bit Arm and RV32 only. On x86-64 and AArch64,
+//! `Verdict::and` and `release` are assembly and `eq_slices` compiled code, on x86 all three are
+//! compiled code. Built with `RUSTFLAGS="--cfg side_channel_toolkit_portable"`, the tests measure
+//! the compiled versions of all three instead.
 //!
 //! Each run forks a child that the test traces with `ptrace`. The child stops, then calls a
 //! countermeasure through a pointer, so that it runs the function as compiled, not inlined into
@@ -11,29 +11,37 @@
 //! memory, stops it at the first instruction of the function, steps it one instruction at a time
 //! to the one that the fault picks, changes one thing and lets it run to its end: a skip of one,
 //! two or three instructions, a flip of a bit of the instruction as it is fetched, a flip of a bit
-//! of a register that the instruction wrote, that register reset to zero or set to all ones, and a
-//! conditional branch taken the other way. The faults cover every instruction that a run executes
-//! inside the function, as in the simulation. A run that the processor stops with a signal, or
-//! that does not end within five seconds, counts as a crash. The faults of a campaign run on all
-//! the processors of the machine, each thread tracing the children that it forks.
+//! of a register that the instruction wrote, that register reset to zero or set to all ones, a
+//! conditional branch taken the other way, a flip of one of the flags before the instruction, and
+//! a flip of a bit of a value that the instruction loads or stores. The faults cover every
+//! instruction that a run executes inside the function, as in the simulation. A run that the
+//! processor stops with a signal, or that does not end within five seconds, counts as a crash. The
+//! faults of a campaign run on all the processors of the machine, each thread tracing the children
+//! that it forks.
+//!
+//! A flipped flag stays flipped until an instruction writes the flags again, so that the flips
+//! before every instruction reach every condition that reads them: of a conditional branch, a
+//! conditional select or set (`cmov`, `setcc`, `csel`, `cset`) and an addition or subtraction with
+//! carry (`sbb`, `adc`). The memory that an instruction loads or stores, and the registers that it
+//! writes, come from its decoded operands, not from what changed in a run: a failed release
+//! stores zeros over zeros. A flip of a value loaded changes the memory for that instruction alone,
+//! a flip of a value stored changes it after the instruction.
 //!
 //! The comparison and the combination must not pass on failed inputs. The release, on a failed
 //! verdict, runs twice for each fault, with two secrets that differ in every bit, and neither its
 //! output, nor what it writes to a guard of 512 bytes after the output, nor whether it crashes may
 //! differ between the two.
 //!
-//! Not covered here, unlike in the simulation: flips of a bit of a value loaded or stored, and the
-//! condition of a conditional select or set (`cmov`, `setcc`, `csel`, `cset`), whose condition only
-//! a flip of a bit of the flags register or of the instruction can change.
-//!
 //! ```text
 //! cargo test --release --features asmcheck,lock --test fault_native -- --ignored --nocapture \
 //!     --test-threads=1
 //! ```
+//!
+//! On x86, with `--target i686-unknown-linux-gnu` on x86-64 Linux with the 32-bit C library.
 
 #![cfg(all(
     target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86"),
     feature = "asmcheck",
     feature = "lock"
 ))]
@@ -118,7 +126,7 @@ fn victim_release() {
 // ---------------------------------------------------------------------------------------------
 // Registers and memory of the child.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 type Regs = libc::user_regs_struct;
 
 #[cfg(target_arch = "aarch64")]
@@ -131,7 +139,7 @@ struct Regs {
     pstate: u64,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 fn get_regs(pid: libc::pid_t) -> Regs {
     // SAFETY: a zeroed register file is valid, and the call writes it.
     unsafe {
@@ -141,7 +149,7 @@ fn get_regs(pid: libc::pid_t) -> Regs {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 fn set_regs(pid: libc::pid_t, regs: &Regs) {
     // SAFETY: the call reads the register file.
     unsafe {
@@ -195,6 +203,16 @@ fn set_pc(regs: &mut Regs, pc: u64) {
     regs.rip = pc;
 }
 
+#[cfg(target_arch = "x86")]
+fn pc(regs: &Regs) -> u64 {
+    regs.eip as u32 as u64
+}
+
+#[cfg(target_arch = "x86")]
+fn set_pc(regs: &mut Regs, pc: u64) {
+    regs.eip = pc as u32 as i32;
+}
+
 #[cfg(target_arch = "aarch64")]
 fn pc(regs: &Regs) -> u64 {
     regs.pc
@@ -203,6 +221,23 @@ fn pc(regs: &Regs) -> u64 {
 #[cfg(target_arch = "aarch64")]
 fn set_pc(regs: &mut Regs, pc: u64) {
     regs.pc = pc;
+}
+
+/// The bits of the flags that a fault may flip: CF, PF, AF, ZF, SF and OF of eflags, or N, Z, C and
+/// V of pstate.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+const FLAGS: [u32; 6] = [0, 2, 4, 6, 7, 11];
+#[cfg(target_arch = "aarch64")]
+const FLAGS: [u32; 4] = [31, 30, 29, 28];
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn flip_flag(regs: &mut Regs, bit: u32) {
+    regs.eflags ^= 1 << bit;
+}
+
+#[cfg(target_arch = "aarch64")]
+fn flip_flag(regs: &mut Regs, bit: u32) {
+    regs.pstate ^= 1 << bit;
 }
 
 /// The general-purpose registers that a fault on a result may change.
@@ -237,6 +272,31 @@ fn set_gpr(regs: &mut Regs, i: usize, value: u64) {
     *slot = value;
 }
 
+#[cfg(target_arch = "x86")]
+fn gprs(regs: &Regs) -> Vec<u64> {
+    [
+        regs.eax, regs.ebx, regs.ecx, regs.edx, regs.esi, regs.edi, regs.ebp, regs.esp,
+    ]
+    .iter()
+    .map(|&r| r as u32 as u64)
+    .collect()
+}
+
+#[cfg(target_arch = "x86")]
+fn set_gpr(regs: &mut Regs, i: usize, value: u64) {
+    let slot = match i {
+        0 => &mut regs.eax,
+        1 => &mut regs.ebx,
+        2 => &mut regs.ecx,
+        3 => &mut regs.edx,
+        4 => &mut regs.esi,
+        5 => &mut regs.edi,
+        6 => &mut regs.ebp,
+        _ => &mut regs.esp,
+    };
+    *slot = value as u32 as i32;
+}
+
 #[cfg(target_arch = "aarch64")]
 fn gprs(regs: &Regs) -> Vec<u64> {
     let mut all = regs.x.to_vec();
@@ -253,33 +313,36 @@ fn set_gpr(regs: &mut Regs, i: usize, value: u64) {
     }
 }
 
-fn peek(pid: libc::pid_t, address: u64) -> u64 {
+/// The bytes of a word that `ptrace` reads or writes.
+const WORD: u64 = core::mem::size_of::<usize>() as u64;
+
+fn peek(pid: libc::pid_t, address: u64) -> usize {
     // SAFETY: a read of a word of the child's memory.
-    unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, pid, address as usize, 0usize) as u64 }
+    unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, pid, address as usize, 0usize) as usize }
 }
 
-fn poke(pid: libc::pid_t, address: u64, word: u64) {
+fn poke(pid: libc::pid_t, address: u64, word: usize) {
     // SAFETY: a write of a word of the child's memory, its code included.
     unsafe {
-        libc::ptrace(libc::PTRACE_POKEDATA, pid, address as usize, word as usize);
+        libc::ptrace(libc::PTRACE_POKEDATA, pid, address as usize, word);
     }
 }
 
 fn read_bytes(pid: libc::pid_t, address: u64, len: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(len + 8);
-    let start = address & !7;
+    let mut bytes = Vec::with_capacity(len + 2 * WORD as usize);
+    let start = address & !(WORD - 1);
     let mut at = start;
     while at < address + len as u64 {
         bytes.extend_from_slice(&peek(pid, at).to_le_bytes());
-        at += 8;
+        at += WORD;
     }
     let skip = (address - start) as usize;
     bytes[skip..skip + len].to_vec()
 }
 
 fn write_bytes(pid: libc::pid_t, address: u64, data: &[u8]) {
-    let start = address & !7;
-    let end = (address + data.len() as u64 + 7) & !7;
+    let start = address & !(WORD - 1);
+    let end = (address + data.len() as u64 + WORD - 1) & !(WORD - 1);
     let mut at = start;
     while at < end {
         let mut word = peek(pid, at).to_le_bytes();
@@ -289,8 +352,8 @@ fn write_bytes(pid: libc::pid_t, address: u64, data: &[u8]) {
                 *b = data[(a - address) as usize];
             }
         }
-        poke(pid, at, u64::from_le_bytes(word));
-        at += 8;
+        poke(pid, at, usize::from_le_bytes(word));
+        at += WORD;
     }
 }
 
@@ -304,23 +367,413 @@ fn code(address: u64, len: usize) -> Vec<u8> {
     unsafe { core::slice::from_raw_parts(address as *const u8, len).to_vec() }
 }
 
-/// The length of the instruction at `address`, and the target of a conditional branch there.
-#[cfg(target_arch = "x86_64")]
-fn decode(address: u64) -> (usize, Option<u64>) {
-    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+/// Memory that an instruction reads or writes: its first byte, how many bytes, and whether the
+/// instruction loads them, stores them or both.
+#[derive(Clone, Copy, Debug)]
+struct Access {
+    address: u64,
+    size: usize,
+    load: bool,
+    store: bool,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn instruction(address: u64) -> iced_x86::Instruction {
+    use iced_x86::{Decoder, DecoderOptions};
     let bytes = code(address, 15);
-    let mut decoder = Decoder::with_ip(64, &bytes, address, DecoderOptions::NONE);
-    let instruction = decoder.decode();
+    let bitness = usize::BITS;
+    Decoder::with_ip(bitness, &bytes, address, DecoderOptions::NONE).decode()
+}
+
+/// The length of the instruction at `address`, and the target of a conditional branch there.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn decode(address: u64) -> (usize, Option<u64>) {
+    use iced_x86::FlowControl;
+    let instruction = instruction(address);
     let target = (instruction.flow_control() == FlowControl::ConditionalBranch)
         .then(|| instruction.near_branch_target());
     (instruction.len(), target)
 }
 
+/// The place in `gprs` of a general-purpose register, or of the register that contains it.
+#[cfg(target_arch = "x86_64")]
+fn gpr_index(register: iced_x86::Register) -> Option<usize> {
+    use iced_x86::Register::*;
+    [
+        RAX, RBX, RCX, RDX, RSI, RDI, RBP, RSP, R8, R9, R10, R11, R12, R13, R14, R15,
+    ]
+    .iter()
+    .position(|&r| r == register.full_register())
+}
+
+#[cfg(target_arch = "x86")]
+fn gpr_index(register: iced_x86::Register) -> Option<usize> {
+    use iced_x86::Register::*;
+    [EAX, EBX, ECX, EDX, ESI, EDI, EBP, ESP]
+        .iter()
+        .position(|&r| r == register.full_register32())
+}
+
+/// The general-purpose registers, by their places in `gprs`, that the instruction at `address`
+/// writes, whether or not their values change.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn writes(address: u64) -> Vec<usize> {
+    use iced_x86::{InstructionInfoFactory, OpAccess};
+    let instruction = instruction(address);
+    let mut factory = InstructionInfoFactory::new();
+    factory
+        .info(&instruction)
+        .used_registers()
+        .iter()
+        .filter(|used| {
+            matches!(
+                used.access(),
+                OpAccess::Write
+                    | OpAccess::ReadWrite
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadCondWrite
+            )
+        })
+        .filter_map(|used| gpr_index(used.register()))
+        .collect()
+}
+
+/// The memory that the instruction at `at` reads or writes when it runs with `regs`. On x86 the
+/// base of fs or gs is not at hand, and an access through either panics.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn accesses(at: u64, regs: &Regs) -> Vec<Access> {
+    use iced_x86::{InstructionInfoFactory, OpAccess, Register};
+    let instruction = instruction(at);
+    let values = gprs(regs);
+    let mut factory = InstructionInfoFactory::new();
+    factory
+        .info(&instruction)
+        .used_memory()
+        .iter()
+        .filter_map(|used| {
+            let (load, store) = match used.access() {
+                OpAccess::Read | OpAccess::CondRead => (true, false),
+                OpAccess::Write | OpAccess::CondWrite => (false, true),
+                OpAccess::ReadWrite | OpAccess::ReadCondWrite => (true, true),
+                _ => return None,
+            };
+            let size = used.memory_size().size();
+            if size == 0 {
+                return None;
+            }
+            let address = used
+                .virtual_address(0, |register, _, _| match register {
+                    Register::ES | Register::CS | Register::SS | Register::DS => Some(0),
+                    #[cfg(target_arch = "x86_64")]
+                    Register::FS => Some(regs.fs_base),
+                    #[cfg(target_arch = "x86_64")]
+                    Register::GS => Some(regs.gs_base),
+                    _ => {
+                        let value = values[gpr_index(register)?];
+                        match register.size() {
+                            8 => Some(value),
+                            4 => Some(value as u32 as u64),
+                            2 => Some(value as u16 as u64),
+                            _ => None,
+                        }
+                    }
+                })
+                .unwrap_or_else(|| panic!("the address of `{instruction}` at {at:#x}"));
+            Some(Access {
+                address,
+                size,
+                load,
+                store,
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_arch = "aarch64")]
+fn word(address: u64) -> u32 {
+    u32::from_le_bytes(code(address, 4).try_into().expect("4 bytes"))
+}
+
+/// The sign extension of the low `bits` bits of `value`.
+#[cfg(target_arch = "aarch64")]
+fn sign(value: u32, bits: u32) -> i64 {
+    ((value << (32 - bits)) as i32 >> (32 - bits)) as i64
+}
+
+/// Where a load or a store of AArch64 finds its address: a base register, 31 for sp, or the pc,
+/// plus an offset, a constant or a register extended and shifted.
+#[cfg(target_arch = "aarch64")]
+#[derive(Debug)]
+enum Offset {
+    Constant(i64),
+    Register { rm: usize, option: u32, shift: u32 },
+}
+
+/// A load or a store of AArch64, from the encodings of the group "Loads and Stores" of the Arm
+/// Architecture Reference Manual: `count` consecutive accesses of `size` bytes each, at the base
+/// plus the offset (the base alone for a post-index), the general-purpose registers that a load
+/// writes, and whether the base is written back.
+#[cfg(target_arch = "aarch64")]
+#[derive(Debug)]
+struct Form {
+    base: Option<usize>,
+    offset: Offset,
+    size: usize,
+    count: usize,
+    load: bool,
+    store: bool,
+    targets: Vec<usize>,
+    writeback: bool,
+}
+
+/// The load or store that `w` encodes, if it is one that accesses memory. Panics on the forms that
+/// it does not know (single structures, atomics, exclusives, memory tags, pointer
+/// authentication), so that no campaign leaves an access out without saying so.
+#[cfg(target_arch = "aarch64")]
+fn form(w: u32) -> Option<Form> {
+    if (w >> 25) & 0b101 != 0b100 {
+        return None;
+    }
+    fn unknown(w: u32) -> ! {
+        panic!("a load or store that the decoder does not know: {w:#010x}")
+    }
+    let rt = (w & 31) as usize;
+    let rn = ((w >> 5) & 31) as usize;
+    let vector = (w >> 26) & 1 == 1;
+    let op2 = (w >> 23) & 3;
+    // as a register that a load writes, 31 is the zero register
+    let gpr = |r: usize| (!vector && r != 31).then_some(r);
+    match (w >> 28) & 3 {
+        // a single register
+        0b11 => {
+            let size = (w >> 30) & 3;
+            let (bytes, load) = match ((w >> 22) & 3, vector, size) {
+                (0, _, s) => (1usize << s, false),
+                (1, _, s) => (1 << s, true),
+                // PRFM, PRFUM: a hint, no access
+                (2, false, 3) => return None,
+                (2, false, s) => (1 << s, true),
+                (3, false, s) if s < 2 => (1 << s, true),
+                (2, true, 0) => (16, false),
+                (3, true, 0) => (16, true),
+                _ => unknown(w),
+            };
+            let targets = if load {
+                gpr(rt).into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            let (offset, writeback) = if op2 & 2 == 2 {
+                // unsigned immediate, scaled
+                (
+                    Offset::Constant(((w >> 10) & 0xfff) as i64 * bytes as i64),
+                    false,
+                )
+            } else if (w >> 21) & 1 == 0 {
+                let imm9 = sign((w >> 12) & 0x1ff, 9);
+                match (w >> 10) & 3 {
+                    // unscaled, unprivileged
+                    0 | 2 => (Offset::Constant(imm9), false),
+                    // post-index
+                    1 => (Offset::Constant(0), true),
+                    // pre-index
+                    _ => (Offset::Constant(imm9), true),
+                }
+            } else if (w >> 10) & 3 == 2 {
+                let shift = if (w >> 12) & 1 == 1 {
+                    bytes.trailing_zeros()
+                } else {
+                    0
+                };
+                let offset = Offset::Register {
+                    rm: ((w >> 16) & 31) as usize,
+                    option: (w >> 13) & 7,
+                    shift,
+                };
+                (offset, false)
+            } else {
+                unknown(w)
+            };
+            Some(Form {
+                base: Some(rn),
+                offset,
+                size: bytes,
+                count: 1,
+                load,
+                store: !load,
+                targets,
+                writeback,
+            })
+        }
+        // a pair of registers
+        0b10 => {
+            let load = (w >> 22) & 1 == 1;
+            let bytes: usize = match ((w >> 30) & 3, vector) {
+                (0, _) => 4,
+                // LDPSW
+                (1, false) if load => 4,
+                (1, true) => 8,
+                (2, false) => 8,
+                (2, true) => 16,
+                _ => unknown(w),
+            };
+            let imm7 = sign((w >> 15) & 0x7f, 7) * bytes as i64;
+            let (offset, writeback) = match op2 {
+                // no-allocate, signed offset
+                0 | 2 => (imm7, false),
+                // post-index
+                1 => (0, true),
+                // pre-index
+                _ => (imm7, true),
+            };
+            let rt2 = ((w >> 10) & 31) as usize;
+            let targets = if load {
+                [rt, rt2].into_iter().filter_map(gpr).collect()
+            } else {
+                Vec::new()
+            };
+            Some(Form {
+                base: Some(rn),
+                offset: Offset::Constant(offset),
+                size: bytes,
+                count: 2,
+                load,
+                store: !load,
+                targets,
+                writeback,
+            })
+        }
+        // a load of a literal
+        0b01 if op2 & 2 == 0 => {
+            let bytes = match ((w >> 30) & 3, vector) {
+                (0, _) => 4,
+                (1, _) => 8,
+                // LDRSW
+                (2, false) => 4,
+                (2, true) => 16,
+                // PRFM: a hint, no access
+                _ => return None,
+            };
+            Some(Form {
+                base: None,
+                offset: Offset::Constant(sign((w >> 5) & 0x7_ffff, 19) * 4),
+                size: bytes,
+                count: 1,
+                load: true,
+                store: false,
+                targets: gpr(rt).into_iter().collect(),
+                writeback: false,
+            })
+        }
+        // several registers of Advanced SIMD, LD1 to LD4 and ST1 to ST4 of multiple structures
+        0b00 if vector && w >> 31 == 0 && op2 & 2 == 0 => {
+            let registers = match (w >> 12) & 0xf {
+                0b0111 => 1,
+                0b1000 | 0b1010 => 2,
+                0b0100 | 0b0110 => 3,
+                0b0000 | 0b0010 => 4,
+                _ => unknown(w),
+            };
+            let load = (w >> 22) & 1 == 1;
+            Some(Form {
+                base: Some(rn),
+                offset: Offset::Constant(0),
+                size: registers * if (w >> 30) & 1 == 1 { 16 } else { 8 },
+                count: 1,
+                load,
+                store: !load,
+                targets: Vec::new(),
+                writeback: op2 == 1,
+            })
+        }
+        _ => unknown(w),
+    }
+}
+
+/// The general-purpose registers, by their places in `gprs`, that the instruction at `address`
+/// writes, whether or not their values change: the destinations of loads and of data processing,
+/// a base written back, and the link register of a call. Others, such as moves from vector
+/// registers, are found by what changes in a run.
+#[cfg(target_arch = "aarch64")]
+fn writes(address: u64) -> Vec<usize> {
+    let w = word(address);
+    if let Some(form) = form(w) {
+        let mut written = form.targets;
+        if form.writeback {
+            written.extend(form.base);
+        }
+        return written;
+    }
+    let rd = (w & 31) as usize;
+    let flags = (w >> 29) & 1 == 1;
+    // the zero register, or sp where the encoding says so
+    let destination =
+        |sp: bool| -> Vec<usize> { if rd != 31 || sp { vec![rd] } else { Vec::new() } };
+    if (w >> 26) & 7 == 0b100 {
+        // data processing with an immediate
+        match (w >> 23) & 7 {
+            // add, sub: sp unless they set the flags
+            0b010 | 0b011 => destination(!flags),
+            // and, orr, eor: sp, ands: the zero register
+            0b100 => destination((w >> 29) & 3 != 3),
+            _ => destination(false),
+        }
+    } else if (w >> 25) & 7 == 0b101 {
+        // data processing on registers
+        if (w >> 21) & 0xff == 0b1101_0010 {
+            // ccmp, ccmn: the flags alone
+            Vec::new()
+        } else if (w >> 24) & 0x1f == 0b01011 && (w >> 21) & 1 == 1 {
+            // add, sub with an extended register: sp unless they set the flags
+            destination(!flags)
+        } else {
+            destination(false)
+        }
+    } else if w >> 26 == 0b10_0101 || w & 0xffff_fc1f == 0xd63f_0000 {
+        // bl, blr
+        vec![30]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The memory that the instruction at `at` reads or writes when it runs with `regs`.
+#[cfg(target_arch = "aarch64")]
+fn accesses(at: u64, regs: &Regs) -> Vec<Access> {
+    let Some(form) = form(word(at)) else {
+        return Vec::new();
+    };
+    let value = |r: usize| if r == 31 { regs.sp } else { regs.x[r] };
+    let base = form.base.map_or(at, value);
+    let offset = match form.offset {
+        Offset::Constant(offset) => offset as u64,
+        Offset::Register { rm, option, shift } => {
+            let index = if rm == 31 { 0 } else { regs.x[rm] };
+            let extended = match option {
+                // UXTW
+                0b010 => index as u32 as u64,
+                // SXTW
+                0b110 => index as u32 as i32 as i64 as u64,
+                // LSL, SXTX
+                _ => index,
+            };
+            extended << shift
+        }
+    };
+    let address = base.wrapping_add(offset);
+    (0..form.count)
+        .map(|i| Access {
+            address: address + (i * form.size) as u64,
+            size: form.size,
+            load: form.load,
+            store: form.store,
+        })
+        .collect()
+}
+
 #[cfg(target_arch = "aarch64")]
 fn decode(address: u64) -> (usize, Option<u64>) {
-    let word = u32::from_le_bytes(code(address, 4).try_into().expect("4 bytes"));
-    let sign =
-        |value: u32, bits: u32| -> i64 { ((value << (32 - bits)) as i32 >> (32 - bits)) as i64 };
+    let word = word(address);
     let target = if word & 0xff00_0010 == 0x5400_0000 {
         // b.cond: imm19 at 5
         Some((address as i64 + 4 * sign((word >> 5) & 0x7_ffff, 19)) as u64)
@@ -336,7 +789,7 @@ fn decode(address: u64) -> (usize, Option<u64>) {
     (4, target)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 const BREAKPOINT: &[u8] = &[0xcc];
 #[cfg(target_arch = "aarch64")]
 const BREAKPOINT: &[u8] = &[0x00, 0x00, 0x20, 0xd4];
@@ -373,12 +826,44 @@ fn range_of(name: &str) -> Range<u64> {
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     None,
-    Skip { step: usize, count: usize },
-    Flip { step: usize, bit: usize },
-    Result { step: usize, reg: usize, bit: usize },
-    Zero { step: usize, reg: usize },
-    Ones { step: usize, reg: usize },
-    Condition { step: usize },
+    Skip {
+        step: usize,
+        count: usize,
+    },
+    Flip {
+        step: usize,
+        bit: usize,
+    },
+    Result {
+        step: usize,
+        reg: usize,
+        bit: usize,
+    },
+    Zero {
+        step: usize,
+        reg: usize,
+    },
+    Ones {
+        step: usize,
+        reg: usize,
+    },
+    Condition {
+        step: usize,
+    },
+    Flag {
+        step: usize,
+        bit: u32,
+    },
+    Load {
+        step: usize,
+        access: usize,
+        bit: usize,
+    },
+    Store {
+        step: usize,
+        access: usize,
+        bit: usize,
+    },
 }
 
 impl Fault {
@@ -390,7 +875,10 @@ impl Fault {
             | Fault::Result { step, .. }
             | Fault::Zero { step, .. }
             | Fault::Ones { step, .. }
-            | Fault::Condition { step } => step,
+            | Fault::Condition { step }
+            | Fault::Flag { step, .. }
+            | Fault::Load { step, .. }
+            | Fault::Store { step, .. } => step,
         }
     }
 
@@ -405,16 +893,20 @@ impl Fault {
             Fault::Zero { .. } => "result reset to zero",
             Fault::Ones { .. } => "result set to all ones",
             Fault::Condition { .. } => "condition taken the other way",
+            Fault::Flag { .. } => "flip of a flag",
+            Fault::Load { .. } => "flip of a bit of a value loaded",
+            Fault::Store { .. } => "flip of a bit of a value stored",
         }
     }
 }
 
-/// One step of a run without a fault, inside the function: where it was, and which registers it
-/// wrote.
+/// One step of a run without a fault, inside the function: where it was, which registers it
+/// wrote, the target of a conditional branch, and the memory that it read or wrote.
 struct Step {
     pc: u64,
     written: Vec<usize>,
     branch: Option<u64>,
+    accesses: Vec<Access>,
 }
 
 enum Outcome {
@@ -450,7 +942,12 @@ fn kill(pid: libc::pid_t) {
 /// The address that the function returns to, at its first instruction.
 #[cfg(target_arch = "x86_64")]
 fn return_address(pid: libc::pid_t, regs: &Regs) -> u64 {
-    peek(pid, regs.rsp)
+    peek(pid, regs.rsp) as u64
+}
+
+#[cfg(target_arch = "x86")]
+fn return_address(pid: libc::pid_t, regs: &Regs) -> u64 {
+    peek(pid, regs.esp as u32 as u64) as u64
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -489,6 +986,31 @@ unsafe fn call_clean(victim: fn()) {
             "pop rbp",
             "pop rbx",
             inout("rax") victim as usize => _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// As on x86-64, with ebx, esi, edi and ebp.
+#[cfg(target_arch = "x86")]
+unsafe fn call_clean(victim: fn()) {
+    // SAFETY: as on x86-64, with four pushes.
+    unsafe {
+        core::arch::asm!(
+            "push ebx",
+            "push esi",
+            "push edi",
+            "push ebp",
+            "xor ebx, ebx",
+            "xor esi, esi",
+            "xor edi, edi",
+            "xor ebp, ebp",
+            "call eax",
+            "pop ebp",
+            "pop edi",
+            "pop esi",
+            "pop ebx",
+            inout("eax") victim as usize => _,
             clobber_abi("C"),
         );
     }
@@ -603,6 +1125,11 @@ fn run(
         }
         let before = gprs(&regs);
         let branch = if inside { decode(here).1 } else { None };
+        let memory = if inside && trace {
+            accesses(here, &regs)
+        } else {
+            Vec::new()
+        };
         let status = single_step(pid);
         if !stopped_by(status, libc::SIGTRAP) {
             kill(pid);
@@ -611,13 +1138,17 @@ fn run(
         if inside {
             if trace {
                 let after = gprs(&get_regs(pid));
-                let written = (0..before.len())
+                let mut written: Vec<usize> = (0..before.len())
                     .filter(|&i| before[i] != after[i])
+                    .chain(writes(here))
                     .collect();
+                written.sort_unstable();
+                written.dedup();
                 steps.push(Step {
                     pc: here,
                     written,
                     branch,
+                    accesses: memory,
                 });
             }
             index += 1;
@@ -695,6 +1226,33 @@ fn apply(pid: libc::pid_t, fault: Fault, here: u64) -> Option<libc::c_int> {
             }
             Some(status)
         }
+        Fault::Flag { bit, .. } => {
+            let mut regs = get_regs(pid);
+            flip_flag(&mut regs, bit);
+            set_regs(pid, &regs);
+            None
+        }
+        Fault::Load { access, bit, .. } => {
+            let at = accesses(here, &get_regs(pid))[access].address + bit as u64 / 8;
+            let original = read_bytes(pid, at, 1)[0];
+            let flipped = original ^ 1 << (bit % 8);
+            write_bytes(pid, at, &[flipped]);
+            let status = single_step(pid);
+            // the flipped bit for this instruction alone, unless it wrote the byte itself
+            if stopped_by(status, libc::SIGTRAP) && read_bytes(pid, at, 1)[0] == flipped {
+                write_bytes(pid, at, &[original]);
+            }
+            Some(status)
+        }
+        Fault::Store { access, bit, .. } => {
+            let at = accesses(here, &get_regs(pid))[access].address + bit as u64 / 8;
+            let status = single_step(pid);
+            if stopped_by(status, libc::SIGTRAP) {
+                let stored = read_bytes(pid, at, 1)[0];
+                write_bytes(pid, at, &[stored ^ 1 << (bit % 8)]);
+            }
+            Some(status)
+        }
     }
 }
 // ---------------------------------------------------------------------------------------------
@@ -719,7 +1277,7 @@ fn faults_of(steps: &[Step]) -> Vec<Fault> {
             faults.push(Fault::Flip { step, bit });
         }
         for &reg in &s.written {
-            for bit in 0..64 {
+            for bit in 0..usize::BITS as usize {
                 faults.push(Fault::Result { step, reg, bit });
             }
             faults.push(Fault::Zero { step, reg });
@@ -727,6 +1285,19 @@ fn faults_of(steps: &[Step]) -> Vec<Fault> {
         }
         if s.branch.is_some() {
             faults.push(Fault::Condition { step });
+        }
+        for bit in FLAGS {
+            faults.push(Fault::Flag { step, bit });
+        }
+        for (access, a) in s.accesses.iter().enumerate() {
+            for bit in 0..a.size * 8 {
+                if a.load {
+                    faults.push(Fault::Load { step, access, bit });
+                }
+                if a.store {
+                    faults.push(Fault::Store { step, access, bit });
+                }
+            }
         }
     }
     faults
