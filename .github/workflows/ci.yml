@@ -193,10 +193,10 @@ jobs:
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
 
-  # A temporary diagnostic, for 0.2.4 only: where the control of `Mask::lt` on `u64` flags on
-  # macOS runners with measurements of about 50 steps of the coarse clock (docs/timing.md). The
-  # example `timing_diag` keeps every measurement and splits the difference of the classes, and
-  # takes out one part of the procedure at a time. Its verdicts never fail the workflow.
+  # A temporary diagnostic, for 0.2.4 only: where the tests of `Mask::lt` on `u64` flag on macOS
+  # runners with measurements of about 50 steps of the coarse clock (docs/timing.md). The example
+  # `timing_diag` measures the way `timing` does, analyzes with `timing::analyze`, and changes one
+  # part of the procedure at a time. Its verdicts never fail the workflow.
   timing-diag:
     strategy:
       fail-fast: false
@@ -211,17 +211,17 @@ jobs:
         with:
           toolchain: stable
       - run: cargo build --locked --release --features timing --example timing_diag
-      - name: the clean test, then one thing changed at a time
+      - name: the procedure and analysis of timing, then one thing changed at a time
         shell: bash
         run: |
           d=target/release/examples/timing_diag
-          $d --clean --target lt
-          $d --clean --target lt-a0
-          $d --clean --target lt01
-          $d --clean --target lt-acc
-          $d --clean --target lt-mask
+          $d --clean
+          $d
+          $d --keep zero
+          $d --clean --call
+          $d --call
+          $d --no-phase
           $d --clean --target eq
-          $d --target lt
       - name: the self-test at 50 steps, the target alone, a million measurements
         shell: bash
         run: |
