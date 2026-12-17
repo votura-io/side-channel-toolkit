@@ -59,6 +59,11 @@
 use crate::barrier;
 
 #[cfg(all(
+    target_arch = "aarch64",
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+))]
+mod aarch64;
+#[cfg(all(
     target_arch = "arm",
     not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
 ))]
@@ -68,14 +73,32 @@ mod arm;
     not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
 ))]
 mod riscv;
+#[cfg(all(
+    target_arch = "x86_64",
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+))]
+mod x86_64;
 
-/// Items of the compiled versions of [`eq_slices`] and [`Verdict::and`], where they are not
-/// assembly: 32-bit Arm runs both in assembly (`fault/arm.rs`) and RV32 the comparison
-/// (`fault/riscv.rs`), outside Miri, MemorySanitizer and the portable build.
+/// Items that the compiled versions of [`eq_slices`] and [`Verdict::and`] share, where either is
+/// compiled: everywhere but 32-bit Arm, which runs both in assembly (`fault/arm.rs`), outside Miri,
+/// MemorySanitizer and the portable build.
 macro_rules! compiled {
     ($($item:item)*) => {$(
         #[cfg(not(all(
             target_arch = "arm",
+            not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+        )))]
+        $item
+    )*};
+}
+
+/// Items of the compiled versions of [`Verdict::and`] and [`release`], where they are not assembly:
+/// 32-bit Arm, x86-64 and AArch64 run both in assembly (`fault/arm.rs`, `fault/x86_64.rs`,
+/// `fault/aarch64.rs`).
+macro_rules! compiled_and_release {
+    ($($item:item)*) => {$(
+        #[cfg(not(all(
+            any(target_arch = "arm", target_arch = "x86_64", target_arch = "aarch64"),
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         )))]
         $item
@@ -145,7 +168,9 @@ compiled! {
     fn part(i: usize, passed: Mask) -> u32 {
         barrier::opaque_u32(passed.select(PASSED[i], PASSED[i] ^ FAILED[i]))
     }
+}
 
+compiled_and_release! {
     /// What the second comparison of a code with the pass code adds to both: the second
     /// comparison is of `code ^ OTHER` with `PASS ^ OTHER`, a computation of its own.
     const OTHER: u32 = 0x5f37_59df;
@@ -195,7 +220,7 @@ impl Verdict {
     #[must_use]
     #[cfg_attr(
         all(
-            target_arch = "arm",
+            any(target_arch = "arm", target_arch = "x86_64", target_arch = "aarch64"),
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         ),
         inline(never)
@@ -206,8 +231,18 @@ impl Verdict {
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         ))]
         return Verdict(arm::and(self.0, other.0));
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+        ))]
+        return Verdict(x86_64::and(self.0, other.0));
+        #[cfg(all(
+            target_arch = "aarch64",
+            not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+        ))]
+        return Verdict(aarch64::and(self.0, other.0));
         #[cfg(not(all(
-            target_arch = "arm",
+            any(target_arch = "arm", target_arch = "x86_64", target_arch = "aarch64"),
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         )))]
         self.and_compiled(other)
@@ -215,7 +250,7 @@ impl Verdict {
 
     /// [`Verdict::and`] in Rust, where it is not assembly.
     #[cfg(not(all(
-        target_arch = "arm",
+        any(target_arch = "arm", target_arch = "x86_64", target_arch = "aarch64"),
         not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
     )))]
     #[inline(always)]
@@ -227,7 +262,7 @@ impl Verdict {
     }
 }
 
-compiled! {
+compiled_and_release! {
     /// A copy of a code stored to memory and loaded back, into a register of its own. The place
     /// holds the code of a failure just before the code: a store of the code that a flipped bit
     /// turns into a load then loads that failure into the register of the code, and not what the
@@ -295,6 +330,13 @@ compiled! {
 /// # Panics
 ///
 /// If `secret` and `out` differ in length.
+#[cfg_attr(
+    all(
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    ),
+    inline(never)
+)]
 pub fn release(verdict: Verdict, secret: &[u8], out: &mut [u8]) {
     assert_eq!(
         secret.len(),
@@ -306,14 +348,24 @@ pub fn release(verdict: Verdict, secret: &[u8], out: &mut [u8]) {
         not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
     ))]
     arm::release(verdict.0, secret, out);
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    ))]
+    x86_64::release(verdict.0, secret, out);
+    #[cfg(all(
+        target_arch = "aarch64",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    ))]
+    aarch64::release(verdict.0, secret, out);
     #[cfg(not(all(
-        target_arch = "arm",
+        any(target_arch = "arm", target_arch = "x86_64", target_arch = "aarch64"),
         not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
     )))]
     compiled_release(verdict.0, secret, out);
 }
 
-compiled! {
+compiled_and_release! {
     /// The compiled version of [`release`], where it is not assembly.
     #[inline(always)]
     fn compiled_release(code: u32, secret: &[u8], out: &mut [u8]) {
@@ -452,7 +504,11 @@ fn eq_slices_compiled(a: &[u8], b: &[u8]) -> Verdict {
 
 #[cfg(test)]
 mod tests {
-    use super::{FAILED, PASSED, Verdict, eq_slices};
+    extern crate std;
+
+    use super::{FAILED, PASSED, Verdict, eq_slices, release};
+    use std::vec;
+    use std::vec::Vec;
 
     #[test]
     fn the_parts_give_the_pass_code() {
@@ -493,6 +549,57 @@ mod tests {
                     distance >= 10,
                     "parts {set:#06b}, failed {failed:#06b}: {distance} bits"
                 );
+            }
+        }
+    }
+
+    /// Codes to combine and release: the pass code, its complement, zero, all ones, every code
+    /// one bit from the pass code and every code that the parts give.
+    fn codes() -> Vec<u32> {
+        let mut codes = vec![Verdict::PASS, !Verdict::PASS, 0, u32::MAX];
+        codes.extend((0..32).map(|k| Verdict::PASS ^ (1 << k)));
+        codes.extend((1u32..16).map(|failed| {
+            (0..4).fold(Verdict::PASS, |acc, i| {
+                acc ^ if failed & (1 << i) != 0 { FAILED[i] } else { 0 }
+            })
+        }));
+        codes
+    }
+
+    /// The code that the parts give when the first verdict passed or not, and the second.
+    fn combined(first: bool, second: bool) -> u32 {
+        let part = |i: usize, passed: bool| PASSED[i] ^ if passed { 0 } else { FAILED[i] };
+        part(0, first) ^ part(1, first) ^ part(2, second) ^ part(3, second)
+    }
+
+    /// In assembly or compiled, the combination of any two codes is the code of its parts, which
+    /// is the pass code only for two passes.
+    #[test]
+    fn the_combination_gives_the_code_of_its_parts() {
+        for &a in &codes() {
+            for &b in &codes() {
+                let code = Verdict(a).and(Verdict(b)).code();
+                let (first, second) = (a == Verdict::PASS, b == Verdict::PASS);
+                assert_eq!(code, combined(first, second), "{a:#010x} and {b:#010x}");
+                assert_eq!(code == Verdict::PASS, first && second);
+            }
+        }
+    }
+
+    /// In assembly or compiled, the release copies the secret for the pass code alone, and writes
+    /// zeros for any other, at every length up to 40 and at 255.
+    #[test]
+    fn the_release_copies_for_the_pass_code_alone() {
+        for len in (0..=40).chain([255]) {
+            let secret: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(29) | 1).collect();
+            for &code in &codes() {
+                let mut out = vec![0x77; len];
+                release(Verdict(code), &secret, &mut out);
+                if code == Verdict::PASS {
+                    assert_eq!(out, secret, "length {len}");
+                } else {
+                    assert_eq!(out, vec![0; len], "length {len}, code {code:#010x}");
+                }
             }
         }
     }

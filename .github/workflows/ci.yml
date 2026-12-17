@@ -369,6 +369,27 @@ jobs:
         env:
           SIDE_CHANNEL_TOOLKIT_LEAKAGE_PROBES: embedded/leakage/target/${{ matrix.target }}/release/leakage-probes
 
+  # Every single fault of the models of tests/fault_native.rs in eq_slices, Verdict::and and
+  # release, injected natively through ptrace on x86-64 and AArch64 Linux, where no simulation
+  # runs the code. The second step measures the compiled code of the combination and the release
+  # (the portable build) for comparison, and fails nothing.
+  fault-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - run: cargo test --locked --release --features asmcheck,lock --test fault_native -- --ignored --nocapture --test-threads=1
+      - name: the compiled combination and release, for comparison
+        run: cargo test --locked --release --features asmcheck,lock --test fault_native -- --ignored --nocapture --test-threads=1 no_single_fault_in_a_release no_single_fault_in_the_combination || true
+        env:
+          RUSTFLAGS: --cfg side_channel_toolkit_portable
+
   # The RV32 interpreter of `leakage` against QEMU (scripts/leakage-qemu.sh): embedded/rv32-isa
   # runs every instruction that the interpreter knows, on random registers and memory, under
   # qemu-system-riscv32 and in the interpreter, and every round must give the same words.
