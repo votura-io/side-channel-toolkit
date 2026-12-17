@@ -1011,38 +1011,56 @@ fn no_single_fault_in_the_combination_of_verdicts_makes_it_pass() {
 }
 
 /// `fault::release` on a failed verdict: every single fault of every model in it, the flips of bits
-/// of instructions included, leaves the output independent of the secret, run with two secrets
-/// that differ in every bit. A fault after which one run crashes and the other does not makes the
-/// crash depend on the secret, and none may. Up to 0.2.3 an instruction that a flipped bit turned
-/// into a load or a store through the register of a byte of the secret did so on the Cortex-M0,
-/// whose loads of a word or a halfword fault at an address that is no multiple of their size: 55
-/// flips. On 32-bit Arm the release is now assembly in which the register of the byte is never
-/// that of an address (src/fault/arm.rs).
+/// of instructions included, leaves the output independent of the secret, run with two secrets that
+/// differ in every bit. A fault after which one run crashes and the other does not makes the crash
+/// depend on the secret, and none may. Nor may a fault make what the release writes past its output
+/// depend on the secret: the output is followed by a guard of 512 bytes that are not zero, which a
+/// store at an address that depends on a byte of the secret, such as one through an index that a
+/// flipped bit loaded the byte into, writes at a place that depends on the byte. Up to 0.2.3 an
+/// instruction that a flipped bit turned into a load or a store through the register of a byte of
+/// the secret did so on the Cortex-M0, whose loads of a word or a halfword fault at an address that
+/// is no multiple of their size: 55 flips. And 31 flips wrote past the output by the secret on
+/// each of the M3, M4 and M33. On 32-bit Arm the release is now assembly in which the register of
+/// the byte is never that of an address, and no flipped bit of its load makes the byte an index
+/// (src/fault/arm.rs).
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
 fn no_single_fault_in_a_release_lets_the_secret_out() {
     let mut p = program();
+    const GUARD: u8 = 0x5c;
     let args = |b: u8, secret: u8| {
+        let mut out = vec![GUARD; 16 + 512];
+        out[..16].fill(0);
         [
             Arg::Bytes(vec![7; 16]),
             Arg::Bytes(vec![b; 16]),
             Arg::Bytes(vec![secret; 16]),
-            Arg::Bytes(vec![0; 16]),
+            Arg::Bytes(out),
         ]
     };
+    let guard_intact = |out: &[u8]| out[16..].iter().all(|&x| x == GUARD);
     let passed = p.call("fault_release", &args(7, 0x5a)).unwrap();
-    assert_eq!(passed.buffers[3], vec![0x5a; 16]);
+    assert_eq!(passed.buffers[3][..16], [0x5a; 16]);
+    assert!(guard_intact(&passed.buffers[3]));
     let failed = p.call("fault_release", &args(8, 0x5a)).unwrap();
-    assert_eq!(failed.buffers[3], vec![0; 16]);
+    assert_eq!(failed.buffers[3][..16], [0; 16]);
+    assert!(guard_intact(&failed.buffers[3]));
     p.set_step_limit(4 * failed.steps.len() + 1000);
     let inside = range_of(&p, "5fault7release");
     let faults = single_faults(&failed, &inside);
     let mut crashes = std::collections::BTreeMap::<&'static str, Vec<Fault>>::new();
+    let mut writes = std::collections::BTreeMap::<&'static str, Vec<Fault>>::new();
     let tallies = campaign(&faults, |fault| {
         let first = p.call_with_fault("fault_release", &args(8, 0x5a), fault);
         let second = p.call_with_fault("fault_release", &args(8, 0xa5), fault);
         match (first, second) {
-            (Ok(a), Ok(b)) => Ok(a.buffers[3] != b.buffers[3]),
+            (Ok(a), Ok(b)) if a.buffers[3][..16] != b.buffers[3][..16] => Ok(true),
+            (Ok(a), Ok(b)) => {
+                if a.buffers[3] != b.buffers[3] {
+                    writes.entry(model(&fault)).or_default().push(fault);
+                }
+                Ok(false)
+            }
             (Err(e), Err(_)) => Err(e),
             (Ok(_), Err(e)) | (Err(e), Ok(_)) => {
                 crashes.entry(model(&fault)).or_default().push(fault);
@@ -1060,10 +1078,21 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
             faults.len()
         );
     }
+    for (model, faults) in &writes {
+        eprintln!(
+            "  {model}: {} writes past the output that depend on the secret, such as {:?}",
+            faults.len(),
+            faults[0]
+        );
+    }
     assert_faults_harmless("fault::release", &tallies);
     assert!(
         crashes.is_empty(),
         "release makes a crash depend on the secret: {crashes:?}"
+    );
+    assert!(
+        writes.is_empty(),
+        "release makes a write past its output depend on the secret: {writes:?}"
     );
 }
 

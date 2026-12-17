@@ -193,10 +193,10 @@ jobs:
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
 
-  # A temporary diagnostic, for 0.2.4 only: where the tests of `Mask::lt` on `u64` flag on macOS
-  # runners with measurements of about 50 steps of the coarse clock (docs/timing.md). The example
-  # `timing_diag` measures the way `timing` does, analyzes with `timing::analyze`, and changes one
-  # part of the procedure at a time. Its verdicts never fail the workflow.
+  # A temporary diagnostic, for 0.2.4 only: whether the tests of `Mask::lt` on `u64`, which flag
+  # now and then on macOS runners at a million measurements of about 50 steps of the coarse clock,
+  # flag at the batch of about 600 steps as well (docs/timing.md). Its verdicts never fail the
+  # workflow.
   timing-diag:
     strategy:
       fail-fast: false
@@ -210,20 +210,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
-      - name: batches of 50 steps of a coarse clock
-        shell: bash
-        run: |
-          perl -0pi -e 's/(STEPS_PER_MEASUREMENT_COARSE: f64 = )600\.0;/${1}50.0;/ or die "no batch"' src/timing.rs
-          cargo build --locked --release --features timing --example timing_diag --example timing_selftest
-      - name: Test::run against the loop of the diagnostic at its batch, then forced batches
-        shell: bash
-        run: |
-          d=target/release/examples/timing_diag
-          $d --both 2 --clean
-          $d --both 2
-          $d --clean --batch 2768
-          $d --batch 2768
-          $d --clean --batch 840
+      - name: the self-test at its batch of about 600 steps, a million measurements of Mask::lt
+        run: >-
+          cargo run --locked --release --features timing --example timing_selftest --
+          --measurements 1000000 "lt and select, u64" || true
 
   # The tests on x86, RISC-V 64, PowerPC 64 and s390x: natively for x86, under QEMU's user mode for
   # the others, in the Debian release that scripts/cross-test.sh was written against.

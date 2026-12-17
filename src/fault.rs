@@ -49,12 +49,20 @@
 //! 32-bit Arm the combination and the release too, written so that none does. The compiled code of
 //! the combination and the release on RV32 passes the same campaigns in the builds simulated, which
 //! another compiler may change. No fault of any model makes whether a run of [`release`] crashes
-//! depend on the secret either, on any of the six. Up to 0.2.3 an instruction that a flipped bit
-//! turned into a load or a store through the register of a byte of the secret did, 55 times on the
-//! Cortex-M0, whose loads and stores of a word or a halfword fault at an address that is no
-//! multiple of their size. Faults in the caller's moves of the arguments can make the comparison
-//! pass too, by making both lengths zero or both pointers equal, which is the limit above. On other
-//! architectures the code is compiled and no simulation checks it.
+//! depend on the secret either, on any of the six, nor what it writes past its output. Up to 0.2.3
+//! an instruction that a flipped bit turned into a load or a store through the register of a byte
+//! of the secret did the first, 55 times on the Cortex-M0, whose loads and stores of a word or a
+//! halfword fault at an address that is no multiple of their size, and 31 flipped bits on each of
+//! the M3, M4 and M33 did the second, which neither the output nor a crash shows.
+//!
+//! On x86-64 and AArch64, `tests/fault_native.rs` injects the faults of the same models but the
+//! flipped bits of loads and stores into the code as it runs on Linux, through `ptrace`. There the
+//! combination and the release are assembly too since 0.2.4: on x86-64 the compiled combination
+//! passed under 9 of 13,389 faults, and the compiled release let the secret out under 286 of
+//! 58,259. No fault makes the assembly pass or let anything out, on either, nor the compiled
+//! comparison pass. Faults in the caller's moves of the arguments can make the comparison pass too,
+//! by making both lengths zero or both pointers equal, which is the limit above. On other
+//! architectures the code is compiled and nothing checks it.
 
 use crate::barrier;
 
@@ -303,18 +311,23 @@ compiled_and_release! {
 /// data only after the check of its tag.
 ///
 /// Every byte goes through four masks, all ones only for the pass code, each from a comparison of
-/// its own copy of the code, made again for every byte, so that a fault that skips their making
-/// finds no mask of an earlier byte to use. A single fault in this function can spoil one mask,
-/// drop the AND with one and overwrite the register of another, as an instruction turned into
-/// another one by a flipped bit can, or skip up to three instructions in a row, three ANDs, and a
-/// mask is left that clears the byte: nothing of the secret reaches `out` when the verdict failed.
+/// its own copy of the code. On 32-bit Arm and in the compiled code they are made again for every
+/// byte, so that a fault that skips their making finds no mask of an earlier byte to use. On x86-64
+/// and AArch64 they are made once, before the first byte, and the native campaign checks that no
+/// instruction that a flipped bit turns into a jump skips their making. A single fault in this
+/// function can spoil one mask, drop the AND with one and overwrite the register of another, as an
+/// instruction turned into another one by a flipped bit can, or skip up to three instructions in a
+/// row, three ANDs, and a mask is left that clears the byte: nothing of the secret reaches `out`
+/// when the verdict failed.
 /// The bytes of the secret pass one at a time through a register, as they must to be copied, and
-/// the simulation (`tests/leakage.rs`) checks that no single fault of its models makes `out`, or
-/// whether a run crashes, depend on the secret when the verdict failed. On 32-bit Arm the release
-/// is assembly (module docs), in which the masks of a byte are made before the byte is loaded and
-/// the register of the byte is never that of an address. What it does not do: guard the pointers. A
-/// fault in the caller that points `secret` at other data, or `out` elsewhere, is beyond it, as are
-/// faults on the code that computed the verdict.
+/// the campaigns (`tests/leakage.rs`, `tests/fault_native.rs`) check that no single fault of their
+/// models makes `out`, what the release writes past it, or whether a run crashes, depend on the
+/// secret when the verdict failed. On 32-bit Arm, x86-64 and AArch64 the release is assembly
+/// (module docs), in which the masks of a byte are made before the byte is loaded, the register of
+/// the byte is never that of an address, and no flipped bit of the load puts the byte in an index
+/// or a count. What it does not do: guard the pointers. A fault in the caller that points `secret`
+/// at other data, or `out` elsewhere, is beyond it, as are faults on the code that computed the
+/// verdict.
 ///
 /// ```
 /// use side_channel_toolkit::fault;

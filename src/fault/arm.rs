@@ -289,9 +289,15 @@ const RELEASE_SALT: u32 = 0x3c96_5a0f;
 /// simulation of 0.2.3. Here the four masks of a byte are made before the byte is loaded, into r3,
 /// and r3 then appears in no instruction but as the register written or stored: `ands r3, rN` four
 /// times and the `strb`. A flipped bit that turns one of those into a load or a store makes r3 the
-/// register that it loads or stores, never its address. The masks come, as in the compiled
-/// version, from four copies of the code in memory, each place holding the code of a failure
-/// before the code, and are made again for every byte.
+/// register that it loads or stores, never its address. And no register next to r3 in the
+/// numbering holds an index or a count: the pointers move and the loop ends at the end of the
+/// secret, in r8, so that a flipped bit of the destination of the load writes r2, which the loop no
+/// longer reads, r1, whose store then faults on flash, or r7, a mask. The compiled version on the
+/// M3, M4 and M33 wrote past the output at places that depend on the secret under 31 flipped bits,
+/// and a version of this one with an index in r2 under 16, which a guard after the output in the
+/// simulation shows. The masks come, as in the compiled version, from four copies of the code in
+/// memory, each place holding the code of a failure before the code, and are made again for every
+/// byte.
 #[inline(always)]
 pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
     // SAFETY: the loads read `secret` below its length and the constants, and the stores write
@@ -304,7 +310,8 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
             "mov r5, r8",
             "mov r6, r10",
             "push {{r5, r6}}",
-            // The length in r8, the pass code in r10, made from its two constants.
+            // The end of the secret in r8, the pass code in r10, made from its two constants.
+            "adds r2, r0, r2",
             "mov r8, r2",
             "ldr r5, [r4, #0]",
             "ldr r6, [r4, #4]",
@@ -322,7 +329,6 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
             "str r3, [sp, #8]",
             "str r5, [sp, #12]",
             "str r3, [sp, #12]",
-            "movs r2, #0",
             "b 2f",
             "1:",
             // The masks in r4 to r7, all ones for the pass code and zero otherwise, from the
@@ -355,16 +361,23 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
             "orrs r7, r3",
             "asrs r7, r7, #31",
             "mvns r7, r7",
-            // The byte, in r3 only as the register written or stored.
-            "ldrb r3, [r0, r2]",
+            // The byte, in r3 only as the register written or stored. The pointers move and the
+            // loop ends at the end of the secret, in r8, so that no register next to r3 in the
+            // numbering holds an index or a count: a flipped bit of the destination of the load
+            // writes r2, which the loop no longer reads, r1, whose store then faults on flash, or
+            // r7, a mask. With an index in r2, one flipped bit loaded the byte into it, and the
+            // next store wrote past the output at a place that depends on the byte (16 faults in
+            // the simulation on each of the four Arm builds).
+            "ldrb r3, [r0, #0]",
             "ands r3, r4",
             "ands r3, r5",
             "ands r3, r6",
             "ands r3, r7",
-            "strb r3, [r1, r2]",
-            "adds r2, #1",
+            "strb r3, [r1, #0]",
+            "adds r0, #1",
+            "adds r1, #1",
             "2:",
-            "cmp r2, r8",
+            "cmp r0, r8",
             "blo 1b",
             // r0 to r3 left with 0, 1, 2 and 3: no pointer to the secret or the output, two
             // lengths that differ and a code that is no pass. A flipped bit of the return address,

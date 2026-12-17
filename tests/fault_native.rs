@@ -19,7 +19,8 @@
 //!
 //! The comparison and the combination must not pass on failed inputs. The release, on a failed
 //! verdict, runs twice for each fault, with two secrets that differ in every bit, and neither its
-//! output nor whether it crashes may differ between the two.
+//! output, nor what it writes to a guard of 512 bytes after the output, nor whether it crashes may
+//! differ between the two.
 //!
 //! Not covered here, unlike in the simulation: flips of a bit of a value loaded or stored, and the
 //! condition of a conditional select or set (`cmov`, `setcc`, `csel`, `cset`), whose condition only
@@ -52,7 +53,23 @@ static mut B: [u8; 16] = [0; 16];
 static mut LEN_A: usize = 16;
 static mut LEN_B: usize = 16;
 static mut SECRET: [u8; 16] = [0; 16];
-static mut OUT: [u8; 16] = [0; 16];
+static mut OUTPUT: Output = Output {
+    out: [0; 16],
+    guard: [GUARD; 512],
+};
+
+/// The output of the release, and after it a guard of bytes that the release must not write: a
+/// store at an address that depends on the secret, such as one through an index that a flipped bit
+/// loaded a byte of the secret into, writes the guard at a place that depends on the byte, which
+/// the output alone does not show.
+#[repr(C)]
+struct Output {
+    out: [u8; 16],
+    guard: [u8; 512],
+}
+
+/// What the guard holds before a run.
+const GUARD: u8 = 0x5c;
 static mut CODES: [u32; 2] = [0; 2];
 static mut RESULT: u32 = 0;
 
@@ -93,7 +110,7 @@ fn victim_release() {
     // SAFETY: as above.
     unsafe {
         let secret = &*core::ptr::addr_of!(SECRET);
-        let out = &mut *core::ptr::addr_of_mut!(OUT);
+        let out = &mut (*core::ptr::addr_of_mut!(OUTPUT)).out;
         black_box(RELEASE)(verdict(false), secret, out);
     }
 }
@@ -747,8 +764,13 @@ fn read_result(pid: libc::pid_t) -> u32 {
     peek(pid, core::ptr::addr_of!(RESULT) as u64) as u32
 }
 
+/// The output and the guard after it.
 fn read_out(pid: libc::pid_t) -> Vec<u8> {
-    read_bytes(pid, core::ptr::addr_of!(OUT) as u64, 16)
+    read_bytes(
+        pid,
+        core::ptr::addr_of!(OUTPUT) as u64,
+        core::mem::size_of::<Output>(),
+    )
 }
 
 fn nothing(_: libc::pid_t) {}
@@ -904,7 +926,11 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
         matches!(outcome, Outcome::Done),
         "the release without a fault ends"
     );
-    assert_eq!(out, vec![0; 16], "a failed verdict releases nothing");
+    assert_eq!(out[..16], [0; 16], "a failed verdict releases nothing");
+    assert!(
+        out[16..].iter().all(|&b| b == GUARD),
+        "the release writes nothing past its output"
+    );
     let faults = faults_of(&steps);
     let results = in_parallel(&faults, &|fault| {
         let mut outs = [Vec::new(), Vec::new()];
@@ -924,14 +950,21 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
     });
     let mut tallies = BTreeMap::<&'static str, Tally>::new();
     let mut crash_depends = 0;
+    let mut write_depends = 0;
     for (fault, (done, outs)) in faults.iter().zip(results) {
         let tally = tallies.entry(fault.model()).or_default();
         tally.faults += 1;
         let at = steps[fault.step()].pc - range.start;
         match done {
-            [true, true] if outs[0] != outs[1] => {
+            [true, true] if outs[0][..16] != outs[1][..16] => {
                 tally.bad += 1;
                 tally.examples.push(format!("{fault:?} at +{at:#x}"));
+            }
+            [true, true] if outs[0] != outs[1] => {
+                write_depends += 1;
+                tally
+                    .examples
+                    .push(format!("write depends: {fault:?} at +{at:#x}"));
             }
             [true, true] => {}
             [false, false] => tally.crashes += 1,
@@ -946,7 +979,12 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
     }
     let bad = report("fault::release, verdict failed", &tallies);
     eprintln!("  crashes that depend on the secret: {crash_depends}");
+    eprintln!("  writes past the output that depend on the secret: {write_depends}");
     assert_eq!(bad, 0, "faults that let the secret out");
+    assert_eq!(
+        write_depends, 0,
+        "faults that make a write past the output depend on the secret"
+    );
     assert_eq!(
         crash_depends, 0,
         "faults that make a crash depend on the secret"

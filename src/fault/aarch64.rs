@@ -3,13 +3,20 @@
 //! lost to single faults there, in the native campaigns of `tests/fault_native.rs`, which run on
 //! AArch64 Linux as well.
 //!
-//! The combination copies both codes first and compares each twice with the pass code, once from
-//! its register and once from its copy, each time salted, each comparison giving a part of the
-//! code, which builds up in w0, the register of the result, from its first part on. The release
-//! makes four masks, each in a register of its own from a copy of its own with constants of its
-//! own, before the first byte is loaded. Both clear what they leave in registers. The blocks use
-//! no stack and only registers that a call may clobber, and none is x18, which Apple's platforms
-//! reserve.
+//! The combination copies both codes first, into w10 and w11, whose numbers differ from those of w0
+//! and w1 in two bits or more, so that no flipped bit of the destination of the first copy writes
+//! the first code over the second before its copy, as one would of `mov w9, w0`. It compares each
+//! code twice with the pass code, once from its register and once from its copy, each time salted,
+//! each comparison giving a part of the code, which builds up in w0, the register of the result,
+//! from its first part on. The release makes four masks, each in a register of its own from a copy
+//! of its own with constants of its own, before the first byte is loaded. Each byte is in w0 only:
+//! a flipped bit of the destination of its load writes x1, x2, x4, x8 or x16 instead, the pointer
+//! of the secret, whose next load then faults whatever the byte, or registers that the loop no
+//! longer reads. Of the registers that a call may clobber, only x0 to x2 and x15 have no neighbour
+//! by one bit among those that it preserves, x19 to x30. The pointers move and the loop ends at the
+//! end of the secret, in x14, so that no index or count is in reach. Both clear what they leave in
+//! registers. The blocks use no stack and only registers that a call may clobber, and none is x18,
+//! which Apple's platforms reserve.
 
 /// The constants of [`and`]: two salts with the pass code salted by each, then the parts of the
 /// code, with what a failure changes in them, as on x86-64. The table holds no pass code itself.
@@ -39,67 +46,70 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
     // writes are outputs or clobbers.
     unsafe {
         core::arch::asm!(
-            // The copies: w9 a and w10 b.
-            "mov w9, w0",
-            "mov w10, w1",
+            // The copies: w10 a and w11 b, registers whose numbers differ from those of w0 and w1
+            // in two bits or more, so that no flipped bit of the destination of the first copy
+            // writes the first code over the second before its copy (`mov w9, w0` is one bit from
+            // `mov w1, w0`).
+            "mov w10, w0",
+            "mov w11, w1",
             // Part 0: a, from its register, with the first salt, into w0.
-            "ldr w11, [x2]",
-            "eor w11, w11, w0",
-            "ldr w12, [x2, #4]",
-            "eor w11, w11, w12",
-            "cmp w11, #0",
-            "csetm w11, ne",
-            "ldr w12, [x2, #16]",
-            "and w11, w11, w12",
-            "ldr w12, [x2, #20]",
-            "eor w0, w11, w12",
+            "ldr w12, [x2]",
+            "eor w12, w12, w0",
+            "ldr w13, [x2, #4]",
+            "eor w12, w12, w13",
+            "cmp w12, #0",
+            "csetm w12, ne",
+            "ldr w13, [x2, #16]",
+            "and w12, w12, w13",
+            "ldr w13, [x2, #20]",
+            "eor w0, w12, w13",
             // Part 2: b, from its register, with the second salt.
-            "ldr w11, [x2, #8]",
-            "eor w11, w11, w1",
-            "ldr w12, [x2, #12]",
-            "eor w11, w11, w12",
-            "cmp w11, #0",
-            "csetm w11, ne",
-            "ldr w12, [x2, #28]",
-            "and w11, w11, w12",
-            "ldr w12, [x2, #24]",
-            "eor w11, w11, w12",
-            "eor w0, w0, w11",
+            "ldr w12, [x2, #8]",
+            "eor w12, w12, w1",
+            "ldr w13, [x2, #12]",
+            "eor w12, w12, w13",
+            "cmp w12, #0",
+            "csetm w12, ne",
+            "ldr w13, [x2, #28]",
+            "and w12, w12, w13",
+            "ldr w13, [x2, #24]",
+            "eor w12, w12, w13",
+            "eor w0, w0, w12",
             // Part 1: a, from its copy, with the second salt.
-            "ldr w11, [x2, #8]",
-            "eor w11, w11, w9",
-            "ldr w12, [x2, #12]",
-            "eor w11, w11, w12",
-            "cmp w11, #0",
-            "csetm w11, ne",
-            "ldr w12, [x2, #36]",
-            "and w11, w11, w12",
-            "ldr w12, [x2, #32]",
-            "eor w11, w11, w12",
-            "eor w0, w0, w11",
+            "ldr w12, [x2, #8]",
+            "eor w12, w12, w10",
+            "ldr w13, [x2, #12]",
+            "eor w12, w12, w13",
+            "cmp w12, #0",
+            "csetm w12, ne",
+            "ldr w13, [x2, #36]",
+            "and w12, w12, w13",
+            "ldr w13, [x2, #32]",
+            "eor w12, w12, w13",
+            "eor w0, w0, w12",
             // Part 3: b, from its copy, with the first salt.
-            "ldr w11, [x2]",
-            "eor w11, w11, w10",
-            "ldr w12, [x2, #4]",
-            "eor w11, w11, w12",
-            "cmp w11, #0",
-            "csetm w11, ne",
-            "ldr w12, [x2, #40]",
-            "and w11, w11, w12",
-            "ldr w12, [x2, #44]",
-            "eor w11, w11, w12",
-            "eor w0, w0, w11",
+            "ldr w12, [x2]",
+            "eor w12, w12, w11",
+            "ldr w13, [x2, #4]",
+            "eor w12, w12, w13",
+            "cmp w12, #0",
+            "csetm w12, ne",
+            "ldr w13, [x2, #40]",
+            "and w12, w12, w13",
+            "ldr w13, [x2, #44]",
+            "eor w12, w12, w13",
+            "eor w0, w0, w12",
             // The second code and the copies cleared, as on x86-64.
             "mov w1, #0",
-            "mov w9, #0",
             "mov w10, #0",
+            "mov w11, #0",
             inout("x0") a => code,
             inout("x1") b => _,
             in("x2") AND_CONSTANTS.as_ptr(),
-            out("x9") _,
             out("x10") _,
             out("x11") _,
             out("x12") _,
+            out("x13") _,
             options(readonly, nostack),
         );
     }
@@ -130,54 +140,59 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
     // stack, and the registers that it writes are outputs or clobbers.
     unsafe {
         core::arch::asm!(
-            // Copies of the code in w9, w10 and w11, each register cleared before any copy, as on
-            // x86-64.
+            // Four copies of the code in w9 to w12, each register cleared before any copy, as on
+            // x86-64, so that w0 is free for the bytes.
             "mov w9, #0",
             "mov w10, #0",
             "mov w11, #0",
+            "mov w12, #0",
             "mov w9, w0",
             "mov w10, w0",
             "mov w11, w0",
+            "mov w12, w0",
             // The masks, each in the register of its copy: the difference with the pass code,
             // salted, then all ones if it is zero and zero otherwise.
-            "ldr w12, [x4]",
-            "eor w0, w0, w12",
-            "ldr w12, [x4, #4]",
-            "eor w0, w0, w12",
-            "cmp w0, #0",
-            "csetm w0, eq",
-            "ldr w12, [x4, #8]",
-            "eor w9, w9, w12",
-            "ldr w12, [x4, #12]",
-            "eor w9, w9, w12",
+            "ldr w13, [x4]",
+            "eor w9, w9, w13",
+            "ldr w13, [x4, #4]",
+            "eor w9, w9, w13",
             "cmp w9, #0",
             "csetm w9, eq",
-            "ldr w12, [x4, #16]",
-            "eor w10, w10, w12",
-            "ldr w12, [x4, #20]",
-            "eor w10, w10, w12",
+            "ldr w13, [x4, #8]",
+            "eor w10, w10, w13",
+            "ldr w13, [x4, #12]",
+            "eor w10, w10, w13",
             "cmp w10, #0",
             "csetm w10, eq",
-            "ldr w12, [x4, #24]",
-            "eor w11, w11, w12",
-            "ldr w12, [x4, #28]",
-            "eor w11, w11, w12",
+            "ldr w13, [x4, #16]",
+            "eor w11, w11, w13",
+            "ldr w13, [x4, #20]",
+            "eor w11, w11, w13",
             "cmp w11, #0",
             "csetm w11, eq",
-            // The bytes, each in w13 only, through the four masks.
-            "mov x12, #0",
-            "b 2f",
-            "1:",
-            "ldrb w13, [x1, x12]",
-            "and w13, w13, w0",
-            "and w13, w13, w9",
-            "and w13, w13, w10",
-            "and w13, w13, w11",
-            "strb w13, [x3, x12]",
-            "add x12, x12, #1",
+            "ldr w13, [x4, #24]",
+            "eor w12, w12, w13",
+            "ldr w13, [x4, #28]",
+            "eor w12, w12, w13",
+            "cmp w12, #0",
+            "csetm w12, eq",
+            // The bytes, each in w0 only, through the four masks. A flipped bit of the destination
+            // of the load writes x1, x2, x4, x8 or x16 instead: the pointer of the secret, whose
+            // next load then faults whatever the byte, or registers that the loop no longer reads
+            // (module docs). The pointers move, and the loop ends at the end of the secret, in
+            // x14.
+            "add x14, x1, x2",
+            "b 3f",
             "2:",
-            "cmp x12, x2",
-            "b.lo 1b",
+            "ldrb w0, [x1], #1",
+            "and w0, w0, w9",
+            "and w0, w0, w10",
+            "and w0, w0, w11",
+            "and w0, w0, w12",
+            "strb w0, [x3], #1",
+            "3:",
+            "cmp x1, x14",
+            "b.lo 2b",
             // No pointer, no mask and no code left: the argument registers hold 0 to 4, as on
             // x86-64.
             "mov x0, #0",
@@ -188,7 +203,8 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
             "mov w9, #0",
             "mov w10, #0",
             "mov w11, #0",
-            "mov w13, #0",
+            "mov w12, #0",
+            "mov x14, #0",
             inout("x0") code => _,
             inout("x1") secret.as_ptr() => _,
             inout("x2") secret.len() => _,
@@ -199,6 +215,7 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
             out("x11") _,
             out("x12") _,
             out("x13") _,
+            out("x14") _,
             options(nostack),
         );
     }
