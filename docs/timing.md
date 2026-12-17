@@ -106,6 +106,19 @@ Seen on GitHub's runners so far:
   stays. Each line of a report now gives the steps that a measurement lasted, the median, and
   how many readings saw each value of the clock, so that CI's logs show how each runner's clock
   was classed.
+- **Which runners the batch of 600 steps concerns.** In CI's run of 0.2.3 (16 December), only the
+  macOS runner's clock counted as one whose readings repeat (2.5 to 3.5 readings a step, a
+  measurement of 150 to 1,137 steps). The clocks of the Linux runners, x86-64 and arm64, and of
+  the Windows runner moved at every reading (1.0 readings a step), and their batches aimed at 50
+  steps (the medians of their measurements ranged from 2.5 to 185 steps).
+- **50 steps on an Apple M4, 17 December.** With the batch for clocks whose readings repeat set to
+  50 steps, the self-test passed three runs of 100,000 measurements a test with the random start
+  and three without it: the largest |t| of the clean tests and controls was 3.45 and 3.44, and
+  every planted leak showed at 188 or more. With 150 steps (three runs) and 600 (one run) the
+  largest was 4.01 and 3.32. A run took about 55 s with 50 steps and 12 minutes with 600. So the
+  M4 does not show the effect of one step that GitHub's macOS runners showed, with the random
+  start or without it, and cannot tell whether the random start removed it: that takes runs with
+  a shorter batch on those runners.
 
 Seen on the AMD EPYC (Zen 3) virtual machine of the measurements above, shared with other
 programs: on 10 and 11 December voleith ran a copy of this module's loop of measurements there,

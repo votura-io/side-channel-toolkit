@@ -26,6 +26,11 @@ of the maintainer's local time zone.
   1.1 to 1.2 µs (`wipe_speed`, two runs). So a large buffer of plain values is better kept in a
   `SecretVec` or a `Scratch`, and the docs show a type of one's own whose `Zeroize` calls `wipe`,
   which wipes as fast in a `Secret`.
+- `docs/timing.md` says which runners of CI the batch of 600 steps of a coarse clock concerns,
+  only macOS in the run of 0.2.3, and gives runs of the self-test on an Apple M4 with that batch
+  at 50, 150 and 600 steps. At 50 steps it passed with the random start and without it, so the M4
+  does not show the effect that led to 600 steps on GitHub's macOS runners, and the batch stays
+  until runs on those runners decide.
 
 ### Fixed
 
