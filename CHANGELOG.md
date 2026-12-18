@@ -69,6 +69,11 @@ version is 1.95.
   whenever the machine runs more than one process at a time, with two processors and one worker,
   with one processor and two workers, and with QEMU's single thread too, which keeps CI's machines
   at one processor (`docs/testing.md`). RISC-V 64 and PowerPC 64 ran through with two.
+- `scripts/timing-ci-logs.py` reads the statistics of the timing self-test from CI's logs through
+  GitHub's API. Of 7,077 clean tests and controls in 54 runs from 3 December on, 7 flagged, all
+  before 14 December, and the control of `lt_slices` on arm64 Linux, a false alarm of unknown
+  cause in 0.1.6, flagged in none of its 92 runs since 0.1.7, which most likely removed it
+  (`docs/timing.md`).
 
 ### Changed
 

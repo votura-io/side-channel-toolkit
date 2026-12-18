@@ -300,7 +300,8 @@ Feature `asmcheck`, which needs `std`, for the module and the binary.
   registers and the return address keep their values. The decoders read the instructions right:
   iced-x86 for x86-64, yaxpeax-arm for AArch64 and 32-bit Arm, and a decoder of its own for
   RISC-V. In 0.2.2 yaxpeax-arm 0.5 was found to decode the 16-bit `stm` of Thumb wrong, and the
-  checker now reads it right (CHANGELOG).
+  checker now reads it right (CHANGELOG): the fix of yaxpeax-arm, its pull request 35, was still
+  open on 18 December 2026, and 0.5.0 still its latest release.
 - **Does not protect.** Declassification: a branch on a value revealed on purpose is a finding.
   Instructions whose time depends on their operands other than division, and the
   microarchitecture. Calls through a procedure linkage table on 32-bit Arm and RISC-V, and calls

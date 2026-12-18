@@ -154,6 +154,22 @@ Seen on GitHub's runners so far:
   2.63, at 10,240 to 33,666 calls, 169 to 620 steps). Since the flags at 50 steps had stayed away in
   the fourth run as well, this shows that they did not come at 600 steps, not that 600 steps keep
   them away. The batch stays at about 600 steps.
+- **What CI's logs show, 3 to 18 December.** The logs of CI keep every statistic of the self-test,
+  and `scripts/timing-ci-logs.py` reads them through GitHub's API. In 54 runs, 7,077 clean tests
+  and controls on the four runners flagged 7 times, all before 14 December. The control of
+  `lt_slices` on arm64 Linux flagged in 2 of its 18 runs before 6 December (|t| 13.71 and 10.05,
+  first order, cropped at 99.8 %) and in none of the 92 since (|t| at most 3.65), with batches of
+  the same 14 to 32 calls. 0.1.7, out on 6 December, read the input of each class from its place
+  instead of swapping it into a pair, which made the preparation of the two classes differ right
+  before each block, where the step of that flag showed. So the fix found on the Apple M4 most
+  likely removed this one too: the time of the change and the place of the step in a block point
+  to it, and no run on that runner tested it. The control of `Mask::lt` on `u64` with the portable
+  back end on arm64 Linux flagged after 0.1.7, on 6 and 12 December (|t| 9.98 and 7.00, second
+  order), and gave the largest |t| of the runs since 0.2.0, 4.46 in 20 runs: a false alarm of its
+  own, near the threshold, whose cause was not found. On macOS the clean test and the control of
+  `Mask::lt` on `u64` with the portable back end flagged on 11 and 13 December (|t| 4.57 to 5.33),
+  before 0.2.0 made a measurement last about 600 steps there. Since 0.2.0, 3,040 clean tests and
+  controls in 20 runs flagged none.
 
 Seen on the AMD EPYC (Zen 3) virtual machine of the measurements above, shared with other
 programs: on 10 and 11 December voleith ran a copy of this module's loop of measurements there,

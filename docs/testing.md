@@ -738,13 +738,13 @@ interpreters run what the architecture specifies, one instruction at a time.
   come.
 - **MemorySanitizer on arm64 Linux needs libgcc.** Without it every program that MemorySanitizer
   instruments crashes before `main` there, an empty one too (rustc 1.102.0-nightly of 10 December
-  2026 on GitHub's arm64 runner, rust-lang/rust#166163). The standard library rebuilt for it
-  (`-Zbuild-std`) instruments the helpers of `compiler_builtins` that atomic operations call on
-  AArch64 Linux, and the runtime of MemorySanitizer calls one of them in `__msan_init`, before its
-  shadow memory exists: under gdb the crash is in `__aarch64_swp1_acq`, called from
-  `ReportFile::SetReportPath`. x86-64 has no such helpers. So the script links libgcc whole on
-  arm64, and the program runs on libgcc's helpers, which are not instrumented. That would hide only
-  a secret that passes through an atomic operation, and none in the self-test does.
+  2026 on GitHub's arm64 runner, rust-lang/rust#166163, still open on 18 December). The standard
+  library rebuilt for it (`-Zbuild-std`) instruments the helpers of `compiler_builtins` that atomic
+  operations call on AArch64 Linux, and the runtime of MemorySanitizer calls one of them in
+  `__msan_init`, before its shadow memory exists: under gdb the crash is in `__aarch64_swp1_acq`,
+  called from `ReportFile::SetReportPath`. x86-64 has no such helpers. So the script links libgcc
+  whole on arm64, and the program runs on libgcc's helpers, which are not instrumented. That would
+  hide only a secret that passes through an atomic operation, and none in the self-test does.
 
 ## Speculation barriers (`spec`)
 
