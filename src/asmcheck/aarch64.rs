@@ -71,6 +71,10 @@ struct State {
     compared: Option<Comparison<u16>>,
     /// The offsets of two exact addresses on the stack, while the flags hold their comparison.
     addresses: Option<(i64, i64)>,
+    /// A register that holds an address on the stack of several, while the flags hold its comparison
+    /// with an exact one and it has not changed: the register, the offset of the exact one, and
+    /// whether the register came first, so that a branch on the flags narrows it.
+    ranged: Option<(u16, i64, bool)>,
     /// The registers that hold the word that they were loaded from, by its offset, while neither
     /// changed: a branch that narrows the values of one narrows those of the other.
     copies: BTreeMap<u16, i64>,
@@ -123,6 +127,9 @@ impl State {
         }
         if self.addresses != other.addresses {
             self.addresses = None;
+        }
+        if self.ranged != other.ranged {
+            self.ranged = None;
         }
         self.copies.retain(|r, o| other.copies.get(r) == Some(o));
         self.moves.retain(|r, m| other.moves.get(r) == Some(m));
@@ -202,6 +209,7 @@ impl State {
     fn forget_flags(&mut self) {
         self.compared = None;
         self.addresses = None;
+        self.ranged = None;
         self.values.remove(&COMPARED);
     }
 
@@ -221,6 +229,7 @@ impl State {
         self.slot_values.clear();
         self.copies.clear();
         self.addresses = None;
+        self.ranged = None;
         self.set_place(r, Some(Place::At(offset)));
     }
 
@@ -236,6 +245,9 @@ impl State {
                 Some(p) => self.places.insert(r, p),
                 None => self.places.remove(&r),
             };
+            if self.ranged.is_some_and(|(c, ..)| c == r) {
+                self.ranged = None;
+            }
         }
     }
 }
@@ -491,18 +503,24 @@ fn step(
         }
         _ => None,
     };
-    // `subs` and `cmp` of two registers that hold exact addresses on the stack.
-    let addresses = match (name, inst.operands[1], inst.operands[2]) {
+    // `subs` and `cmp` of two registers that hold addresses on the stack: two exact ones, or one
+    // of several and an exact one.
+    let operands = match (name, inst.operands[1], inst.operands[2]) {
         (
             "SUBS",
             Operand::Register(SizeCode::X, a) | Operand::RegisterOrSP(SizeCode::X, a),
             Operand::Register(SizeCode::X, b)
             | Operand::RegShift(ShiftStyle::LSL, 0, SizeCode::X, b),
-        ) if b < 31 => match (st.place(a), st.place(b)) {
-            (Some(Place::At(x)), Some(Place::At(y))) => Some((x, y)),
-            _ => None,
-        },
+        ) if b < 31 => Some((a, st.place(a), b, st.place(b))),
         _ => None,
+    };
+    let (addresses, ranged) = match operands {
+        Some((_, Some(Place::At(x)), _, Some(Place::At(y)))) => (Some((x, y)), None),
+        Some((a, Some(Place::Range { .. }), _, Some(Place::At(y)))) if a != SP => {
+            (None, Some((a, y, true)))
+        }
+        Some((_, Some(Place::At(x)), b, Some(Place::Range { .. }))) => (None, Some((b, x, false))),
+        _ => (None, None),
     };
     let mut loaded_values: Vec<(u16, Values, i64)> = Vec::new();
 
@@ -814,6 +832,7 @@ fn step(
     if sets_flags(name) {
         st.compared = comparison;
         st.addresses = addresses;
+        st.ranged = ranged;
     }
     if let Some((base, offset, index)) = writeback {
         // The base moves by the offset, or by an index whose value the analysis does not know.
@@ -1005,7 +1024,24 @@ fn comparison(st: &State, inst: &Instruction, name: &str) -> Option<Comparison<u
     let width = size_of(&ops[1]);
     match name {
         "SUBS" => {
-            let (rn, c) = (reg(1)?, constant()?);
+            let Some(c) = constant() else {
+                // `cmp` of a bound of one value with a register of several.
+                let first = operand_values(st, &ops[1])?;
+                let first = (first.len() == 1)
+                    .then(|| first.first().copied())
+                    .flatten()?;
+                return match (zero, ops[2]) {
+                    (
+                        true,
+                        Operand::Register(_, n) | Operand::RegShift(ShiftStyle::LSL, 0, _, n),
+                    ) if n < 31 => Some(Comparison {
+                        swapped: true,
+                        ..Comparison::with(n, first, width)
+                    }),
+                    _ => None,
+                };
+            };
+            let rn = reg(1)?;
             Some(match reg(0) {
                 Some(rd) if rd == rn => Comparison {
                     delta: c,
@@ -1057,6 +1093,8 @@ fn branch_condition(code: u8) -> Option<Cond> {
 /// branch go that way. `None` if none does, an edge that the code never takes.
 fn refine(st: &State, inst: &Instruction, taken: bool) -> Option<State> {
     let ops = &inst.operands;
+    let mut narrowed;
+    let mut st = st;
     let (cmp, cond) = match inst.opcode {
         Opcode::Bcc(code) => {
             let cond = branch_condition(code);
@@ -1066,6 +1104,15 @@ fn refine(st: &State, inst: &Instruction, taken: bool) -> Option<State> {
                 .and_then(|((x, y), cond)| values::addresses_hold(cond, x, y))
             {
                 return (holds == taken).then(|| st.clone());
+            }
+            if let (Some((r, other, first)), Some(cond)) = (st.ranged, cond)
+                && let Some(p) = st.place(r)
+            {
+                // An address on the stack of several, compared with an exact one, keeps those that
+                // let the branch go this way.
+                narrowed = st.clone();
+                narrowed.set_place(r, Some(p.narrow(cond, other, first, taken)?));
+                st = &narrowed;
             }
             match (st.compared, cond) {
                 (Some(cmp), Some(cond)) => (cmp, cond),
@@ -1133,9 +1180,12 @@ fn moved_from(name: &str, ops: &[Operand]) -> Option<u16> {
 /// an index to an address points from that address up, and anything else computed from an
 /// address on the stack may point anywhere.
 fn computed_place(st: &State, name: &str, ops: &[Operand], srcs: &[&Operand]) -> Option<Place> {
+    // A register as it is: yaxpeax-arm gives `mov x19, x0` as `orr x19, xzr, x0, lsl #0`, a
+    // shifted register that the shift leaves as it is. Up to 0.2.4 such a move of an address on
+    // the stack made it one that may lie anywhere.
     let plain = |o: &Operand| match *o {
         Operand::RegisterOrSP(_, n) => Some(n),
-        Operand::Register(_, n) if n < 31 => Some(n),
+        Operand::Register(_, n) | Operand::RegShift(ShiftStyle::LSL, 0, _, n) if n < 31 => Some(n),
         _ => None,
     };
     let immediate = |o: &Operand| match *o {
@@ -1193,26 +1243,25 @@ type LoadPart = (Vec<u16>, bool, Option<Place>);
 /// A call of a helper of the runtime: its effect on memory and on the registers, by what it does.
 fn call_helper(st: &mut State, h: Helper) {
     let arg = |i: usize| ARGUMENTS[i];
-    if let Helper::Fill { dst, .. } | Helper::Copy { dst, .. } = h {
-        let place = st.place(arg(dst)).map(Place::indexed);
-        st.forget_slots(place, 8);
+    if let Helper::Fill { dst, len, .. } | Helper::Copy { dst, len, .. } = h {
+        match (st.place(arg(dst)), values::one(st.values.get(&arg(len)))) {
+            (Some(Place::At(d)), Some(n)) => st.forget_slots(Some(Place::At(d)), n),
+            (place, _) => st.forget_slots(place.map(Place::indexed), 8),
+        }
     }
     st.forget_flags();
     let inputs = (0..4).any(|i| st.secret(arg(i)));
     // The secret that the helper may leave in its results and scratch registers.
     let data = match h {
-        Helper::Fill { dst, fill, .. } => {
+        Helper::Fill { dst, len, fill } => {
             let value = fill.is_some_and(|f| st.secret(arg(f)));
-            let place = st.place(arg(dst)).map(Place::indexed);
-            st.stack.store(place, 8, value, None, 8, false, false);
+            let n = values::one(st.values.get(&arg(len)));
+            st.stack.fill(st.place(arg(dst)), n, value, 8);
             value
         }
-        Helper::Copy { dst, src, .. } => {
-            let from = st.place(arg(src)).map(Place::indexed);
-            let (value, pointer) = st.stack.load(from, 8, 8, false);
-            let place = st.place(arg(dst)).map(Place::indexed);
-            st.stack.store(place, 8, value, pointer, 8, false, false);
-            value
+        Helper::Copy { dst, src, len } => {
+            let n = values::one(st.values.get(&arg(len)));
+            st.stack.copy(st.place(arg(dst)), st.place(arg(src)), n, 8)
         }
         _ => inputs,
     };

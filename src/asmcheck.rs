@@ -50,7 +50,11 @@
 //! checker knows by name what the products, shifts, divisions, fills and copies of
 //! compiler-builtins do (`__aeabi_lmul`, `__aeabi_uidiv`, `memset`, `__aeabi_memclr4`, `memcpy`
 //! and their kin), and reports the division of a secret, a shift by a secret amount, and a fill
-//! or a copy at a secret address or of a secret length.
+//! or a copy at a secret address or of a secret length. In a library or an executable, so is a
+//! call of `memcpy`, `memmove`, `memset` or `bzero` of the C library through a stub of Mach-O, an
+//! entry of the procedure linkage table of x86-64 or AArch64 ELF, or a slot of the global offset
+//! table, by the name of the import. A fill or a copy of a length that the checker knows, up to
+//! 4 KiB, writes exactly its bytes on the stack, with the secrets and the addresses that it copies.
 //!
 //! On 32-bit Arm an instruction runs or not on the flags when it lies in an `IT` block of Thumb or
 //! has a condition in A32. On secret flags it is a branch if it is a memory access, a branch or a
@@ -63,7 +67,8 @@
 //!   library, where x86-64 Linux calls a function of another crate, to a depth of 16. On 32-bit
 //!   Arm and RISC-V it follows direct calls (`bl`, `blx`, `jal`, and the `auipc` and `jalr` of a
 //!   far call) but not those through a procedure linkage table. In an object file it follows a
-//!   call that a relocation names into a function of the file, as the linker would link it.
+//!   call that a relocation names into a function of the file, as the linker would link it. Of the
+//!   calls into other files of a library or an executable it knows the helpers above only.
 //! - It tracks the stack byte by byte through every register that holds an address on it, the stack
 //!   pointer, the frame pointer, an address computed from them or spilled and loaded back, and
 //!   memory elsewhere as secret as a whole: a function that loads a pointer to memory away from the
@@ -71,12 +76,19 @@
 //!   index takes the places that the values of the index give, where the checker knows them: it
 //!   follows small sets of values of registers and spilled words, constants and the counters of
 //!   loops with constant bounds, narrowed at the branches that test them, also after the register
-//!   compared changes, and in their copies made by `mov` (`mv` on RISC-V). It keeps the passes of a
-//!   loop apart, up to 4,096 states at the head of a block, by their exact addresses on the stack
-//!   and the values of their counters, then by their addresses alone, so that an address stepped
-//!   with a counter stays exact, and two exact addresses compare as their offsets do, so that a
-//!   loop that steps a pointer to the end of its array stops there. With more than 65,536 states in
-//!   a function, every head keeps one. An address plus an index of unknown value may point anywhere
+//!   compared changes, and in their copies made by `mov` (`mv` on RISC-V), up to 128 values. It
+//!   keeps the passes of a loop apart, up to 4,096 states at the head of a block, by their exact
+//!   addresses on the stack and the values of their counters, so that an address stepped with a
+//!   counter stays exact, and two exact addresses compare as their offsets do, so that a loop that
+//!   steps a pointer to the end of its array stops there. With more states at a head, as in a loop
+//!   in a loop, they no longer stay apart by the registers and words that take the most values
+//!   there, those of one of the two loops, whose passes then join: an address of several, up to
+//!   256 places, compared with an exact one keeps those that let the branch go each way, and so
+//!   does a counter of several values compared with a bound of one, so that the joined loop still
+//!   ends at its bound. Which registers and words go is a choice that keeps the probes clean, the
+//!   drawing of a shuffled order of 128 among them, not a rule: a head with too many states may
+//!   lose what its loop needed. With more than 65,536 states in a function, every head keeps one.
+//!   An address plus an index of unknown value may point anywhere
 //!   on the stack: a secret stored there makes the whole stack secret, a cause of false findings in
 //!   loops over arrays on the stack that it cannot bound. A call that gets exact addresses on the
 //!   stack, the checker follows with those addresses moved to a region of their own, which holds
@@ -301,11 +313,13 @@ impl Helper {
                 len: 1,
                 fill: Some(2),
             },
-            "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" => Helper::Fill {
-                dst: 0,
-                len: 1,
-                fill: None,
-            },
+            "__aeabi_memclr" | "__aeabi_memclr4" | "__aeabi_memclr8" | "bzero" | "__bzero" => {
+                Helper::Fill {
+                    dst: 0,
+                    len: 1,
+                    fill: None,
+                }
+            }
             "memcpy" | "memmove" | "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8"
             | "__aeabi_memmove" | "__aeabi_memmove4" | "__aeabi_memmove8" => Helper::Copy {
                 dst: 0,
@@ -597,6 +611,19 @@ pub fn check_object(
             }
         }
     }
+    // The helpers of the runtime that a linked file calls through the dynamic linker: at a stub
+    // of Mach-O or an entry of an ELF procedure linkage table, which a direct call names, or
+    // through a slot of a global offset table, which x86-64 calls through, and whose own address
+    // then stands for the helper.
+    let mut linked_helpers: BTreeMap<u64, Helper> = BTreeMap::new();
+    if linked {
+        for (address, name) in imports(&file, data) {
+            if let Some(h) = Helper::named(&name) {
+                linked_helpers.insert(address, h);
+                pointers.entry(address).or_insert(address);
+            }
+        }
+    }
     let pointer = |slot: u64| pointers.get(&slot).copied();
 
     // The functions that an object file calls by relocation, by the address of the relocation
@@ -637,6 +664,9 @@ pub fn check_object(
                 sites.insert(base(section.index().0) + offset, site);
             }
         }
+    }
+    for (&address, &h) in &linked_helpers {
+        sites.insert(address, Site::Helper(h));
     }
 
     let mut functions = Vec::new();
@@ -686,6 +716,156 @@ pub fn check_object(
     Ok(functions)
 }
 
+/// The functions of other files that a linked file calls through the dynamic linker, by the
+/// address that its code names for each, with the name of its symbol: the stubs and the slots of
+/// symbol pointers of Mach-O, which its indirect symbols name, and in ELF the slots of the global
+/// offset table that its dynamic relocations name and the entries of the procedure linkage table
+/// of x86-64 and AArch64 that jump through one of those.
+fn imports(file: &object::File<'_>, data: &[u8]) -> Vec<(u64, String)> {
+    let mut found = Vec::new();
+    match file.format() {
+        object::BinaryFormat::MachO if file.is_64() => {
+            use object::read::macho::{MachOFile64, Section as _};
+            let Ok(macho) = MachOFile64::<object::Endianness>::parse(data) else {
+                return found;
+            };
+            let endian = macho.endian();
+            let mut indirect = &[][..];
+            if let Ok(mut commands) = macho.macho_load_commands() {
+                while let Ok(Some(command)) = commands.next() {
+                    if let Ok(Some(dysymtab)) = command.dysymtab() {
+                        indirect = dysymtab.indirect_symbols(endian, data).unwrap_or(&[]);
+                    }
+                }
+            }
+            for section in macho.sections() {
+                let header = section.macho_section();
+                let typ = header.flags(endian).typ();
+                // The size of each entry: a stub, or a pointer.
+                let size = if typ == object::macho::S_SYMBOL_STUBS {
+                    u64::from(header.reserved2(endian))
+                } else if typ == object::macho::S_NON_LAZY_SYMBOL_POINTERS
+                    || typ == object::macho::S_LAZY_SYMBOL_POINTERS
+                {
+                    8
+                } else {
+                    continue;
+                };
+                if size == 0 {
+                    continue;
+                }
+                let first = header.reserved1(endian) as usize;
+                for i in 0..section.size() / size {
+                    let Some(entry) = indirect.get(first + i as usize) else {
+                        break;
+                    };
+                    let Some(index) = entry.get(endian).index() else {
+                        continue;
+                    };
+                    let symbol = macho.symbol_by_index(object::SymbolIndex(index as usize));
+                    if let Ok(name) = symbol.as_ref().map(|s| s.name()) {
+                        let Ok(name) = name else { continue };
+                        let name = name.strip_prefix('_').unwrap_or(name);
+                        found.push((section.address() + i * size, name.to_string()));
+                    }
+                }
+            }
+        }
+        object::BinaryFormat::Elf => {
+            let arch = file.architecture();
+            // The slots that the dynamic linker fills with a function of another file.
+            let mut slots: BTreeMap<u64, String> = BTreeMap::new();
+            for (slot, relocation) in file.dynamic_relocations().into_iter().flatten() {
+                let object::RelocationFlags::Elf { r_type } = relocation.flags() else {
+                    continue;
+                };
+                let filled = match arch {
+                    object::Architecture::X86_64 => matches!(
+                        r_type,
+                        object::elf::R_X86_64_GLOB_DAT | object::elf::R_X86_64_JUMP_SLOT
+                    ),
+                    object::Architecture::Aarch64 => matches!(
+                        r_type,
+                        object::elf::R_AARCH64_GLOB_DAT | object::elf::R_AARCH64_JUMP_SLOT
+                    ),
+                    _ => false,
+                };
+                let object::RelocationTarget::Symbol(index) = relocation.target() else {
+                    continue;
+                };
+                let symbol = file
+                    .dynamic_symbol_table()
+                    .and_then(|table| table.symbol_by_index(index).ok())
+                    .filter(|symbol| symbol.is_undefined());
+                if let (true, Some(Ok(name))) = (filled, symbol.as_ref().map(|s| s.name())) {
+                    slots.insert(slot, name.to_string());
+                }
+            }
+            // The entries of the procedure linkage table that jump through one of them.
+            for section in file.sections() {
+                let (Ok(name), Ok(bytes)) = (section.name(), section.data()) else {
+                    continue;
+                };
+                let start = section.address();
+                match (arch, name) {
+                    // `jmp [rip + slot]`, at the start of an entry of 16 bytes, or after the
+                    // `endbr64` and the prefix `bnd` of .plt.sec, or of 8 bytes in .plt.got.
+                    (object::Architecture::X86_64, ".plt" | ".plt.sec" | ".plt.got") => {
+                        let entry = if name == ".plt.got" { 8 } else { 16 };
+                        for k in 0..bytes.len().saturating_sub(5) {
+                            if bytes[k] != 0xff || bytes[k + 1] != 0x25 {
+                                continue;
+                            }
+                            let disp = i32::from_le_bytes([
+                                bytes[k + 2],
+                                bytes[k + 3],
+                                bytes[k + 4],
+                                bytes[k + 5],
+                            ]);
+                            let slot = (start + k as u64 + 6).wrapping_add(disp as i64 as u64);
+                            if let Some(name) = slots.get(&slot) {
+                                let at = start + (k as u64 / entry) * entry;
+                                found.push((at, name.clone()));
+                            }
+                        }
+                    }
+                    // `adrp x16, page` and `ldr x17, [x16, offset]` at the start of each entry
+                    // of 16 bytes.
+                    (object::Architecture::Aarch64, ".plt") => {
+                        for k in (0..bytes.len().saturating_sub(7)).step_by(16) {
+                            let word = |o: usize| {
+                                u32::from_le_bytes([
+                                    bytes[o],
+                                    bytes[o + 1],
+                                    bytes[o + 2],
+                                    bytes[o + 3],
+                                ])
+                            };
+                            let (adrp, ldr) = (word(k), word(k + 4));
+                            if adrp & 0x9f00_0000 != 0x9000_0000 || ldr & 0xffc0_0000 != 0xf940_0000
+                            {
+                                continue;
+                            }
+                            let pc = start + k as u64;
+                            let imm = (((adrp >> 5) & 0x7_ffff) << 2) | ((adrp >> 29) & 3);
+                            let imm = (i64::from(imm) << 43) >> 31;
+                            let page = (pc & !0xfff).wrapping_add(imm as u64);
+                            let slot = page + u64::from((ldr >> 10) & 0xfff) * 8;
+                            if let Some(name) = slots.get(&slot) {
+                                found.push((pc, name.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            found.extend(slots);
+        }
+        _ => {}
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,5 +906,43 @@ mod tests {
                 (0x20, "jne 0x30 (in g)".into())
             ]
         );
+    }
+
+    /// A fill of the runtime over a word whose value the analysis knew: the word holds another
+    /// value then, so a branch on it may go either way. Up to 0.2.4 the analysis of x86-64 kept the
+    /// old value, and the branch on the secret behind it went unseen.
+    #[test]
+    fn x86_a_fill_forgets_the_value_of_the_words_that_it_writes() {
+        let code = [
+            0x53, // 0: push rbx
+            0x48, 0x83, 0xec, 0x20, // 1: sub rsp, 0x20
+            0x48, 0x89, 0xfb, // 5: mov rbx, rdi
+            0x48, 0xc7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00, // 8: mov qword ptr [rsp], 0x0
+            0x48, 0x89, 0xe7, // 10: mov rdi, rsp
+            0xbe, 0x01, 0x00, 0x00, 0x00, // 13: mov esi, 0x1
+            0xba, 0x08, 0x00, 0x00, 0x00, // 18: mov edx, 0x8
+            0xe8, 0x00, 0x00, 0x00, 0x00, // 1d: call memset
+            0x48, 0x83, 0x3c, 0x24, 0x00, // 22: cmp qword ptr [rsp], 0x0
+            0x74, 0x09, // 27: je 0x32
+            0x48, 0x8b, 0x03, // 29: mov rax, qword ptr [rbx]
+            0x48, 0x85, 0xc0, // 2c: test rax, rax
+            0x74, 0x01, // 2f: je 0x32
+            0x90, // 31: nop
+            0x48, 0x83, 0xc4, 0x20, // 32: add rsp, 0x20
+            0x5b, // 36: pop rbx
+            0xc3, // 37: ret
+        ];
+        let memset = |at: u64, _: u64| {
+            (at == 0x1d)
+                .then(|| Helper::named("memset"))
+                .flatten()
+                .map(Site::Helper)
+        };
+        let found: Vec<(u64, Kind)> =
+            check_with(Arch::X86_64, &code, 0, &|_| None, &|_| None, &memset)
+                .iter()
+                .map(|f| (f.address, f.kind))
+                .collect();
+        assert_eq!(found, [(0x2f, Kind::Branch)]);
     }
 }

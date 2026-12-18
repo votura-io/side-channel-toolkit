@@ -9,8 +9,9 @@ use std::vec::Vec;
 /// The values that a register or a word may hold.
 pub(super) type Values = BTreeSet<i64>;
 
-/// The most values kept for a register or a word: with more the analysis knows none.
-pub(super) const MAX_VALUES: usize = 64;
+/// The most values kept for a register or a word: with more the analysis knows none. The counter
+/// of a loop of 128 passes, whose passes join, keeps its values, up to 0.2.4 those of 64.
+pub(super) const MAX_VALUES: usize = 128;
 
 /// The union of two sets of values, unless it grows too large to keep.
 pub(super) fn join_values(a: &Values, b: &Values) -> Option<Values> {
@@ -27,6 +28,13 @@ pub(super) fn join_value_maps<K: Ord + Copy>(
         .iter()
         .filter_map(|(k, v)| Some((*k, join_values(v, other.get(k)?)?)))
         .collect();
+}
+
+/// The one value of a set, if it holds exactly one.
+pub(super) fn one(values: Option<&Values>) -> Option<i64> {
+    values
+        .filter(|v| v.len() == 1)
+        .and_then(|v| v.first().copied())
 }
 
 /// A set of values of at most [`MAX_VALUES`], or `None`.
@@ -184,7 +192,9 @@ impl Cond {
 /// What the flags hold, or what a branch compares: the value of `loc` plus `delta` with the
 /// constant `c`, as `size` bytes. For a test, the AND of the value with `c` with 0. With
 /// `zero_only`, the flags of a result rather than of a comparison, which only the conditions on
-/// zero and on the sign read rightly.
+/// zero and on the sign read rightly. With `swapped`, the constant came first, as in a comparison
+/// of a bound of one value with a counter of several, so that a branch holds for the value as for
+/// its condition swapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Comparison<L> {
     pub(super) loc: L,
@@ -193,6 +203,7 @@ pub(super) struct Comparison<L> {
     pub(super) size: usize,
     pub(super) test: bool,
     pub(super) zero_only: bool,
+    pub(super) swapped: bool,
 }
 
 impl<L: Copy> Comparison<L> {
@@ -205,6 +216,7 @@ impl<L: Copy> Comparison<L> {
             size,
             test: false,
             zero_only: false,
+            swapped: false,
         }
     }
 
@@ -212,6 +224,11 @@ impl<L: Copy> Comparison<L> {
     /// does, an edge that the code never takes, and all of them if the comparison does not decide
     /// the condition.
     pub(super) fn narrow(&self, values: &Values, cond: Cond, taken: bool) -> Option<Values> {
+        let cond = match (self.swapped, cond.swapped()) {
+            (false, _) => cond,
+            (true, Some(swapped)) => swapped,
+            (true, None) => return Some(values.clone()),
+        };
         let decides = match (self.test, self.zero_only) {
             (false, false) => true,
             _ => matches!(cond, Cond::Eq | Cond::Ne | Cond::Neg | Cond::NonNeg),

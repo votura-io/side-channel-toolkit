@@ -25,10 +25,16 @@ use std::collections::BTreeMap;
 use std::vec;
 use std::vec::Vec;
 
-use super::values::Values;
+use super::values::{Cond, Values, addresses_hold};
 
-/// The most exact places that a range of places keeps: with more it is known from below only.
-const MAX_PLACES: i64 = 64;
+/// The most exact places that a range of places keeps: with more it is known from below only. A
+/// pointer that walks an array of 128 words in a loop whose passes join stays in a range, up to
+/// 0.2.4 one of 64.
+const MAX_PLACES: i64 = 256;
+
+/// The longest fill or copy of the runtime that the model places byte by byte: longer ones reach
+/// from their start up.
+const MAX_COPY: i64 = 4096;
 
 /// Where a callee's analysis puts the lowest of the exact addresses on the stack that its caller
 /// passes it, the others above it at their distances from it (module docs). Half of it lies
@@ -222,14 +228,20 @@ impl Place {
         }
     }
 
-    /// The place on the edge of a branch where the address equals the exact place `other`, or
-    /// differs from it, if some address does: an end of a range that a loop reaches drops out.
-    pub(super) fn narrow_equal(self, other: i64, equal: bool) -> Option<Place> {
-        let offsets = self.offsets()?;
-        if equal {
-            return offsets.contains(&other).then_some(Place::At(other));
-        }
-        Place::of(offsets.into_iter().filter(|&o| o != other))
+    /// The place on the edge of a branch on its comparison with the exact place `other`, as
+    /// `cond` with this address first if `first`, that the branch takes or not as `taken` says:
+    /// the places that let it go that way, so that the end of a range that a loop reaches drops
+    /// out. `None` if none does, an edge that the code never takes. A place that the analysis
+    /// knows from below only, or not at all, stays as it is: it may be any address, or one away
+    /// from the stack.
+    pub(super) fn narrow(self, cond: Cond, other: i64, first: bool, taken: bool) -> Option<Place> {
+        let Some(offsets) = self.offsets() else {
+            return Some(self);
+        };
+        Place::of(offsets.into_iter().filter(|&o| {
+            let (x, y) = if first { (o, other) } else { (other, o) };
+            addresses_hold(cond, x, y).is_none_or(|holds| holds == taken)
+        }))
     }
 }
 
@@ -535,6 +547,17 @@ impl Stack {
                 };
                 (self.secret_at(s, size), pointer)
             }
+            // Places that touch or overlap, where no word holds an address: their bytes at once.
+            Some(Place::Range { lo, hi, step })
+                if step <= size
+                    && self
+                        .pointers
+                        .range(lo - word + 1..hi + size)
+                        .next()
+                        .is_none() =>
+            {
+                (self.secret_at(lo, hi + size - lo), escaped)
+            }
             Some(p @ Place::Range { .. }) => {
                 self.load_any(&p.offsets().unwrap_or_default(), size, word)
             }
@@ -599,6 +622,21 @@ impl Stack {
                     None => {}
                 }
             }
+            // Places that touch or overlap, of a value that is no address: the bytes from the lowest
+            // to the end of the highest may each get it or keep their own, at once, apart from the
+            // words of saved registers.
+            Some(Place::Range { lo, hi, step }) if step <= size && pointer.is_none() => {
+                let (a, b) = (lo, hi + size);
+                self.written.insert(a, b);
+                if secret {
+                    let saved = self.saved.clone();
+                    self.secret.insert_except(a, b, &saved);
+                }
+                let reached: Vec<i64> = self.overlapping(a, b - a, word).collect();
+                for k in reached {
+                    self.pointers.insert(k, Place::Anywhere);
+                }
+            }
             // Each of the places may get the value or keep its own, apart from the words of saved
             // registers, which a store through an address with an index does not reach.
             Some(p @ Place::Range { .. }) => {
@@ -656,6 +694,112 @@ impl Stack {
             }
         }
         self.forget_implied();
+    }
+
+    /// A fill of the runtime (`memset`) of `len` bytes from `dst`, secret or not as the byte that it
+    /// writes: exactly those bytes where `dst` is exact and the length known, and from `dst` up
+    /// otherwise.
+    pub(super) fn fill(&mut self, dst: Option<Place>, len: Option<i64>, secret: bool, word: i64) {
+        match (dst, len) {
+            (Some(Place::At(d)), Some(n)) if (0..=MAX_COPY).contains(&n) => {
+                if n > 0 {
+                    self.store(Some(Place::At(d)), n, secret, None, word, false, false);
+                }
+            }
+            (place, _) => {
+                let place = place.map(Place::indexed);
+                self.store(place, word, secret, None, word, false, false);
+            }
+        }
+    }
+
+    /// A copy of the runtime (`memcpy`, `memmove`) of `len` bytes from `src` to `dst`, and whether
+    /// a byte that it copies may be secret. Where `dst` is exact and the length known, each byte
+    /// keeps its secret and each word the address on the stack that it holds, read before any is
+    /// written, as `memmove` reads them: from an exact `src`, or as memory away from the stack,
+    /// secret, from a source away from it. Otherwise the copy reaches from `dst` up with what a load
+    /// from `src` gives.
+    pub(super) fn copy(
+        &mut self,
+        dst: Option<Place>,
+        src: Option<Place>,
+        len: Option<i64>,
+        word: i64,
+    ) -> bool {
+        if let (Some(Place::At(d)), Some(n)) = (dst, len)
+            && (0..=MAX_COPY).contains(&n)
+            && matches!(src, Some(Place::At(_)) | None)
+        {
+            // An address that only part of the copy holds arrives in pieces: it escapes.
+            if let Some(Place::At(s)) = src
+                && n > 0
+                && (self.overlapping(s, 1, word).any(|k| k < s)
+                    || self
+                        .overlapping(s + n - 1, 1, word)
+                        .any(|k| k + word > s + n))
+            {
+                self.leak();
+            }
+            let (secret, pointers): (Vec<bool>, Vec<(i64, Place)>) = match src {
+                Some(Place::At(s)) => (
+                    (0..n).map(|k| self.secret_at(s + k, 1)).collect(),
+                    self.pointers
+                        .range(s..s + n)
+                        .filter(|&(&k, _)| k + word <= s + n)
+                        .map(|(&k, &p)| (k - s, p))
+                        .collect(),
+                ),
+                // Memory away from the stack: secret, and an address on the stack where one
+                // escaped.
+                _ => (
+                    vec![true; n as usize],
+                    if self.escaped {
+                        (0..n / word).map(|k| (k * word, Place::Anywhere)).collect()
+                    } else {
+                        Vec::new()
+                    },
+                ),
+            };
+            if n > 0 {
+                self.store(Some(Place::At(d)), n, false, None, word, false, false);
+            }
+            let mut k = 0;
+            while k < n {
+                if secret[k as usize] {
+                    let first = k;
+                    while k < n && secret[k as usize] {
+                        k += 1;
+                    }
+                    self.secret.insert(d + first, d + k);
+                } else {
+                    k += 1;
+                }
+            }
+            for (offset, p) in pointers {
+                self.pointers.insert(d + offset, p);
+            }
+            self.forget_implied();
+            return secret.contains(&true);
+        }
+        let (value, pointer) = self.load(src.map(Place::indexed), word, word, false);
+        self.store(
+            dst.map(Place::indexed),
+            word,
+            value,
+            pointer,
+            word,
+            false,
+            false,
+        );
+        value
+    }
+
+    /// The address on the stack that the word at `offset` holds, narrowed to `place` by a branch
+    /// on its comparison: a part of what it held.
+    pub(super) fn narrow_pointer(&mut self, offset: i64, place: Place) {
+        if let Some(p) = self.pointers.get_mut(&offset) {
+            *p = place;
+        }
     }
 
     /// An address on the stack goes where the analysis does not follow it.
@@ -899,11 +1043,11 @@ mod tests {
         );
         assert_eq!(range.offsets(), Some(vec![-16, -12]));
         // A loop that steps an address up without a known bound ends known from below.
-        let mut p = Place::At(-400);
-        for i in 1..100 {
-            p = p.join_with(Some(Place::At(-400 + 4 * i)));
+        let mut p = Place::At(-4096);
+        for i in 1..=MAX_PLACES {
+            p = p.join_with(Some(Place::At(-4096 + 4 * i)));
         }
-        assert_eq!(p, Place::From(-400));
+        assert_eq!(p, Place::From(-4096));
         assert_eq!(
             Place::From(-16).join_with(Some(Place::At(-12))),
             Place::From(-16)
@@ -948,15 +1092,41 @@ mod tests {
             step: 8,
         };
         assert_eq!(
-            walk.narrow_equal(-32, false),
+            walk.narrow(Cond::Eq, -32, true, false),
             Some(Place::Range {
                 lo: -64,
                 hi: -40,
                 step: 8
             })
         );
-        assert_eq!(walk.narrow_equal(-32, true), Some(Place::At(-32)));
-        assert_eq!(walk.narrow_equal(-30, true), None);
+        assert_eq!(
+            walk.narrow(Cond::Ne, -32, true, false),
+            Some(Place::At(-32))
+        );
+        assert_eq!(
+            walk.narrow(Cond::Ult, -48, true, true),
+            Some(Place::Range {
+                lo: -64,
+                hi: -56,
+                step: 8
+            })
+        );
+        assert_eq!(
+            walk.narrow(Cond::Ugt, -40, false, true),
+            Some(Place::Range {
+                lo: -64,
+                hi: -48,
+                step: 8
+            })
+        );
+        assert_eq!(walk.narrow(Cond::Eq, -60, true, true), None);
+        // A place known from below only, or not at all, may be the other address or not.
+        for p in [Place::From(-64), Place::Anywhere] {
+            for (cond, taken) in [(Cond::Eq, true), (Cond::Eq, false), (Cond::Ult, true)] {
+                assert_eq!(p.narrow(cond, -32, true, taken), Some(p));
+            }
+        }
+        assert_eq!(walk.narrow(Cond::Eq, -30, true, true), None);
     }
 
     #[test]
@@ -1201,7 +1371,11 @@ mod tests {
             }
         );
         assert_eq!(Place::From(-16).spread(31), Place::From(-16));
-        assert_eq!(Place::At(0).spread(127), Place::From(0), "too many places");
+        assert_eq!(
+            Place::At(0).spread(MAX_PLACES),
+            Place::From(0),
+            "too many places"
+        );
         // A secret word may lie up to 31 bytes higher, and nowhere lower.
         let mut st = Stack::entry(false, 8);
         st.store(Some(Place::At(-16)), 8, true, None, 8, false, false);

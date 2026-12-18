@@ -124,6 +124,10 @@ struct State {
     kept: Option<Values>,
     /// The offsets of two exact addresses on the stack, while the flags hold their comparison.
     addresses: Option<(i64, i64)>,
+    /// An address on the stack of several, in a register or a spilled word, while the flags hold
+    /// its comparison with an exact one and it has not changed: where it is, the offset of the
+    /// exact one, and whether it came first, so that a branch on the flags narrows it.
+    ranged: Option<(Compared, i64, bool)>,
     /// The full registers that `mov` copied another register into, while neither changed: a
     /// branch that narrows the values of one narrows those of the other.
     moves: Moves<Register>,
@@ -199,6 +203,9 @@ impl State {
         if self.addresses != other.addresses {
             self.addresses = None;
         }
+        if self.ranged != other.ranged {
+            self.ranged = None;
+        }
         self.moves.retain(|r, m| other.moves.get(r) == Some(m));
         *self != before
     }
@@ -234,6 +241,12 @@ impl State {
                     Some(p) => self.places.insert(full, p),
                     None => self.places.remove(&full),
                 };
+                if self
+                    .ranged
+                    .is_some_and(|(loc, ..)| loc == Compared::Reg(full))
+                {
+                    self.ranged = None;
+                }
             }
         }
     }
@@ -754,6 +767,12 @@ fn step(
             None => None,
         };
         if let Some((lo, hi)) = reach {
+            if st
+                .ranged
+                .is_some_and(|(loc, ..)| matches!(loc, Compared::Slot(o) if o + 8 > lo && o < hi))
+            {
+                st.ranged = None;
+            }
             if let Some(Comparison {
                 loc: Compared::Slot(o),
                 ..
@@ -776,14 +795,24 @@ fn step(
     // The comparison that the flags now hold, if one with a constant or of two exact addresses
     // on the stack.
     let now = compared(instr, st);
-    let addresses = match instr.mnemonic() {
+    let operands = match instr.mnemonic() {
         Mnemonic::Cmp => address_operand(instr, st, 0).zip(address_operand(instr, st, 1)),
         _ => None,
     };
-    if now.is_some() || addresses.is_some() || instr.rflags_modified() != 0 {
+    let addresses = operands.and_then(|((_, a), (_, b))| match (a, b) {
+        (Place::At(x), Place::At(y)) => Some((x, y)),
+        _ => None,
+    });
+    let ranged = operands.and_then(|((at_a, a), (at_b, b))| match (a, b) {
+        (Place::Range { .. }, Place::At(y)) => Some((at_a, y, true)),
+        (Place::At(x), Place::Range { .. }) => Some((at_b, x, false)),
+        _ => None,
+    });
+    if now.is_some() || operands.is_some() || instr.rflags_modified() != 0 {
         forget_flags(st);
         st.compared = now;
         st.addresses = addresses;
+        st.ranged = ranged;
     }
 
     // Constant addresses and the stack pointer.
@@ -1017,15 +1046,26 @@ fn compared(instr: &Instruction, st: &State) -> Option<Comparison<Compared>> {
     };
     match instr.mnemonic() {
         Mnemonic::Cmp => {
-            let (target, size) = what(0)?;
-            let constant = match instr.op_kind(1) {
-                OpKind::Register => {
-                    let v = st.value_of(instr.op1_register())?;
-                    (v.len() == 1).then(|| *v.iter().next().unwrap_or(&0))?
-                }
-                _ => immediate(instr, 1)?,
+            let one = |r: Register| {
+                let v = st.value_of(r)?;
+                (v.len() == 1).then(|| v.first().copied()).flatten()
             };
-            Some(Comparison::with(target, constant, size))
+            let constant = match instr.op_kind(1) {
+                OpKind::Register => one(instr.op1_register()),
+                _ => immediate(instr, 1),
+            };
+            match (what(0), constant) {
+                (Some((target, size)), Some(c)) => Some(Comparison::with(target, c, size)),
+                // A bound of one value compared with a register or word of several.
+                _ if instr.op_kind(0) == OpKind::Register => {
+                    let (target, size) = what(1)?;
+                    Some(Comparison {
+                        swapped: true,
+                        ..Comparison::with(target, one(instr.op0_register())?, size)
+                    })
+                }
+                _ => None,
+            }
         }
         Mnemonic::Test if same_registers(instr, 0, 1) => {
             let (target, size) = what(0)?;
@@ -1073,6 +1113,31 @@ fn refine(st: &State, instr: &Instruction, taken: bool) -> Option<State> {
     {
         return (holds == taken).then(|| st.clone());
     }
+    // An address on the stack of several, compared with an exact one, keeps those that let the
+    // branch go this way.
+    let narrowed;
+    let st = match (st.ranged, cond) {
+        (Some((loc, other, first)), Some(cond)) => {
+            let mut out = st.clone();
+            match loc {
+                Compared::Reg(r) => {
+                    if let Some(p) = st.place(r) {
+                        out.set_place(r, Some(p.narrow(cond, other, first, taken)?));
+                    }
+                }
+                Compared::Slot(o) => {
+                    if let Some(p) = st.stack.load(Some(Place::At(o)), 8, 8, false).1 {
+                        out.stack
+                            .narrow_pointer(o, p.narrow(cond, other, first, taken)?);
+                    }
+                }
+                Compared::Kept => {}
+            }
+            narrowed = out;
+            &narrowed
+        }
+        _ => st,
+    };
     let (Some(cmp), Some(cond)) = (st.compared, cond) else {
         return Some(st.clone());
     };
@@ -1135,13 +1200,17 @@ fn forget_flags(st: &mut State) {
     st.compared = None;
     st.kept = None;
     st.addresses = None;
+    st.ranged = None;
 }
 
-/// The offset of the exact address on the stack that operand `i` of `instr` holds: a register,
-/// or a word spilled to the stack.
-fn address_operand(instr: &Instruction, st: &State, i: u32) -> Option<i64> {
-    let place = match instr.op_kind(i) {
-        OpKind::Register if instr.op_register(i).size() == 8 => st.place(instr.op_register(i)),
+/// The address on the stack that operand `i` of `instr` holds, a register or a word spilled to
+/// the stack at an exact place, and where it is.
+fn address_operand(instr: &Instruction, st: &State, i: u32) -> Option<(Compared, Place)> {
+    match instr.op_kind(i) {
+        OpKind::Register if instr.op_register(i).size() == 8 => {
+            let r = instr.op_register(i).full_register();
+            Some((Compared::Reg(r), st.place(r)?))
+        }
         OpKind::Memory if instr.memory_size().size() == 8 => {
             let slot = st.address(
                 instr.memory_base(),
@@ -1150,14 +1219,12 @@ fn address_operand(instr: &Instruction, st: &State, i: u32) -> Option<i64> {
                 instr.memory_displacement64(),
             )?;
             match slot {
-                Place::At(_) => st.stack.load(Some(slot), 8, 8, false).1,
+                Place::At(o) => {
+                    Some((Compared::Slot(o), st.stack.load(Some(slot), 8, 8, false).1?))
+                }
                 _ => None,
             }
         }
-        _ => None,
-    };
-    match place {
-        Some(Place::At(x)) => Some(x),
         _ => None,
     }
 }
@@ -1254,22 +1321,31 @@ fn pointer_target(instr: &Instruction, calls: &Calls<'_, '_>) -> Option<u64> {
 /// A call of a helper of the runtime: its effect on memory and on the registers, by what it does.
 fn call_helper(st: &mut State, h: Helper) {
     let arg = |i: usize| ARGUMENTS[i];
+    // The values of the words that a fill or a copy writes are no longer known: those of its
+    // bytes, or of the words from its start up.
+    if let Helper::Fill { dst, len, .. } | Helper::Copy { dst, len, .. } = h {
+        let reach = match (st.place(arg(dst)), values::one(st.values.get(&arg(len)))) {
+            (Some(Place::At(d)), Some(n)) => Some((d, d.saturating_add(n))),
+            (Some(p), _) => Some((p.lowest().unwrap_or(i64::MIN), i64::MAX)),
+            (None, _) => None,
+        };
+        if let Some((lo, hi)) = reach {
+            st.slot_values.retain(|&o, (s, _)| o + *s <= lo || o >= hi);
+        }
+    }
     forget_flags(st);
     let inputs = (0..4).any(|i| st.secret(arg(i)));
     // The secret that the helper may leave in its results and scratch registers.
     let data = match h {
-        Helper::Fill { dst, fill, .. } => {
+        Helper::Fill { dst, len, fill } => {
             let value = fill.is_some_and(|f| st.secret(arg(f)));
-            let place = st.place(arg(dst)).map(Place::indexed);
-            st.stack.store(place, 8, value, None, 8, false, false);
+            let n = values::one(st.values.get(&arg(len)));
+            st.stack.fill(st.place(arg(dst)), n, value, 8);
             value
         }
-        Helper::Copy { dst, src, .. } => {
-            let from = st.place(arg(src)).map(Place::indexed);
-            let (value, pointer) = st.stack.load(from, 8, 8, false);
-            let place = st.place(arg(dst)).map(Place::indexed);
-            st.stack.store(place, 8, value, pointer, 8, false, false);
-            value
+        Helper::Copy { dst, src, len } => {
+            let n = values::one(st.values.get(&arg(len)));
+            st.stack.copy(st.place(arg(dst)), st.place(arg(src)), n, 8)
         }
         _ => inputs,
     };

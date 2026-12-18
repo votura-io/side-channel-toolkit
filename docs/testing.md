@@ -26,7 +26,13 @@ pass.
   of the array must not be, on every target of both sets. The checker of 0.2.4 flagged that probe,
   since it took the stack above the array as written by the callee, and with the old rule for
   followed calls put back it fails again on AArch64, Cortex-M0 and RISC-V 64, as do the probes of
-  the masking modulo q on 32-bit Arm, which run there now. Its decoding of RISC-V matched
+  the masking modulo q on 32-bit Arm, which run there now. The probes of `ct` hold the drawings
+  of shuffled orders of 64 and 128, and a copy and a fill through the C library of a public
+  length, whose twins of a secret length must be found, through the stubs of Mach-O on macOS, the
+  global offset table on x86-64 Linux and the procedure linkage table on arm64 Linux. The checker
+  of 0.2.4 fails all four on macOS on both architectures, and the drawings of 64 and 128 as object
+  files on Cortex-M0 and Cortex-M4. Outside CI the drawing of 128 has no finding as an object file
+  on Cortex-M0, Cortex-M4, RV32 and RV64 either. Its decoding of RISC-V matched
   llvm-objdump on 143 instructions of every kind it reads, and its tests run machine code that LLVM
   assembled for each case: conditional execution in an `IT` block and in A32, the stack, loops,
   table branches, and the vector unit.

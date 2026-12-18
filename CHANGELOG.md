@@ -18,8 +18,12 @@ gives a `Secret` of a byte array the fast wipe, and `wipe` is inlined. `wipe_sta
 while it writes the stack, so that no frame of its own stays below the bytes that it overwrote: in
 0.2.3 and 0.2.4 it left 32 bytes of saved registers there on AArch64, which failed voleith's check
 of its stack on macOS. `asmcheck` follows the calls of an object file and places what a callee
-writes on its caller's stack, which removes false findings after calls. The minimum supported Rust
-version is 1.95.
+writes on its caller's stack, which removes false findings after calls, keeps loops in loops exact
+enough for the drawing of a shuffled order of 128, and knows the fills and copies of the C library
+in a library or an executable. It had two gaps where it missed branches on secrets, both fixed
+here: on RISC-V behind a comparison of an address on the stack that it did not know exactly, and
+on x86-64 behind a fill over a word whose value it knew. The minimum supported Rust version is
+1.95.
 
 ### Added
 
@@ -69,6 +73,14 @@ version is 1.95.
   whenever the machine runs more than one process at a time, with two processors and one worker,
   with one processor and two workers, and with QEMU's single thread too, which keeps CI's machines
   at one processor (`docs/testing.md`). RISC-V 64 and PowerPC 64 ran through with two.
+- `asmcheck` knows `memcpy`, `memmove`, `memset` and `bzero` of the C library in a library or an
+  executable, called through a stub of Mach-O, an entry of the procedure linkage table of x86-64 or
+  AArch64 ELF, or a slot of the global offset table: it reads their names from the imports, and
+  reports a fill or a copy of a secret length or at a secret address as in an object file. Up to
+  0.2.4 such a call was one that it does not follow, a finding. The probes copy and fill through
+  the C library with a public length, and twins of a secret length must be found
+  (`examples/asmcheck_probes.rs`), on macOS and on x86-64 Linux, where the compiler jumps to
+  `memcpy` through the global offset table.
 - `scripts/timing-ci-logs.py` reads the statistics of the timing self-test from CI's logs through
   GitHub's API. Of 7,077 clean tests and controls in 54 runs from 3 December on, 7 flagged, all
   before 14 December, and the control of `lt_slices` on arm64 Linux, a false alarm of unknown
@@ -112,6 +124,26 @@ version is 1.95.
 - `eq_slices` is assembly on x86-64 (`src/fault/x86_64.rs`), a naked function that pushes the four
   arguments, the copies of its second check, before anything else, and leaves two lengths that
   differ in the registers of the arguments.
+- `asmcheck` keeps loops in loops more exact (`src/asmcheck/blocks.rs`). With more states at a head
+  of a block than it keeps apart (4,096), the states there no longer stay apart by the registers
+  and words that take the most values, dropped one by one, those that the head kept before last,
+  where up to 0.2.4 they stayed apart by their addresses alone and then joined into one. A loop
+  whose passes joined ends where its comparison says: an address on the stack of several compared
+  with an exact one narrows to those that let the branch go each way, on x86-64, AArch64 and 32-bit
+  Arm as on RISC-V, and so does a counter of several values compared with a bound of one, in
+  either order. It keeps up to 128 values of a register or a word and ranges of up to 256
+  addresses, where it kept 64 of each. A fill or a copy of the runtime of a length that it knows,
+  up to 4 KiB, writes exactly its bytes and carries the secrets and addresses that it copies, where
+  it wrote from its start up. With these the drawing of a shuffled order of 128 has no finding on
+  x86-64, AArch64, Cortex-M0, Cortex-M4, RV32 and RV64, where 0.2.4 found some for the orders of
+  64 and 128 on all but RISC-V, and for 32 on x86-64. The probes have the orders of 64 and 128
+  (`examples/asmcheck_probes.rs`). Which registers and words a head drops is a choice that keeps
+  the probes clean, not a rule: a head with too many states may still lose what its loop needed.
+  The analysis keeps the blocks that ran through an instruction by their heads, not by each of
+  their states, which brought the memory of the checker of the probes of 32-bit Arm from about
+  120 MB to 55 MB. On an Apple M4 the drawings of the orders of 16 to 128 take 1 s on x86-64 and
+  AArch64 (4 minutes on x86-64 with 0.2.4), 16 s on Cortex-M0, 20 s on Cortex-M4 and 31 s on RV32,
+  with up to 690 MB, most of it for the order of 128.
 - `wipe` is inlined into its caller, so that a wipe of a length that the caller knows, such as of a
   key in an array, becomes a few stores: 2.3 ns for 32 bytes on an Apple M4, where the call took
   2.75 ns. The test that the compiler keeps the writes of `wipe` now runs on such a wipe without
@@ -161,6 +193,21 @@ version is 1.95.
   apart (4,096 at a head of a block and 65,536 in a function), the drawing of a shuffled order of
   64 has no finding on any of the object targets, a probe now, where up to 0.2.4 it had none for
   32. The checker of the probes of the Cortex-M0 takes 2.8 s on an Apple M4.
+- On RISC-V `asmcheck` dropped both edges of a `beq` or `bne` that compared an address on the
+  stack that it knew from below only, or not at all, with an exact one, from 0.1.11 on: what
+  followed on either edge went unchecked, so that branches on secrets there had no finding. Such
+  an address stays as it is on each edge now, and a test has a branch on a secret on both
+  (`tests/asmcheck.rs`).
+- On x86-64 `asmcheck` kept what it knew of the values of the words on the stack that a call of
+  `memset` or `memcpy` overwrote, from 0.1.11 on, so that a branch on such a word could go one way
+  only in its eyes, and the code on the other edge went unchecked. A fill or a copy forgets the
+  values of the words that it writes, as on the other architectures, and a unit test has a branch
+  on a secret behind such a word.
+- On AArch64 `asmcheck` took a register into which `mov` copied an address on the stack as one
+  that may point anywhere: yaxpeax-arm gives `mov x19, x0` as `orr x19, xzr, x0, lsl #0`, a shifted
+  register, which its rule for moves did not read. A secret stored through it made the whole stack
+  secret, which gave false findings, in the drawing of a shuffled order of 128 out of line among
+  them. A test has such a move (`tests/asmcheck.rs`).
 - On 32-bit Arm, `release` let the secret out under one flipped bit when the caller left the pass
   code of another verdict in r8: the compiler moved the code into the register of the block with
   `mov r3, r0`, which the bit made `mov r3, r8`, and all four masks opened, in the simulation of

@@ -74,6 +74,10 @@ struct State {
     /// addresses compare as their offsets do, as the stack does not wrap around, so a branch on
     /// the equality or unsigned order of the two goes one way only.
     addresses: Option<(i64, i64)>,
+    /// A register that holds an address on the stack of several, while the flags hold its comparison
+    /// with an exact one and it has not changed: the register, the offset of the exact one, and
+    /// whether the register came first, so that a branch on the flags narrows it.
+    ranged: Option<(u16, i64, bool)>,
     /// The registers that hold the word that they were loaded from, by its offset, while neither
     /// changed: a branch that narrows the values of one narrows those of the other.
     copies: BTreeMap<u16, i64>,
@@ -124,6 +128,9 @@ impl State {
         if self.addresses != other.addresses {
             self.addresses = None;
         }
+        if self.ranged != other.ranged {
+            self.ranged = None;
+        }
         self.copies.retain(|r, o| other.copies.get(r) == Some(o));
         self.moves.retain(|r, m| other.moves.get(r) == Some(m));
         if self.shifted != other.shifted {
@@ -148,6 +155,7 @@ impl State {
         self.slot_values.clear();
         self.copies.clear();
         self.addresses = None;
+        self.ranged = None;
         self.set_place(r, Some(Place::At(offset)), false);
     }
 
@@ -246,6 +254,9 @@ impl State {
                 Some(p) => self.places.insert(r, p),
                 None => self.places.remove(&r),
             };
+        }
+        if self.ranged.is_some_and(|(c, ..)| c == r) {
+            self.ranged = None;
         }
     }
 }
@@ -746,17 +757,23 @@ fn step(
         None
     };
     let comparison = comparison(st, inst, name, &ops);
-    let addresses = match (name, ops.first(), ops.get(1)) {
+    // `cmp` of two registers that hold addresses on the stack: two exact ones, or one of several
+    // and an exact one.
+    let (addresses, ranged) = match (name, ops.first(), ops.get(1)) {
         ("CMP", Some(Operand::Reg(a)), Some(Operand::Reg(b))) if ops.len() == 2 => {
-            match (
-                st.place(u16::from(a.number())),
-                st.place(u16::from(b.number())),
-            ) {
-                (Some(Place::At(x)), Some(Place::At(y))) => Some((x, y)),
-                _ => None,
+            let (a, b) = (u16::from(a.number()), u16::from(b.number()));
+            match (st.place(a), st.place(b)) {
+                (Some(Place::At(x)), Some(Place::At(y))) => (Some((x, y)), None),
+                (Some(Place::Range { .. }), Some(Place::At(y))) if a != SP && a != PC => {
+                    (None, Some((a, y, true)))
+                }
+                (Some(Place::At(x)), Some(Place::Range { .. })) if b != SP && b != PC => {
+                    (None, Some((b, x, false)))
+                }
+                _ => (None, None),
             }
         }
-        _ => None,
+        _ => (None, None),
     };
     let mut loaded_values: Vec<(u16, Values)> = Vec::new();
     let mut loaded_copies: Vec<(u16, i64)> = Vec::new();
@@ -1175,6 +1192,7 @@ fn step(
         if !conditional {
             st.compared = comparison;
             st.addresses = addresses;
+            st.ranged = ranged;
         }
     }
     if far {
@@ -1442,6 +1460,7 @@ fn keep_compared(st: &mut State, r: u16) {
 fn forget_flags(st: &mut State) {
     st.compared = None;
     st.addresses = None;
+    st.ranged = None;
     st.values.remove(&COMPARED);
 }
 
@@ -1465,7 +1484,14 @@ fn comparison(
         _ => None,
     };
     match name {
-        "CMP" => Some(Comparison::with(reg(0)?, constant(1)?, 4)),
+        "CMP" => match (reg(0), constant(1)) {
+            (Some(r), Some(c)) => Some(Comparison::with(r, c, 4)),
+            // A bound of one value compared with a register of several.
+            _ => Some(Comparison {
+                swapped: true,
+                ..Comparison::with(reg(1)?, constant(0)?, 4)
+            }),
+        },
         "TST" => Some(Comparison {
             test: true,
             ..Comparison::with(reg(0)?, constant(1)?, 4)
@@ -1525,6 +1551,8 @@ fn branch_condition(cc: ConditionCode) -> Option<Cond> {
 /// flags compared, or of the register of `cbz` and `cbnz`, kept where they let the branch go that
 /// way. `None` if none does, an edge that the code never takes.
 fn refine(st: &State, inst: &Instruction, name: &str, taken: bool) -> Option<State> {
+    let mut narrowed;
+    let mut st = st;
     let (cmp, cond) = match name {
         "CBZ" | "CBNZ" => match inst.operands[0] {
             Operand::Reg(r) => (
@@ -1541,6 +1569,15 @@ fn refine(st: &State, inst: &Instruction, name: &str, taken: bool) -> Option<Sta
                 .and_then(|((x, y), cond)| values::addresses_hold(cond, x, y))
             {
                 return (holds == taken).then(|| st.clone());
+            }
+            if let (Some((r, other, first)), Some(cond)) = (st.ranged, cond)
+                && let Some(p) = st.place(r)
+            {
+                // An address on the stack of several, compared with an exact one, keeps those that
+                // let the branch go this way.
+                narrowed = st.clone();
+                narrowed.set_place(r, Some(p.narrow(cond, other, first, taken)?), false);
+                st = &narrowed;
             }
             match (st.compared, cond) {
                 (Some(cmp), Some(cond)) => (cmp, cond),
@@ -1590,27 +1627,25 @@ fn moved_from(name: &str, ops: &[&Operand]) -> Option<u16> {
 /// A call of a helper of the runtime: its effect on memory and on the registers, by what it does.
 fn call_helper(st: &mut State, h: Helper) {
     let arg = |i: usize| ARGUMENTS[i];
-    if let Helper::Fill { dst, .. } | Helper::Copy { dst, .. } = h {
-        let place = st.place(arg(dst)).map(Place::indexed);
-        st.forget_slots(place, 4);
+    if let Helper::Fill { dst, len, .. } | Helper::Copy { dst, len, .. } = h {
+        match (st.place(arg(dst)), values::one(st.values.get(&arg(len)))) {
+            (Some(Place::At(d)), Some(n)) => st.forget_slots(Some(Place::At(d)), n),
+            (place, _) => st.forget_slots(place.map(Place::indexed), 4),
+        }
     }
     forget_flags(st);
     let inputs = (0..4).any(|i| st.secret(arg(i)));
     // The secret that the helper may leave in its results and scratch registers.
     let data = match h {
-        Helper::Fill { dst, fill, .. } => {
+        Helper::Fill { dst, len, fill } => {
             let value = fill.is_some_and(|f| st.secret(arg(f)));
-            let place = st.place(arg(dst)).map(Place::indexed);
-            st.stack.store(place, 4, value, None, 4, false, false);
+            let n = values::one(st.values.get(&arg(len)));
+            st.stack.fill(st.place(arg(dst)), n, value, 4);
             value
         }
-        Helper::Copy { dst, src, .. } => {
-            let (value, pointer) =
-                st.stack
-                    .load(st.place(arg(src)).map(Place::indexed), 4, 4, false);
-            let place = st.place(arg(dst)).map(Place::indexed);
-            st.stack.store(place, 4, value, pointer, 4, false, false);
-            value
+        Helper::Copy { dst, src, len } => {
+            let n = values::one(st.values.get(&arg(len)));
+            st.stack.copy(st.place(arg(dst)), st.place(arg(src)), n, 4)
         }
         _ => inputs,
     };

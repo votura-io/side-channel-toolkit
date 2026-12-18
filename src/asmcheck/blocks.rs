@@ -9,11 +9,13 @@
 //! into it, and the blocks that went through it run again, to stop there.
 //!
 //! At a head the states stay apart by a [`Key`] of what each knows exactly: the stack addresses
-//! first, the values of counters then. A loop then runs pass by pass, its addresses exact, and a
+//! and the values of counters. A loop then runs pass by pass, its addresses exact, and a
 //! comparison of an address with the end of its array decides where the loop stops. With more
-//! than [`MAX_STATES`] states at a head, they stay apart by their addresses alone, and with more
-//! still, they join into one. With more than [`MAX_TOTAL_STATES`] in the whole function, every
-//! head keeps one state, which bounds the memory of the analysis.
+//! than [`MAX_STATES`] states at a head, the parts of their keys that take the most values no
+//! longer keep them apart, dropped one by one until the states fit in half of the room: in a loop
+//! in a loop, the counter and the addresses of one of the two, whose passes join, while the
+//! comparison that ends that loop narrows what they hold. With more than [`MAX_TOTAL_STATES`] in
+//! the whole function, every head keeps one state, which bounds the memory of the analysis.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::vec;
@@ -49,13 +51,38 @@ pub(super) enum Next<S> {
     Edges(Vec<(u64, S)>),
 }
 
+/// A part of a key: an address (`true`) or a value of a register, a spilled word or the stack
+/// pointer, by its kind and where it is.
+type Part = (bool, u8, i64);
+
+impl Key {
+    /// The key of the parts that `keep` keeps.
+    fn only(&self, keep: impl Fn(Part) -> bool) -> Key {
+        Key {
+            places: (self.places.iter())
+                .filter(|&&(kind, at, _)| keep((true, kind, at)))
+                .copied()
+                .collect(),
+            values: (self.values.iter())
+                .filter(|&&(kind, at, _)| keep((false, kind, at)))
+                .copied()
+                .collect(),
+        }
+    }
+
+    /// Each part of the key with what it holds.
+    fn parts(&self) -> impl Iterator<Item = (Part, i64)> + '_ {
+        let places = (self.places.iter()).map(|&(kind, at, x)| ((true, kind, at), x));
+        let values = (self.values.iter()).map(|&(kind, at, x)| ((false, kind, at), x));
+        places.chain(values)
+    }
+}
+
 /// How the states at one head stay apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
-    /// By their whole keys.
+    /// By their keys, but for the parts dropped.
     Keys,
-    /// By their addresses alone.
-    Places,
     /// Joined into one.
     One,
 }
@@ -63,9 +90,17 @@ enum Mode {
 /// The states at one head of a block, and where each is by what it stays apart by.
 struct Head<S> {
     mode: Mode,
+    /// The parts of keys that the states here no longer stay apart by, as there were too many:
+    /// those of the most values. In a loop in a loop, the counter and the addresses of one of the
+    /// two, whose passes then join, while the comparison that ends the loop narrows what they
+    /// hold.
+    dropped: BTreeSet<Part>,
+    /// The parts that the states here stayed apart by when the head last dropped some: the first
+    /// that it keeps when it drops more, so that parts seen only since go before them.
+    kept: BTreeSet<Part>,
     list: Vec<(Key, S)>,
-    /// The index in `list` of each key, or of each key without its values while the states stay
-    /// apart by their addresses alone, so that a state finds its own without a pass over all.
+    /// The index in `list` of each key, without its parts dropped, so that a state finds its own
+    /// without a pass over all.
     index: BTreeMap<Key, usize>,
 }
 
@@ -73,12 +108,71 @@ impl<S> Head<S> {
     /// What a state of `key` stays apart by in this head's mode.
     fn lookup(&self, key: &Key) -> Key {
         match self.mode {
-            Mode::Keys => key.clone(),
-            Mode::Places | Mode::One => Key {
-                places: key.places.clone(),
-                values: Vec::new(),
-            },
+            Mode::Keys if self.dropped.is_empty() => key.clone(),
+            Mode::Keys => key.only(|p| !self.dropped.contains(&p)),
+            Mode::One => Key::default(),
         }
+    }
+
+    /// Drops the parts of keys that the states here stay apart by, but for those kept one by one
+    /// while the states that they tell apart fit in half of the room: first those that the head
+    /// kept when it last dropped some, then the others, each of the fewest values first. Which
+    /// parts go is a choice that keeps the probes of the crate clean, not a rule that always keeps
+    /// what matters: with too many states, a head may still lose what it needed.
+    fn drop_parts(&mut self) {
+        let mut seen: BTreeMap<Part, BTreeSet<i64>> = BTreeMap::new();
+        for (k, _) in &self.list {
+            for (part, x) in k.parts() {
+                if !self.dropped.contains(&part) {
+                    seen.entry(part).or_default().insert(x);
+                }
+            }
+        }
+        let mut parts: Vec<(bool, usize, Part)> = (seen.iter())
+            .map(|(&p, xs)| (!self.kept.contains(&p), xs.len(), p))
+            .collect();
+        parts.sort_unstable();
+        let mut kept: BTreeSet<Part> = BTreeSet::new();
+        for (_, n, part) in parts {
+            kept.insert(part);
+            if n > 1 && self.apart(&kept) > MAX_STATES / 2 {
+                kept.remove(&part);
+                self.dropped.insert(part);
+            }
+        }
+        self.kept = kept;
+    }
+
+    /// How many of the states here the parts `kept` tell apart, counted up to just over half of
+    /// the room.
+    fn apart(&self, kept: &BTreeSet<Part>) -> usize {
+        let mut keys = BTreeSet::new();
+        for (k, _) in &self.list {
+            keys.insert(k.only(|p| kept.contains(&p)));
+            if keys.len() > MAX_STATES / 2 {
+                break;
+            }
+        }
+        keys.len()
+    }
+
+    /// The states joined by what they stay apart by now.
+    fn regroup(&mut self, join: &impl Fn(&mut S, &S) -> bool) {
+        let mut kept: Vec<(Key, S)> = Vec::new();
+        let mut index: BTreeMap<Key, usize> = BTreeMap::new();
+        for (k, s) in core::mem::take(&mut self.list) {
+            let by = self.lookup(&k);
+            match index.get(&by) {
+                Some(&i) => {
+                    join(&mut kept[i].1, &s);
+                }
+                None => {
+                    index.insert(by, kept.len());
+                    kept.push((k, s));
+                }
+            }
+        }
+        self.list = kept;
     }
 
     /// The index of every state again, after the list or the mode changed.
@@ -108,6 +202,11 @@ impl<S: Clone> Partitions<S> {
             total: 0,
             all_joined: false,
         }
+    }
+
+    /// How many states `head` keeps.
+    fn len(&self, head: u64) -> usize {
+        self.heads.get(&head).map_or(0, |at| at.list.len())
     }
 
     fn get(&self, head: u64, index: usize) -> Option<&S> {
@@ -142,13 +241,15 @@ impl<S: Clone> Partitions<S> {
         };
         let at = self.heads.entry(head).or_insert(Head {
             mode: first,
+            dropped: BTreeSet::new(),
+            kept: BTreeSet::new(),
             list: Vec::new(),
             index: BTreeMap::new(),
         });
         let before = at.list.len();
         let found = match at.mode {
             Mode::One => (!at.list.is_empty()).then_some(0),
-            Mode::Keys | Mode::Places => at.index.get(&at.lookup(&key)).copied(),
+            Mode::Keys => at.index.get(&at.lookup(&key)).copied(),
         };
         match found {
             Some(i) => {
@@ -162,30 +263,11 @@ impl<S: Clone> Partitions<S> {
                 again.push((head, at.list.len() - 1));
             }
             None => {
-                // Too many here: apart by their addresses alone, or else joined into one. Every
-                // state here is stepped from again, as their order changes.
+                // Too many here: they stay apart by fewer parts of their keys, or else join into
+                // one. Every state here is stepped from again, as their order changes.
                 at.list.push((key, state));
-                if at.mode == Mode::Keys {
-                    at.mode = Mode::Places;
-                    let mut kept: Vec<(Key, S)> = Vec::new();
-                    let mut index: BTreeMap<Key, usize> = BTreeMap::new();
-                    for (k, s) in at.list.drain(..) {
-                        let places = Key {
-                            places: k.places.clone(),
-                            values: Vec::new(),
-                        };
-                        match index.get(&places) {
-                            Some(&i) => {
-                                join(&mut kept[i].1, &s);
-                            }
-                            None => {
-                                index.insert(places, kept.len());
-                                kept.push((k, s));
-                            }
-                        }
-                    }
-                    at.list = kept;
-                }
+                at.drop_parts();
+                at.regroup(join);
                 if at.list.len() > MAX_STATES {
                     at.mode = Mode::One;
                     join_all(&mut at.list, join);
@@ -234,10 +316,11 @@ impl<S: Clone> Analysis<S> {
     ) -> Self {
         let mut partitions = Partitions::new();
         let mut heads = BTreeSet::from([0u64]);
-        // The instruction that each one inside a block follows, and the blocks, by their head and
-        // state, that went through it.
+        // The instruction that each one inside a block follows, and the blocks, by their head, that
+        // went through it: every state at a head runs through the same instructions, up to the
+        // branch that ends its block.
         let mut follows: BTreeMap<u64, u64> = BTreeMap::new();
-        let mut through: BTreeMap<u64, BTreeSet<(u64, usize)>> = BTreeMap::new();
+        let mut through: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
         let mut work = partitions.add(0, key(&start), start, &join);
         while let Some((head, index)) = work.pop() {
             let Some(mut st) = partitions.get(head, index).cloned() else {
@@ -255,7 +338,7 @@ impl<S: Clone> Analysis<S> {
                             break vec![(s, st)];
                         }
                         follows.insert(s, at);
-                        through.entry(s).or_default().insert((head, index));
+                        through.entry(s).or_default().insert(head);
                         at = s;
                         steps += 1;
                     }
@@ -263,11 +346,14 @@ impl<S: Clone> Analysis<S> {
                 }
             };
             for (s, edge) in edges {
-                // A new head where blocks went through: they run again, to stop there.
+                // A new head where blocks went through: they run again from each of their states,
+                // to stop there.
                 if heads.insert(s)
                     && let Some(blocks) = through.remove(&s)
                 {
-                    work.extend(blocks);
+                    for h in blocks {
+                        work.extend((0..partitions.len(h)).map(|i| (h, i)));
+                    }
                 }
                 let k = key(&edge);
                 work.extend(partitions.add(s, k, edge, &join));
@@ -381,17 +467,52 @@ mod tests {
             };
             assert_eq!(p.add(7, key, v, &join), vec![(7, v as usize)]);
         }
-        // One more, of a value that none has: apart by their addresses alone, two states, both
-        // stepped from again.
+        // One more, of a value that none has: the value, of too many, no longer keeps them apart,
+        // and their addresses do, two states, both stepped from again.
         let extra = 2 * MAX_STATES as i64;
         let key = Key {
             places: vec![(0, 0, 0)],
             values: vec![(1, 0, extra)],
         };
         assert_eq!(p.add(7, key, extra, &join), vec![(7, 0), (7, 1)]);
-        assert_eq!(p.heads[&7].mode, Mode::Places);
+        assert_eq!(p.heads[&7].mode, Mode::Keys);
+        assert_eq!(p.heads[&7].dropped, BTreeSet::from([(false, 1, 0)]));
         assert_eq!(p.total, 2);
         assert_eq!(p.get(7, 0), Some(&extra));
+    }
+
+    #[test]
+    fn a_loop_in_a_loop_keeps_the_passes_of_the_one_of_fewer_apart() {
+        let mut p: Partitions<i64> = Partitions::new();
+        let join = |a: &mut i64, b: &i64| {
+            let old = *a;
+            *a = (*a).max(*b);
+            *a != old
+        };
+        // An outer loop of 40 passes, an address and a counter, and an inner loop of 128, an
+        // address and a counter too, each pair telling the same passes apart.
+        let key = |outer: i64, inner: i64| Key {
+            places: vec![
+                (0, 0, -64),
+                (3, 1, -4096 + 8 * outer),
+                (3, 2, -2048 + 8 * inner),
+            ],
+            values: vec![(1, 3, outer), (1, 4, 2 * inner)],
+        };
+        let mut n = 0;
+        'outer: for outer in 0..40 {
+            for inner in 0..128 {
+                let again = p.add(7, key(outer, inner), n, &join);
+                n += 1;
+                if again.len() > 1 {
+                    break 'outer;
+                }
+            }
+        }
+        // The passes of the inner loop join, those of the outer stay apart.
+        let at = &p.heads[&7];
+        assert_eq!(at.dropped, BTreeSet::from([(false, 1, 4), (true, 3, 2)]));
+        assert_eq!(at.list.len(), n as usize / 128 + 1);
     }
 
     #[test]

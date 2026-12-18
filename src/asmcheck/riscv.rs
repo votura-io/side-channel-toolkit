@@ -1379,17 +1379,16 @@ fn refine(st: &State, rs1: u16, rs2: u16, cond: Cond, taken: bool, word: usize) 
     if let Some(r) = narrowed.filter(|&r| r != ZERO) {
         values::narrow_moves(&mut out.values, &out.moves, r)?;
     }
-    if matches!(cond, Cond::Eq | Cond::Ne) {
-        let equal = (cond == Cond::Eq) == taken;
-        match (st.place(rs1), st.place(rs2)) {
-            (Some(p), Some(Place::At(e))) if rs1 != SP => {
-                out.set_place(rs1, Some(p.narrow_equal(e, equal)?))
-            }
-            (Some(Place::At(e)), Some(p)) if rs2 != SP => {
-                out.set_place(rs2, Some(p.narrow_equal(e, equal)?))
-            }
-            _ => {}
+    // An address on the stack of several compared with an exact one keeps those that let the
+    // branch go this way.
+    match (st.place(rs1), st.place(rs2)) {
+        (Some(p), Some(Place::At(e))) if rs1 != SP => {
+            out.set_place(rs1, Some(p.narrow(cond, e, true, taken)?))
         }
+        (Some(Place::At(e)), Some(p)) if rs2 != SP => {
+            out.set_place(rs2, Some(p.narrow(cond, e, false, taken)?))
+        }
+        _ => {}
     }
     Some(out)
 }
@@ -1727,26 +1726,25 @@ fn step(
 /// A call of a helper of the runtime: its effect on memory and on the registers, by what it does.
 fn call_helper(st: &mut State, h: Helper, word: i64) {
     let arg = |i: usize| ARGUMENTS[i];
-    if let Helper::Fill { dst, .. } | Helper::Copy { dst, .. } = h {
-        let place = st.place(arg(dst)).map(Place::indexed);
-        st.forget_slots(place, word);
+    if let Helper::Fill { dst, len, .. } | Helper::Copy { dst, len, .. } = h {
+        match (st.place(arg(dst)), values::one(st.values.get(&arg(len)))) {
+            (Some(Place::At(d)), Some(n)) => st.forget_slots(Some(Place::At(d)), n),
+            (place, _) => st.forget_slots(place.map(Place::indexed), word),
+        }
     }
     let inputs = (0..4).any(|i| st.secret(arg(i)));
     // The secret that the helper may leave in its results and scratch registers.
     let data = match h {
-        Helper::Fill { dst, fill, .. } => {
+        Helper::Fill { dst, len, fill } => {
             let value = fill.is_some_and(|f| st.secret(arg(f)));
-            let place = st.place(arg(dst)).map(Place::indexed);
-            st.stack.store(place, word, value, None, word, false, false);
+            let n = values::one(st.values.get(&arg(len)));
+            st.stack.fill(st.place(arg(dst)), n, value, word);
             value
         }
-        Helper::Copy { dst, src, .. } => {
-            let from = st.place(arg(src)).map(Place::indexed);
-            let (value, pointer) = st.stack.load(from, word, word, false);
-            let place = st.place(arg(dst)).map(Place::indexed);
+        Helper::Copy { dst, src, len } => {
+            let n = values::one(st.values.get(&arg(len)));
             st.stack
-                .store(place, word, value, pointer, word, false, false);
-            value
+                .copy(st.place(arg(dst)), st.place(arg(src)), n, word)
         }
         _ => inputs,
     };

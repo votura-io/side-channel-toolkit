@@ -357,6 +357,26 @@ fn a64_a_pair_keeps_each_register_apart() {
 }
 
 /// Constant data addressed through `adrp` is public.
+/// AArch64: a move of an address on the stack keeps it exact. yaxpeax-arm gives `mov x12, x10` as
+/// `orr x12, xzr, x10, lsl #0`, which up to 0.2.4 made the address one that may lie anywhere: the
+/// secret stored through it then reached the word that the function loads its pointer from.
+#[test]
+fn a64_a_moved_address_stays_exact() {
+    let code = [
+        0xd10083ff, // 0: sub sp, sp, #0x20
+        0xf9400009, // 4: ldr x9, [x0]
+        0x910043ea, // 8: add x10, sp, #0x10
+        0xaa0a03ec, // c: mov x12, x10
+        0xf9000189, // 10: str x9, [x12]
+        0xf9000fe1, // 14: str x1, [sp, #0x18]
+        0xf9400feb, // 18: ldr x11, [sp, #0x18]
+        0xf940016d, // 1c: ldr x13, [x11]
+        0x910083ff, // 20: add sp, sp, #0x20
+        0xd65f03c0, // 24: ret
+    ];
+    assert_eq!(a64(&code), vec![]);
+}
+
 #[test]
 fn a64_constant_data_is_public() {
     let code = [
@@ -759,6 +779,26 @@ fn thumb_a_store_multiple_puts_each_register_in_its_word() {
         0x10, 0xbd, // 18: pop {r4, pc}
     ];
     assert_eq!(thumb(&wide), [(0x10, Kind::Address)]);
+}
+
+/// A branch on an address on the stack that the analysis does not know exactly, compared with an
+/// exact one, may go either way: what follows on each edge is checked. Up to 0.2.4 both edges
+/// were dropped, and the two branches on the secret were not found.
+#[test]
+fn rv64_an_unknown_address_compared_with_an_exact_one() {
+    let code = [
+        0x39, 0x71, // 0: addi sp, sp, -0x40
+        0x0c, 0x61, // 2: ld a1, 0x0(a0)
+        0x0a, 0x86, // 4: mv a2, sp
+        0x36, 0x96, // 6: add a2, a2, a3
+        0x18, 0x10, // 8: addi a4, sp, 0x20
+        0x63, 0x13, 0xe6, 0x00, // a: bne a2, a4, 0x10
+        0x91, 0xc1, // e: beqz a1, 0x12
+        0x89, 0xc1, // 10: beqz a1, 0x12
+        0x21, 0x61, // 12: addi sp, sp, 0x40
+        0x82, 0x80, // 14: ret
+    ];
+    assert_eq!(rv64(&code), [(0xe, Kind::Branch), (0x10, Kind::Branch)]);
 }
 
 #[test]

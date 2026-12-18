@@ -307,8 +307,12 @@ Feature `asmcheck`, which needs `std`, for the module and the binary.
   microarchitecture. Calls through a procedure linkage table on 32-bit Arm and RISC-V, and calls
   deeper than 16. The vector extension of RISC-V, and on 32-bit Arm the floating-point and vector
   registers apart, which it counts as one. An index of unknown value into the stack makes the
-  whole stack secret, which gives false findings in loops that it cannot bound. A function without
-  findings is evidence about that build, not a proof about others.
+  whole stack secret, which gives false findings in loops that it cannot bound. A loop in a loop of
+  more passes than it keeps apart joins the passes of one of the two, by a choice that keeps the
+  probes clean, the drawing of a shuffled order of 128 among them, but may lose what another loop
+  needed, a cause of false findings too. Of the calls into other files of a library or an
+  executable it knows `memcpy`, `memmove`, `memset` and `bzero` only. A function without findings
+  is evidence about that build, not a proof about others.
 - **Evidence.** Its tests on machine code that LLVM assembled for each case (`tests/asmcheck.rs`),
   the probes of `ct` and `mask` in CI on x86-64 and arm64 Linux and macOS with both back ends and
   on eight embedded targets on Rust 1.85 and stable, each set with leaky twins that must be found,

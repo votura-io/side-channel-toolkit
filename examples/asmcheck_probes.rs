@@ -451,6 +451,58 @@ pub extern "C" fn ct_probe_shuffle_random_16(seed: &u64, o: &mut [usize; 16]) {
     }
 }
 
+/// The masked drawing of shuffled orders of 64 and 128, whose inner loops walk the whole order
+/// once for each position: up to 0.2.4 the checker lost the end of the walk and found what the
+/// drawing writes on its stack anywhere. The order of 128 needs the passes of the walk joined, as
+/// they are too many to keep apart, and the comparison that ends the walk narrowing them.
+macro_rules! shuffle_probes {
+    ($($name:ident: $n:literal),* $(,)?) => {$(
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name(seed: &u64, o: &mut [usize; $n]) {
+            let mut state = *seed;
+            let mut rng = move || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                state
+            };
+            let order = side_channel_toolkit::shuffle::Permutation::<$n>::random(&mut rng);
+            for (out, i) in o.iter_mut().zip(order.iter()) {
+                *out = i;
+            }
+        }
+    )*};
+}
+
+shuffle_probes!(ct_probe_shuffle_random_64: 64, ct_probe_shuffle_random_128: 128);
+
+/// A copy of a public length that the compiler leaves to `memcpy`, which a library calls through
+/// its stubs (Mach-O) or its PLT (ELF): the checker knows the helper by the name of the import.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_probe_copy_through_libc(i: &[u8; 4096], o: &mut [u8; 4096], n: usize) {
+    let n = n.min(4096);
+    o[..n].copy_from_slice(&i[..n]);
+}
+
+/// A fill of a public length, by `memset` or `bzero`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_probe_fill_through_libc(o: &mut [u8; 4096], n: usize) {
+    o[..n.min(4096)].fill(0);
+}
+
+/// The copy of a secret length, which `memcpy` takes the time of.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_copy_of_secret_length(i: &[u8; 4096], o: &mut [u8; 4096], n: &usize) {
+    let n = *n % 4096;
+    o[..n].copy_from_slice(&i[..n]);
+}
+
+/// The fill of a secret length.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_fill_of_secret_length(o: &mut [u8; 4096], n: &usize) {
+    o[..*n % 4096].fill(0);
+}
+
 /// The same shuffle with a direct swap at the random index, an address that depends on it.
 #[unsafe(no_mangle)]
 pub extern "C" fn ct_leaky_shuffle_direct_swap(r: &[u64; 15], o: &mut [usize; 16]) {
