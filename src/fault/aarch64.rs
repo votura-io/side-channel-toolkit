@@ -180,7 +180,10 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
             // of the load writes x1, x2, x4, x8 or x16 instead: the pointer of the secret, whose
             // next load then faults whatever the byte, or registers that the loop no longer reads
             // (module docs). The pointers move, and the loop ends at the end of the secret, in
-            // x14.
+            // x14. And v0 is zero: bit 26 of `strb w0` selects a vector register, and the flipped
+            // bit made it `str b0`, which stored what the caller had left in v0, such as bytes of
+            // the secret that a copy with vector instructions put there (0.2.5).
+            "movi v0.2d, #0",
             "add x14, x1, x2",
             "b 3f",
             "2:",
@@ -216,6 +219,7 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
             out("x12") _,
             out("x13") _,
             out("x14") _,
+            out("v0") _,
             options(nostack),
         );
     }

@@ -195,6 +195,11 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
     // clobbers.
     unsafe {
         core::arch::asm!(
+            // The copies of a, each register zero first: both comparisons of a read copies, and
+            // with a skip of both moves they read what the caller left there, which passed with
+            // the pass code of another verdict.
+            "li t2, 0",
+            "li t3, 0",
             "mv t2, a0",
             "mv t3, a0",
             "li a0, 0",
@@ -314,6 +319,12 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
     // The registers that it writes are outputs or clobbers.
     unsafe {
         core::arch::asm!(
+            // No compressed instructions: `c.and a4, a0` is one bit from `c.beqz a4`, a branch on
+            // whether the byte of the secret is zero. And no `addi` on the pointers, which is one
+            // bit from `lb`: `addi a1, a1, 1` would load a byte of the secret into the pointer.
+            // They move by `add` from t2, which holds 1 and is not one bit from a4.
+            ".option push",
+            ".option norvc",
             // The end of the secret in t3.
             "add t3, a1, a2",
             // The copies of the code: a0 itself, a5, a2 and t1, each cleared first.
@@ -357,6 +368,7 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
             "or t1, t1, t5",
             "srai t1, t1, 31",
             "not t1, t1",
+            "li t2, 1",
             "j 2f",
             "1:",
             // The byte, in a4 only.
@@ -366,8 +378,8 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
             "and a4, a4, a2",
             "and a4, a4, t1",
             "sb a4, 0(a3)",
-            "addi a1, a1, 1",
-            "addi a3, a3, 1",
+            "add a1, a1, t2",
+            "add a3, a3, t2",
             "2:",
             "bltu a1, t3, 1b",
             // a0 to a3 left with 0, 1, 2 and 3: no pointer to the secret or the output, two
@@ -378,6 +390,7 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
             "li a3, 3",
             "li a5, 0",
             "li t1, 0",
+            ".option pop",
             inout("a0") code => _,
             inout("a1") secret.as_ptr() => _,
             inout("a2") secret.len() => _,
@@ -386,6 +399,7 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
             out("a4") _,
             out("a5") _,
             out("t1") _,
+            out("t2") _,
             out("t3") _,
             out("t5") _,
             options(nostack),

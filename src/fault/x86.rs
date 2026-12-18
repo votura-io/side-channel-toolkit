@@ -45,6 +45,14 @@ pub(super) unsafe extern "C" fn eq_slices(
         "push esi",
         "push edi",
         "sub esp, 8",
+        // Each register that an argument is loaded into is zero first: a flipped bit turns a load
+        // from the stack into a store to it, of the register, which both checks would then read
+        // as the argument. With what the caller left in edi, the pointer of the first string,
+        // stored over the pointer of the second, both checks compared the first with itself.
+        "xor ecx, ecx",
+        "xor esi, esi",
+        "xor edi, edi",
+        "xor ebp, ebp",
         // Unequal lengths fail at once.
         "mov ecx, dword ptr [esp + 36]",
         "cmp ecx, dword ptr [esp + 40]",
@@ -158,6 +166,11 @@ const SALTS: [u32; 2] = [0x5f37_59df, 0x6b2c_e14d];
 pub(super) extern "C" fn and(a: u32, b: u32) -> u32 {
     core::arch::naked_asm!(
         "mov eax, {failure}",
+        // Zero in the registers that the codes are loaded into, as in `eq_slices`: a load turned
+        // into a store of what the caller left, such as the pass code of another verdict, over a
+        // code, would make both of its parts read that.
+        "xor ecx, ecx",
+        "xor edx, edx",
         // Part 0: a, with the first salt, into eax.
         "mov edx, dword ptr [esp + 4]",
         "xor edx, {salt0}",
@@ -220,12 +233,12 @@ const RELEASE_SALTS: [u32; 4] = [0x3c96_5a0f, 0xa50f_c369, 0x0ff0_96c3, 0x6c3a_e
 /// zeros if it is not.
 ///
 /// As on x86-64 (`fault/x86_64.rs`): four masks, each in a register of its own from a load of its
-/// own of the code and with constants of its own, all before the first byte is loaded, the
-/// pointers moving and the loop ending at the end of the secret, which waits on the stack. Each
-/// byte is in eax only, so that a flipped bit of the destination of its load writes ecx, edx or
-/// esp instead: the pointer of the output, whose store then faults whatever the byte, a mask, or
-/// the stack pointer. After the four pushes and the 4 bytes of the end, the code is at 24, the
-/// pointers at 28 and 32 and the length at 36.
+/// own of the code and with constants of its own, all before the first byte is loaded, the pointers
+/// moving and the loop ending at the end of the secret, which waits on the stack. Each byte is in
+/// al only, loaded by `lodsb`, which names no register and moves the pointer itself: `movzx eax,
+/// byte ptr [esi]` is one bit from `lfs` and `lss`, which load a segment register from the secret,
+/// so that whether the run faults would depend on its bytes. After the four pushes and the 4 bytes
+/// of the end, the code is at 24, the pointers at 28 and 32 and the length at 36.
 ///
 /// # Safety
 ///
@@ -243,6 +256,16 @@ pub(super) unsafe extern "C" fn release(code: u32, secret: *const u8, out: *mut 
         // on that, which can be the caller's data on the secret.
         "sub esp, 4",
         "mov dword ptr [esp], 0",
+        // Zero in every register that an argument is loaded into, as in `eq_slices`: the first load
+        // of the code turned into a store of what the caller left in ebx, such as the pass code of
+        // another verdict, would make the three other masks from it.
+        "xor eax, eax",
+        "xor ebx, ebx",
+        "xor ecx, ecx",
+        "xor edx, edx",
+        "xor esi, esi",
+        "xor edi, edi",
+        "xor ebp, ebp",
         // The masks in ebx, edi, ebp and edx, each from a load of its own of the code: the
         // difference with the pass code, salted, then all ones if it is zero and zero otherwise.
         "mov ebx, dword ptr [esp + 24]",
@@ -278,13 +301,12 @@ pub(super) unsafe extern "C" fn release(code: u32, secret: *const u8, out: *mut 
         "xor eax, eax",
         "jmp 3f",
         "2:",
-        "movzx eax, byte ptr [esi]",
+        "lodsb",
         "and eax, ebx",
         "and eax, edi",
         "and eax, ebp",
         "and eax, edx",
         "mov byte ptr [ecx], al",
-        "inc esi",
         "inc ecx",
         "3:",
         "cmp esi, dword ptr [esp]",

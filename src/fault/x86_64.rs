@@ -1,6 +1,16 @@
-//! [`Verdict::and`](super::Verdict::and) and [`release`](super::release) in assembly for x86-64,
-//! so that no single fault of the models of `tests/fault_native.rs` makes the combination pass or
-//! lets the secret out, which the compiled code did not rule out.
+//! [`eq_slices`](super::eq_slices), [`Verdict::and`](super::Verdict::and) and
+//! [`release`](super::release) in assembly for x86-64, so that no single fault of the models of
+//! `tests/fault_native.rs` makes the comparison or the combination pass or lets the secret out,
+//! which the compiled code did not rule out.
+//!
+//! The comparison is assembly since 0.2.5, as on 32-bit x86 (`fault/x86.rs`), in a function of its
+//! own, which no move of the compiler precedes. Its first instructions push the four arguments, the
+//! copies of the second check, which reads nothing else, while the first reads the registers. The
+//! compiled comparison copied the arguments into registers that held what the caller left there,
+//! and a flipped bit of the opcode turned a copy around, such as `mov r11, rdi` into `mov rdi,
+//! r11`: with the pointer of the second string left in r11, both checks compared it with itself (3
+//! faults, with the registers that hold no argument set to the pointers and lengths of the strings,
+//! which `tests/fault_native.rs` does since 0.2.5).
 //!
 //! In the compiled code of rustc 1.100 the copy of the second code was made only after the first
 //! comparisons of the first code, and a flipped bit of the register field of a load of the copy of
@@ -28,12 +38,150 @@
 //! four at once (286 of 58,259 faults let the secret out, 1 made a crash depend on it and 16 a
 //! write past the output). Here each mask is made in a register of its own from a copy of its own,
 //! with constants of its own, the copies before anything else, and the masks before the first byte
-//! is loaded. Each byte is in eax only, loaded by an instruction with no REX prefix, so that a
-//! flipped bit of its destination writes rcx, rdx or rsp instead: the pointer of the output, whose
-//! store then faults whatever the byte, the length, which the loop no longer reads, or the stack
-//! pointer. The pointers move and the loop ends at the end of the secret, in r8. With an index in
-//! r8 and the length in rdx, 32 faults loaded a byte into one or the other, and the stores wrote
-//! past the output at places that depend on the byte.
+//! is loaded. Each byte is in al only, loaded by `lodsb`, which names no register that a flipped
+//! bit could change. The pointers move and the loop ends at the end of the secret, in r8. With an
+//! index in r8 and the length in rdx, 32 faults loaded a byte into one or the other, and the stores
+//! wrote past the output at places that depend on the byte. The load of 0.2.4, `movzx eax, byte ptr
+//! [rsi]`, is one bit from `lfs` and `lss`, which load a segment register from the secret, so that
+//! whether the run faulted depended on its bytes, which a secret whose bytes are an address showed
+//! (0.2.5).
+
+/// The code of [`eq_slices`](super::eq_slices) of `a` and `b`, of `a_len` and `b_len` bytes, in
+/// the registers where the slices arrive on Linux and macOS, so that no move precedes it there:
+/// the System V convention on every system, which on Windows makes the caller move them and keep
+/// rsi and rdi.
+///
+/// # Safety
+///
+/// `a` and `b` are valid for reads of `a_len` and `b_len` bytes.
+#[unsafe(naked)]
+pub(super) unsafe extern "sysv64" fn eq_slices(
+    a: *const u8,
+    a_len: usize,
+    b: *const u8,
+    b_len: usize,
+) -> u32 {
+    core::arch::naked_asm!(
+        // A failure in eax first.
+        "mov eax, {failure}",
+        // The copies of the second check, on the stack before anything else can change an
+        // argument: a at 8, b at 16, the length of a at 24 and that of b at 32, offsets that differ
+        // in two bits for the two pointers and for the two lengths. The parts of the first check
+        // wait at 0 and 4.
+        "push rcx",
+        "push rsi",
+        "push rdx",
+        "push rdi",
+        "sub rsp, 8",
+        // Unequal lengths fail at once.
+        "cmp rsi, rcx",
+        "jne 8f",
+        // The first check, from the registers: a in rdi, b in rdx, the length of a in rsi, the OR
+        // of the differences in r8d, the index and count in r9. Each byte goes into a register
+        // that holds all ones before.
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "jmp 3f",
+        "2:",
+        "mov r10d, -1",
+        "movzx r10d, byte ptr [rdi + r9]",
+        "mov r11d, -1",
+        "movzx r11d, byte ptr [rdx + r9]",
+        "xor r10d, r11d",
+        "or r8d, r10d",
+        "inc r9",
+        "3:",
+        "cmp r9, rsi",
+        "jb 2b",
+        // Part 0: the pass part, changed if a byte differed.
+        "mov eax, r8d",
+        "neg eax",
+        "or eax, r8d",
+        "sar eax, 31",
+        "and eax, {failed0}",
+        "xor eax, {passed0}",
+        "mov dword ptr [rsp], eax",
+        // Part 2: the pass part, changed if the count is not the length of b.
+        "mov r10, r9",
+        "xor r10, rcx",
+        "mov rax, r10",
+        "neg rax",
+        "or rax, r10",
+        "sar rax, 63",
+        "and eax, {failed2}",
+        "xor eax, {passed2}",
+        "mov dword ptr [rsp + 4], eax",
+        // The second check, from the copies alone, each loaded into a register that is zero
+        // first, as on 32-bit x86: b in rdx, a in rdi, the length of b in rsi, the count against
+        // the length of a.
+        "xor edx, edx",
+        "xor edi, edi",
+        "xor esi, esi",
+        "mov rdx, qword ptr [rsp + 16]",
+        "mov rdi, qword ptr [rsp + 8]",
+        "mov rsi, qword ptr [rsp + 32]",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "jmp 5f",
+        "4:",
+        "mov r11d, -1",
+        "movzx r11d, byte ptr [rdx + r9]",
+        "mov r10d, -1",
+        "movzx r10d, byte ptr [rdi + r9]",
+        "xor r11d, r10d",
+        "or r8d, r11d",
+        "inc r9",
+        "5:",
+        "cmp r9, rsi",
+        "jb 4b",
+        // Part 1 from the differences, part 3 from the count.
+        "mov eax, r8d",
+        "neg eax",
+        "or eax, r8d",
+        "sar eax, 31",
+        "and eax, {failed1}",
+        "xor eax, {passed1}",
+        "mov r10, r9",
+        "xor r10, qword ptr [rsp + 24]",
+        "mov rdx, r10",
+        "neg rdx",
+        "or rdx, r10",
+        "sar rdx, 63",
+        "and edx, {failed3}",
+        "xor edx, {passed3}",
+        // The code: the four parts, into eax.
+        "xor eax, dword ptr [rsp]",
+        "xor eax, dword ptr [rsp + 4]",
+        "xor eax, edx",
+        "jmp 9f",
+        "8:",
+        "mov eax, {failure}",
+        "9:",
+        // No pointer or part left, and in the registers of the arguments 0 to 3, two lengths that
+        // differ: a flipped bit of the return address, as `ret` loads it, sent control back into
+        // the caller before its call, which compared again with what was left there, two empty
+        // strings when this cleared them all, and passed.
+        "xor edi, edi",
+        "mov esi, 1",
+        "mov edx, 2",
+        "mov ecx, 3",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "xor r10d, r10d",
+        "xor r11d, r11d",
+        "add rsp, 40",
+        "ret",
+        failure = const !super::Verdict::PASS,
+        failed0 = const super::FAILED[0],
+        passed0 = const super::PASSED[0],
+        failed1 = const super::FAILED[1],
+        passed1 = const super::PASSED[1],
+        failed2 = const super::FAILED[2],
+        passed2 = const super::PASSED[2],
+        failed3 = const super::FAILED[3],
+        passed3 = const super::PASSED[3],
+    )
+}
 
 /// The constants of [`and`], as on 32-bit Arm: two salts with the pass code salted by each, then
 /// the parts of the code, with what a failure changes in them at 4, 7, 9 and 10. The table holds no
@@ -71,7 +219,12 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // last. No flipped bit of `mov eax, imm32` makes a jump of it.
             "mov eax, {failure}",
             "lea rcx, [rip + {constants}]",
-            // The copies: r8 a and r9 b.
+            // The copies: r8 a and r9 b, each zero first. A flipped bit of the opcode turns
+            // `mov r8d, edi` around, into `mov edi, r8d`, which wrote what the caller left in r8
+            // over a and made no copy: with the pass code there, a failed a passed both of its
+            // parts (one fault each for a and for b, in 0.2.4).
+            "xor r8d, r8d",
+            "xor r9d, r9d",
             "mov r8d, edi",
             "mov r9d, esi",
             // Part 0: a, from its register, with the first salt.
@@ -185,25 +338,26 @@ pub(super) fn release(code: u32, secret: &[u8], out: &mut [u8]) {
             "neg r11d",
             "sbb r11d, r11d",
             "not r11d",
-            // The bytes, each in eax only, through the four masks. No register that a flipped bit
-            // of the destination of the load makes it write instead of eax holds an index or a
-            // count: the load has no REX prefix, so those are rcx, rdx and rsp only, and the
-            // pointers move and the loop ends at the end of the secret, in r8, while the length in
-            // rdx is no longer read. With an index in r8 and the length in rdx, one flipped bit
-            // loaded a byte of the secret into either, and the next store, or the stores of a
-            // loop that ran to the byte, wrote past the output at a place that depends on it (32
-            // faults of `tests/fault_native.rs`). (Labels 2 and 3: under Intel syntax `1b` reads
-            // as a binary number.)
+            // The bytes, each in al only, through the four masks, loaded by `lodsb`, which names no
+            // register that a flipped bit could change and moves the pointer itself. The pointers
+            // move and the loop ends at the end of the secret, in r8, while the length in rdx is
+            // no longer read: with an index in r8 and the length in rdx, one flipped bit loaded a
+            // byte of the secret into either, and the next store, or the stores of a loop that ran
+            // to the byte, wrote past the output at a place that depends on it (32 faults of
+            // `tests/fault_native.rs`). And `movzx eax, byte ptr [rsi]`, which loaded the bytes
+            // up to 0.2.4, is one bit from `lfs` and `lss`, which load a segment register from the
+            // secret: whether the run faulted then depended on its bytes (4 faults with a secret
+            // whose bytes are an address). No neighbour of `lodsb` by one bit loads a segment
+            // register. (Labels 2 and 3: under Intel syntax `1b` reads as a binary number.)
             "lea r8, [rsi + rdx]",
             "jmp 3f",
             "2:",
-            "movzx eax, byte ptr [rsi]",
+            "lodsb",
             "and eax, edi",
             "and eax, r9d",
             "and eax, r10d",
             "and eax, r11d",
             "mov byte ptr [rcx], al",
-            "inc rsi",
             "inc rcx",
             "3:",
             "cmp rsi, r8",
