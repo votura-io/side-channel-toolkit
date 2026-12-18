@@ -1,31 +1,35 @@
-//! Single faults in the countermeasures of `fault` on x86-64, AArch64 and x86, on the processor
-//! itself: the simulation of `leakage` covers 32-bit Arm and RV32 only. On x86-64 and AArch64,
-//! `Verdict::and` and `release` are assembly and `eq_slices` compiled code, on x86 all three are
-//! compiled code. Built with `RUSTFLAGS="--cfg side_channel_toolkit_portable"`, the tests measure
-//! the compiled versions of all three instead.
+//! Single faults in the countermeasures of `fault`, on the processor itself, on x86-64, AArch64
+//! and x86 natively and on RISC-V 64, PowerPC 64 and s390x in a virtual machine under QEMU
+//! (`scripts/fault-native-vm.sh`): the simulation of `leakage` covers 32-bit Arm and RV32 only. On
+//! x86-64 and AArch64, `Verdict::and` and `release` are assembly and `eq_slices` compiled code. On
+//! x86 all three are functions of their own in assembly, which take their arguments on the stack,
+//! and the tests measure those functions: the moves of the arguments onto the stack are the
+//! caller's, as the moves into registers are on the others. On RISC-V 64, PowerPC 64 and s390x all
+//! three are compiled code. Built with `RUSTFLAGS="--cfg side_channel_toolkit_portable"`, the tests
+//! measure the compiled versions of all three everywhere.
 //!
 //! Each run forks a child that the test traces with `ptrace`. The child stops, then calls a
 //! countermeasure through a pointer, so that it runs the function as compiled, not inlined into
 //! the caller, with the registers that a call preserves set to zero, so that nothing of the
 //! parent's state reaches the run. The parent writes the inputs of the run into the child's
-//! memory, stops it at the first instruction of the function, steps it one instruction at a time
-//! to the one that the fault picks, changes one thing and lets it run to its end: a skip of one,
-//! two or three instructions, a flip of a bit of the instruction as it is fetched, a flip of a bit
-//! of a register that the instruction wrote, that register reset to zero or set to all ones, a
-//! conditional branch taken the other way, a flip of one of the flags before the instruction, and
-//! a flip of a bit of a value that the instruction loads or stores. The faults cover every
-//! instruction that a run executes inside the function, as in the simulation. A run that the
-//! processor stops with a signal, or that does not end within five seconds, counts as a crash. The
-//! faults of a campaign run on all the processors of the machine, each thread tracing the children
-//! that it forks.
+//! memory, stops it at the first instruction of the function, runs it to the instruction that the
+//! fault picks, changes one thing and lets it run to its end: a skip of one, two or three
+//! instructions, a flip of a bit of the instruction as it is fetched, a flip of a bit of a register
+//! that the instruction wrote, that register reset to zero or set to all ones, a conditional branch
+//! taken the other way, a flip of one of the flags before the instruction, and a flip of a bit of a
+//! value that the instruction loads or stores. The faults cover every instruction that a run
+//! without a fault executes inside the function, as in the simulation, which that run, stepped one
+//! instruction at a time, gives. A run that the processor stops with a signal, or that does not end
+//! within five seconds (`FAULT_NATIVE_ALARM`), counts as a crash. The faults of a campaign run in as
+//! many processes as the machine has processors, each tracing the children that it forks.
 //!
 //! A flipped flag stays flipped until an instruction writes the flags again, so that the flips
 //! before every instruction reach every condition that reads them: of a conditional branch, a
-//! conditional select or set (`cmov`, `setcc`, `csel`, `cset`) and an addition or subtraction with
-//! carry (`sbb`, `adc`). The memory that an instruction loads or stores, and the registers that it
-//! writes, come from its decoded operands, not from what changed in a run: a failed release
-//! stores zeros over zeros. A flip of a value loaded changes the memory for that instruction alone,
-//! a flip of a value stored changes it after the instruction.
+//! conditional select or set (`cmov`, `setcc`, `csel`, `cset`, `isel`) and an addition or
+//! subtraction with carry (`sbb`, `adc`). RISC-V has no flags. The memory that an instruction loads
+//! or stores, and the registers that it writes, come from its decoded operands, not from what
+//! changed in a run: a failed release stores zeros over zeros. A flip of a value loaded changes the
+//! memory for that instruction alone, a flip of a value stored changes it after the instruction.
 //!
 //! The comparison and the combination must not pass on failed inputs. The release, on a failed
 //! verdict, runs twice for each fault, with two secrets that differ in every bit, and neither its
@@ -41,7 +45,14 @@
 
 #![cfg(all(
     target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "x86"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    ),
     feature = "asmcheck",
     feature = "lock"
 ))]
@@ -82,6 +93,13 @@ static mut CODES: [u32; 2] = [0; 2];
 static mut RESULT: u32 = 0;
 
 static EQ: fn(&[u8], &[u8]) -> Verdict = fault::eq_slices;
+
+/// The symbols of the functions of the comparison, the combination and the release: on x86 the
+/// functions in assembly that they call.
+#[cfg(all(target_arch = "x86", not(side_channel_toolkit_portable)))]
+const NAMES: [&str; 3] = ["3x869eq_slices", "3x863and", "3x867release"];
+#[cfg(not(all(target_arch = "x86", not(side_channel_toolkit_portable))))]
+const NAMES: [&str; 3] = ["5fault9eq_slices", "7Verdict3and", "5fault7release"];
 static AND: fn(Verdict, Verdict) -> Verdict = Verdict::and;
 static RELEASE: fn(Verdict, &[u8], &mut [u8]) = fault::release;
 
@@ -139,6 +157,43 @@ struct Regs {
     pstate: u64,
 }
 
+/// The pc, then x1 to x31.
+#[cfg(target_arch = "riscv64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Regs {
+    r: [u64; 32],
+}
+
+/// r0 to r31, then the special registers, 48 words in all.
+#[cfg(target_arch = "powerpc64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Regs {
+    gpr: [u64; 32],
+    nip: u64,
+    msr: u64,
+    orig_gpr3: u64,
+    ctr: u64,
+    link: u64,
+    xer: u64,
+    ccr: u64,
+    softe: u64,
+    rest: [u64; 8],
+}
+
+/// The PSW, r0 to r15 and the access registers.
+#[cfg(target_arch = "s390x")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Regs {
+    mask: u64,
+    addr: u64,
+    gprs: [u64; 16],
+    acrs: [u32; 16],
+    orig_gpr2: u64,
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 fn get_regs(pid: libc::pid_t) -> Regs {
     // SAFETY: a zeroed register file is valid, and the call writes it.
@@ -157,7 +212,12 @@ fn set_regs(pid: libc::pid_t, regs: &Regs) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "powerpc64",
+    target_arch = "s390x"
+))]
 fn get_regs(pid: libc::pid_t) -> Regs {
     // SAFETY: a zeroed register file is valid, and the call writes it through the iovec.
     unsafe {
@@ -176,7 +236,12 @@ fn get_regs(pid: libc::pid_t) -> Regs {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "powerpc64",
+    target_arch = "s390x"
+))]
 fn set_regs(pid: libc::pid_t, regs: &Regs) {
     // SAFETY: the call reads the register file through the iovec.
     unsafe {
@@ -191,6 +256,36 @@ fn set_regs(pid: libc::pid_t, regs: &Regs) {
             &mut iov as *mut libc::iovec,
         );
     }
+}
+
+#[cfg(target_arch = "riscv64")]
+fn pc(regs: &Regs) -> u64 {
+    regs.r[0]
+}
+
+#[cfg(target_arch = "powerpc64")]
+fn pc(regs: &Regs) -> u64 {
+    regs.nip
+}
+
+#[cfg(target_arch = "powerpc64")]
+fn set_pc(regs: &mut Regs, pc: u64) {
+    regs.nip = pc;
+}
+
+#[cfg(target_arch = "s390x")]
+fn pc(regs: &Regs) -> u64 {
+    regs.addr
+}
+
+#[cfg(target_arch = "s390x")]
+fn set_pc(regs: &mut Regs, pc: u64) {
+    regs.addr = pc;
+}
+
+#[cfg(target_arch = "riscv64")]
+fn set_pc(regs: &mut Regs, pc: u64) {
+    regs.r[0] = pc;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -229,6 +324,43 @@ fn set_pc(regs: &mut Regs, pc: u64) {
 const FLAGS: [u32; 6] = [0, 2, 4, 6, 7, 11];
 #[cfg(target_arch = "aarch64")]
 const FLAGS: [u32; 4] = [31, 30, 29, 28];
+/// RISC-V has no flags: its branches compare registers.
+#[cfg(target_arch = "riscv64")]
+const FLAGS: [u32; 0] = [];
+/// On PowerPC the 32 bits of the condition register, then CA, OV and SO of XER as 32, 33 and 34.
+#[cfg(target_arch = "powerpc64")]
+const FLAGS: [u32; 35] = {
+    let mut bits = [0; 35];
+    let mut i = 0;
+    while i < 35 {
+        bits[i] = i as u32;
+        i += 1;
+    }
+    bits
+};
+/// On s390x the condition code, bits 18 and 19 of the PSW, 45 and 44 counted from the least
+/// significant bit of its mask.
+#[cfg(target_arch = "s390x")]
+const FLAGS: [u32; 2] = [44, 45];
+
+#[cfg(target_arch = "powerpc64")]
+fn flip_flag(regs: &mut Regs, bit: u32) {
+    if bit < 32 {
+        regs.ccr ^= 1 << bit;
+    } else {
+        regs.xer ^= 1 << (bit - 3);
+    }
+}
+
+#[cfg(target_arch = "s390x")]
+fn flip_flag(regs: &mut Regs, bit: u32) {
+    regs.mask ^= 1 << bit;
+}
+
+#[cfg(target_arch = "riscv64")]
+fn flip_flag(_: &mut Regs, _: u32) {
+    unreachable!("RISC-V has no flags")
+}
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 fn flip_flag(regs: &mut Regs, bit: u32) {
@@ -297,6 +429,45 @@ fn set_gpr(regs: &mut Regs, i: usize, value: u64) {
     *slot = value as u32 as i32;
 }
 
+/// r0 to r31, CTR and LR.
+#[cfg(target_arch = "powerpc64")]
+fn gprs(regs: &Regs) -> Vec<u64> {
+    let mut all = regs.gpr.to_vec();
+    all.push(regs.ctr);
+    all.push(regs.link);
+    all
+}
+
+#[cfg(target_arch = "powerpc64")]
+fn set_gpr(regs: &mut Regs, i: usize, value: u64) {
+    match i {
+        0..32 => regs.gpr[i] = value,
+        32 => regs.ctr = value,
+        _ => regs.link = value,
+    }
+}
+
+#[cfg(target_arch = "s390x")]
+fn gprs(regs: &Regs) -> Vec<u64> {
+    regs.gprs.to_vec()
+}
+
+#[cfg(target_arch = "s390x")]
+fn set_gpr(regs: &mut Regs, i: usize, value: u64) {
+    regs.gprs[i] = value;
+}
+
+/// x1 to x31.
+#[cfg(target_arch = "riscv64")]
+fn gprs(regs: &Regs) -> Vec<u64> {
+    regs.r[1..].to_vec()
+}
+
+#[cfg(target_arch = "riscv64")]
+fn set_gpr(regs: &mut Regs, i: usize, value: u64) {
+    regs.r[i + 1] = value;
+}
+
 #[cfg(target_arch = "aarch64")]
 fn gprs(regs: &Regs) -> Vec<u64> {
     let mut all = regs.x.to_vec();
@@ -333,7 +504,7 @@ fn read_bytes(pid: libc::pid_t, address: u64, len: usize) -> Vec<u8> {
     let start = address & !(WORD - 1);
     let mut at = start;
     while at < address + len as u64 {
-        bytes.extend_from_slice(&peek(pid, at).to_le_bytes());
+        bytes.extend_from_slice(&peek(pid, at).to_ne_bytes());
         at += WORD;
     }
     let skip = (address - start) as usize;
@@ -345,14 +516,14 @@ fn write_bytes(pid: libc::pid_t, address: u64, data: &[u8]) {
     let end = (address + data.len() as u64 + WORD - 1) & !(WORD - 1);
     let mut at = start;
     while at < end {
-        let mut word = peek(pid, at).to_le_bytes();
+        let mut word = peek(pid, at).to_ne_bytes();
         for (i, b) in word.iter_mut().enumerate() {
             let a = at + i as u64;
             if a >= address && a < address + data.len() as u64 {
                 *b = data[(a - address) as usize];
             }
         }
-        poke(pid, at, usize::from_le_bytes(word));
+        poke(pid, at, usize::from_ne_bytes(word));
         at += WORD;
     }
 }
@@ -489,13 +660,613 @@ fn accesses(at: u64, regs: &Regs) -> Vec<Access> {
         .collect()
 }
 
-#[cfg(target_arch = "aarch64")]
+/// The RISC-V instruction at `address` in this process: 16 bits when compressed, 32 otherwise.
+#[cfg(target_arch = "riscv64")]
+fn parcel(address: u64) -> u32 {
+    let low = u16::from_le_bytes(code(address, 2).try_into().expect("2 bytes")) as u32;
+    if low & 3 != 3 {
+        low
+    } else {
+        u32::from_le_bytes(code(address, 4).try_into().expect("4 bytes"))
+    }
+}
+
+/// The length of the RISC-V instruction at `address`, and the target of a conditional branch there.
+#[cfg(target_arch = "riscv64")]
+fn decode(address: u64) -> (usize, Option<u64>) {
+    let i = parcel(address);
+    if i & 3 != 3 {
+        // c.beqz, c.bnez
+        (2, (i & 0xc003 == 0xc001).then(|| cb_target(i, address)))
+    } else {
+        (4, (i & 0x7f == 0x63).then(|| b_target(i, address)))
+    }
+}
+
+/// The general-purpose registers, by their places in `gprs` (x1 at 0), that the RISC-V instruction
+/// at `address` writes, whether or not their values change: the destination of the formats that
+/// have one.
+#[cfg(target_arch = "riscv64")]
+fn writes(address: u64) -> Vec<usize> {
+    let i = parcel(address);
+    let reg = |r: u32| {
+        if r == 0 {
+            Vec::new()
+        } else {
+            vec![r as usize - 1]
+        }
+    };
+    if i & 3 != 3 {
+        let rd = (i >> 7) & 31;
+        let rd_low = 8 + ((i >> 2) & 7);
+        let rd_high = 8 + ((i >> 7) & 7);
+        let rs2 = (i >> 2) & 31;
+        match (i & 3, i >> 13) {
+            // c.addi4spn, c.lw, c.ld
+            (0, 0 | 2 | 3) => reg(rd_low),
+            // c.addi, c.addiw, c.li, c.lui, c.addi16sp
+            (1, 0..=3) => reg(rd),
+            // c.srli, c.srai, c.andi, c.sub, c.xor, c.or, c.and, c.subw, c.addw
+            (1, 4) => reg(rd_high),
+            // c.slli, c.lwsp, c.ldsp
+            (2, 0 | 2 | 3) => reg(rd),
+            // c.jr, c.mv, c.ebreak, c.jalr, c.add
+            (2, 4) => match ((i >> 12) & 1, rs2) {
+                (0, 0) => Vec::new(),
+                (1, 0) if rd != 0 => reg(1),
+                (1, 0) => Vec::new(),
+                _ => reg(rd),
+            },
+            _ => Vec::new(),
+        }
+    } else {
+        match i & 0x7f {
+            // loads, OP-IMM, AUIPC, OP-IMM-32, AMO, OP, LUI, OP-32, JALR, JAL
+            0x03 | 0x13 | 0x17 | 0x1b | 0x2f | 0x33 | 0x37 | 0x3b | 0x67 | 0x6f => {
+                reg((i >> 7) & 31)
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// The memory that the RISC-V instruction at `at` reads or writes when it runs with `regs`: the
+/// loads and stores of the base set, of the floating-point registers and their compressed forms,
+/// and the atomics. Panics on vector loads and stores, so that none is left out unsaid.
+#[cfg(target_arch = "riscv64")]
+fn accesses(at: u64, regs: &Regs) -> Vec<Access> {
+    let i = parcel(at);
+    let x = |r: u32| if r == 0 { 0 } else { regs.r[r as usize] };
+    let one = |address: u64, size: usize, load: bool| {
+        vec![Access {
+            address,
+            size,
+            load,
+            store: !load,
+        }]
+    };
+    let unknown =
+        || -> Vec<Access> { panic!("a load or store that the decoder does not know: {i:#010x}") };
+    if i & 3 != 3 {
+        let base = x(8 + ((i >> 7) & 7));
+        let sp = regs.r[2];
+        // c.lw, c.sw: offset[5:3] at 12:10, offset[2] at 6, offset[6] at 5
+        let word = (((i >> 10) & 7) << 3 | ((i >> 6) & 1) << 2 | ((i >> 5) & 1) << 6) as u64;
+        // c.ld, c.sd, c.fld, c.fsd: offset[5:3] at 12:10, offset[7:6] at 6:5
+        let double = (((i >> 10) & 7) << 3 | ((i >> 5) & 3) << 6) as u64;
+        match (i & 3, i >> 13) {
+            (0, 1 | 3) => one(base + double, 8, true),
+            (0, 2) => one(base + word, 4, true),
+            (0, 4) => unknown(),
+            (0, 5 | 7) => one(base + double, 8, false),
+            (0, 6) => one(base + word, 4, false),
+            // c.lwsp: offset[5] at 12, offset[4:2] at 6:4, offset[7:6] at 3:2
+            (2, 2) => {
+                let offset = ((i >> 12) & 1) << 5 | ((i >> 4) & 7) << 2 | ((i >> 2) & 3) << 6;
+                one(sp + offset as u64, 4, true)
+            }
+            // c.ldsp, c.fldsp: offset[5] at 12, offset[4:3] at 6:5, offset[8:6] at 4:2
+            (2, 1 | 3) => {
+                let offset = ((i >> 12) & 1) << 5 | ((i >> 5) & 3) << 3 | ((i >> 2) & 7) << 6;
+                one(sp + offset as u64, 8, true)
+            }
+            // c.swsp: offset[5:2] at 12:9, offset[7:6] at 8:7
+            (2, 6) => one(
+                sp + (((i >> 9) & 0xf) << 2 | ((i >> 7) & 3) << 6) as u64,
+                4,
+                false,
+            ),
+            // c.sdsp, c.fsdsp: offset[5:3] at 12:10, offset[8:6] at 9:7
+            (2, 5 | 7) => one(
+                sp + (((i >> 10) & 7) << 3 | ((i >> 7) & 7) << 6) as u64,
+                8,
+                false,
+            ),
+            _ => Vec::new(),
+        }
+    } else {
+        let base = x((i >> 15) & 31);
+        let funct3 = (i >> 12) & 7;
+        let load = base.wrapping_add(sign(i >> 20, 12) as u64);
+        let store = base.wrapping_add(sign((i >> 25) << 5 | ((i >> 7) & 31), 12) as u64);
+        match i & 0x7f {
+            0x03 => match funct3 {
+                0 | 4 => one(load, 1, true),
+                1 | 5 => one(load, 2, true),
+                2 | 6 => one(load, 4, true),
+                3 => one(load, 8, true),
+                _ => unknown(),
+            },
+            0x07 => match funct3 {
+                1 => one(load, 2, true),
+                2 => one(load, 4, true),
+                3 => one(load, 8, true),
+                4 => one(load, 16, true),
+                _ => unknown(),
+            },
+            0x23 => match funct3 {
+                0 => one(store, 1, false),
+                1 => one(store, 2, false),
+                2 => one(store, 4, false),
+                3 => one(store, 8, false),
+                _ => unknown(),
+            },
+            0x27 => match funct3 {
+                1 => one(store, 2, false),
+                2 => one(store, 4, false),
+                3 => one(store, 8, false),
+                4 => one(store, 16, false),
+                _ => unknown(),
+            },
+            // lr loads, sc stores, the others both
+            0x2f => {
+                let size = match funct3 {
+                    2 => 4,
+                    3 => 8,
+                    _ => return unknown(),
+                };
+                let f5 = i >> 27;
+                vec![Access {
+                    address: base,
+                    size,
+                    load: f5 != 3,
+                    store: f5 != 2,
+                }]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Whether the PowerPC branch `w`, with its field BO, branches always.
+#[cfg(target_arch = "powerpc64")]
+fn always(w: u32) -> bool {
+    (w >> 21) & 0b10100 == 0b10100
+}
+
+/// The length of the PowerPC instruction at `address`, and the target of a conditional branch
+/// there that does not come from a register.
+#[cfg(target_arch = "powerpc64")]
+fn decode(address: u64) -> (usize, Option<u64>) {
+    let w = word(address);
+    let target = (w >> 26 == 16 && !always(w)).then(|| {
+        let displacement = sign(w & 0xfffc, 16) as u64;
+        if (w >> 1) & 1 == 1 {
+            displacement
+        } else {
+            address.wrapping_add(displacement)
+        }
+    });
+    (4, target)
+}
+
+/// The target of a conditional branch at `address` with `regs`, those to LR and CTR included.
+#[cfg(target_arch = "powerpc64")]
+fn branch_target(address: u64, regs: &Regs) -> Option<u64> {
+    let w = word(address);
+    match (w >> 26, (w >> 1) & 0x3ff) {
+        (19, 16) if !always(w) => Some(regs.link & !3),
+        (19, 528) if !always(w) => Some(regs.ctr & !3),
+        _ => decode(address).1,
+    }
+}
+
+/// The general-purpose registers, by their places in `gprs` (r0 to r31, then CTR and LR), that
+/// the PowerPC instruction at `address` writes, whether or not their values change: RT of loads and
+/// arithmetic, RA of logical instructions, rotates, shifts and of the forms with update, LR of the
+/// forms that link and CTR of those that count. Others are found by what changes in a run.
+#[cfg(target_arch = "powerpc64")]
+fn writes(address: u64) -> Vec<usize> {
+    let w = word(address);
+    let rt = ((w >> 21) & 31) as usize;
+    let ra = ((w >> 16) & 31) as usize;
+    let (ctr, link) = (32, 33);
+    let lk = w & 1 == 1;
+    match w >> 26 {
+        32 | 34 | 40 | 42 | 7 | 8 | 12 | 13 | 14 | 15 => vec![rt],
+        33 | 35 | 41 | 43 => vec![rt, ra],
+        46 => (rt..32).collect(),
+        37 | 39 | 45 | 49 | 51 | 53 | 55 => vec![ra],
+        58 if w & 3 == 1 => vec![rt, ra],
+        58 => vec![rt],
+        62 if w & 3 == 1 => vec![ra],
+        20 | 21 | 23 | 24..=30 => vec![ra],
+        18 if lk => vec![link],
+        16 => {
+            let mut written = Vec::new();
+            if lk {
+                written.push(link);
+            }
+            if (w >> 21) & 4 == 0 {
+                written.push(ctr);
+            }
+            written
+        }
+        19 if lk && matches!((w >> 1) & 0x3ff, 16 | 528 | 560) => vec![link],
+        31 => match (w >> 1) & 0x3ff {
+            // logical, shifts, extensions, counts: RA
+            24 | 26 | 27 | 28 | 58 | 60 | 122 | 124 | 154 | 186 | 284 | 316 | 378 | 412 | 444
+            | 476 | 506 | 536 | 539 | 792 | 794 | 824 | 826 | 827 | 922 | 954 | 986 => vec![ra],
+            // mtspr to LR or CTR
+            467 => match ((w >> 16) & 31) | ((w >> 11) & 31) << 5 {
+                8 => vec![link],
+                9 => vec![ctr],
+                _ => Vec::new(),
+            },
+            // stores with update
+            181 | 183 | 247 | 439 | 695 | 759 => vec![ra],
+            // loads with update
+            53 | 55 | 119 | 311 | 373 | 375 => vec![rt, ra],
+            567 | 631 => vec![ra],
+            // compares, stores, barriers and cache instructions
+            0 | 32 | 54 | 86 | 149 | 150 | 151 | 214 | 215 | 231 | 246 | 396 | 407 | 598 | 660
+            | 662 | 663 | 694 | 716 | 726 | 727 | 854 | 908 | 918 | 972 | 1014 => Vec::new(),
+            // arithmetic, the other loads, mfspr, mfcr, isel: RT
+            _ => vec![rt],
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// The memory that the PowerPC instruction at `at` reads or writes when it runs with `regs`: the
+/// loads and stores of the D, DS and X forms, those with update and of floating-point and vector
+/// registers, and the reserved loads and conditional stores. Panics on the forms of the primary
+/// opcodes 56, 57, 61 and 62 that it does not know.
+#[cfg(target_arch = "powerpc64")]
+fn accesses(at: u64, regs: &Regs) -> Vec<Access> {
+    let w = word(at);
+    let rt = ((w >> 21) & 31) as u64;
+    let ra = ((w >> 16) & 31) as usize;
+    let rb = ((w >> 11) & 31) as usize;
+    let base = if ra == 0 { 0 } else { regs.gpr[ra] };
+    let d = base.wrapping_add(sign(w & 0xffff, 16) as u64);
+    let ds = base.wrapping_add(sign(w & 0xfffc, 16) as u64);
+    let x = base.wrapping_add(regs.gpr[rb]);
+    let one = |address: u64, size: usize, load: bool| {
+        vec![Access {
+            address,
+            size,
+            load,
+            store: !load,
+        }]
+    };
+    let words = |load: bool| {
+        (0..32 - rt)
+            .map(|k| Access {
+                address: d + 4 * k,
+                size: 4,
+                load,
+                store: !load,
+            })
+            .collect()
+    };
+    let unknown =
+        || -> Vec<Access> { panic!("a load or store that the decoder does not know: {w:#010x}") };
+    match w >> 26 {
+        32 | 33 => one(d, 4, true),
+        34 | 35 => one(d, 1, true),
+        36 | 37 => one(d, 4, false),
+        38 | 39 => one(d, 1, false),
+        40..=43 => one(d, 2, true),
+        44 | 45 => one(d, 2, false),
+        46 => words(true),
+        47 => words(false),
+        48 | 49 => one(d, 4, true),
+        50 | 51 => one(d, 8, true),
+        52 | 53 => one(d, 4, false),
+        54 | 55 => one(d, 8, false),
+        58 => match w & 3 {
+            0 | 1 => one(ds, 8, true),
+            2 => one(ds, 4, true),
+            _ => unknown(),
+        },
+        62 => match w & 3 {
+            0 | 1 => one(ds, 8, false),
+            _ => unknown(),
+        },
+        56 | 57 | 61 => unknown(),
+        31 => match (w >> 1) & 0x3ff {
+            23 | 55 | 341 | 373 | 534 | 20 => one(x, 4, true),
+            87 | 119 | 52 => one(x, 1, true),
+            279 | 311 | 343 | 375 | 790 | 116 => one(x, 2, true),
+            21 | 53 | 532 | 84 => one(x, 8, true),
+            151 | 183 | 662 | 150 => one(x, 4, false),
+            215 | 247 | 694 => one(x, 1, false),
+            407 | 439 | 918 | 726 => one(x, 2, false),
+            149 | 181 | 660 | 214 => one(x, 8, false),
+            535 | 567 => one(x, 4, true),
+            599 | 631 | 588 => one(x, 8, true),
+            663 | 695 => one(x, 4, false),
+            727 | 759 | 716 => one(x, 8, false),
+            103 => one(x & !15, 16, true),
+            231 => one(x & !15, 16, false),
+            268 | 780 | 844 => one(x, 16, true),
+            396 | 908 | 972 => one(x, 16, false),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// The length of an s390x instruction from its first byte.
+#[cfg(target_arch = "s390x")]
+fn length(first: u8) -> usize {
+    match first >> 6 {
+        0 => 2,
+        3 => 6,
+        _ => 4,
+    }
+}
+
+/// The length of the s390x instruction at `address`, and the target of a conditional branch there
+/// that is relative to it.
+#[cfg(target_arch = "s390x")]
+fn decode(address: u64) -> (usize, Option<u64>) {
+    let b = code(address, 6);
+    let half =
+        |i: usize| address.wrapping_add((i16::from_be_bytes([b[i], b[i + 1]]) as i64 * 2) as u64);
+    let long =
+        address.wrapping_add((i32::from_be_bytes([b[2], b[3], b[4], b[5]]) as i64 * 2) as u64);
+    let m1 = b[1] >> 4;
+    let conditional = m1 != 0 && m1 != 15;
+    // the mask of a compare and branch, whose bit 3 nothing reads
+    let compares = |m3: u8| m3 & 14 != 0 && m3 & 14 != 14;
+    let target = match (b[0], b[1] & 15, b[5]) {
+        (0xa7, 4, _) if conditional => Some(half(2)),
+        (0xa7, 6 | 7, _) => Some(half(2)),
+        (0xc0, 4, _) if conditional => Some(long),
+        (0x84 | 0x85, _, _) => Some(half(2)),
+        (0xec, _, 0x64 | 0x65 | 0x76 | 0x77) if compares(b[4] >> 4) => Some(half(2)),
+        (0xec, m3, 0x7c..=0x7f) if compares(m3) => Some(half(2)),
+        _ => None,
+    };
+    (length(b[0]), target)
+}
+
+/// The target of a conditional branch at `address` with `regs`, those to an address in registers
+/// included (`bcr`, `bc`).
+#[cfg(target_arch = "s390x")]
+fn branch_target(address: u64, regs: &Regs) -> Option<u64> {
+    let b = code(address, 4);
+    let m1 = b[1] >> 4;
+    let g = |r: u8| if r == 0 { 0 } else { regs.gprs[r as usize] };
+    match b[0] {
+        0x07 if m1 != 0 && m1 != 15 && b[1] & 15 != 0 => Some(g(b[1] & 15)),
+        0x47 if m1 != 0 && m1 != 15 => Some(
+            g(b[1] & 15)
+                .wrapping_add(g(b[2] >> 4))
+                .wrapping_add(((b[2] as u64 & 15) << 8) | b[3] as u64),
+        ),
+        _ => decode(address).1,
+    }
+}
+
+/// The registers from `first` to `last`, as load and store multiple count them, around 15.
+#[cfg(target_arch = "s390x")]
+fn register_range(first: u8, last: u8) -> Vec<usize> {
+    let count = (last as usize + 16 - first as usize) % 16 + 1;
+    (0..count).map(|k| (first as usize + k) % 16).collect()
+}
+
+/// The general-purpose registers that the s390x instruction at `address` writes, whether or not
+/// their values change: R1 of the loads, the arithmetic, the logical instructions, the shifts and
+/// rotates, the links of calls and the counts of branches on count, and the ranges of load
+/// multiple. Others are found by what changes in a run.
+#[cfg(target_arch = "s390x")]
+fn writes(address: u64) -> Vec<usize> {
+    let b = code(address, 6);
+    let r1 = vec![(b[1] >> 4) as usize];
+    match b[0] {
+        // RR: lpr, lnr, ltr, lcr, nr, or, xr, lr, ar, sr, alr, slr, basr
+        0x10..=0x14 | 0x16..=0x18 | 0x1a | 0x1b | 0x1e | 0x1f | 0x0d => r1,
+        // RX: la, ic, lh, ah, sh, mh, n, o, x, l, a, s, al, sl
+        0x41
+        | 0x43
+        | 0x48
+        | 0x4a..=0x4c
+        | 0x54
+        | 0x56
+        | 0x57
+        | 0x58
+        | 0x5a
+        | 0x5b
+        | 0x5e
+        | 0x5f => r1,
+        // RS: srl, sll, sra, sla, icm
+        0x88..=0x8b | 0xbf => r1,
+        0x98 => register_range(b[1] >> 4, b[1] & 15),
+        // RI: bras, brct, brctg, lhi, lghi, ahi, aghi, mhi, mghi
+        0xa7 if matches!(b[1] & 15, 5..=0xd) => r1,
+        // RIL: larl, lgfi, brasl, xihf, xilf, iihf, iilf, nihf, nilf, oihf, oilf, llihf, llilf,
+        // and the immediate arithmetic of c2
+        0xc0 if b[1] & 15 != 4 => r1,
+        0xc2 if !matches!(b[1] & 15, 0xc..=0xf) => r1,
+        // the loads and arithmetic of RRE b9, but its compares and stores
+        0xb9 if !matches!(b[1], 0x20 | 0x21 | 0x30 | 0x31) => r1,
+        // the loads and arithmetic of RXY e3, but its stores and compares
+        0xe3 if !matches!(
+            b[5],
+            0x24 | 0x50 | 0x70 | 0x72 | 0x3e | 0x2f | 0x20 | 0x21 | 0x30 | 0x31 | 0x59 | 0x55
+        ) =>
+        {
+            r1
+        }
+        // RSY eb: the shifts and rotates, load multiple
+        0xeb if matches!(b[5], 0x0a..=0x0d | 0x1c | 0x1d | 0xdc..=0xdf) => r1,
+        0xeb if matches!(b[5], 0x04 | 0x98) => register_range(b[1] >> 4, b[1] & 15),
+        // RIE ec: rotate then insert or AND, OR, XOR selected bits
+        0xec if matches!(b[5], 0x54..=0x57 | 0x59 | 0x5d) => r1,
+        _ => Vec::new(),
+    }
+}
+
+/// The memory that the s390x instruction at `at` reads or writes when it runs with `regs`: the RX,
+/// RXY, RS, RSY, SI, SIY, SIL, SS and relative long forms that load or store. Panics on the
+/// instructions of the RXY, RSY and relative long families that it does not know.
+#[cfg(target_arch = "s390x")]
+fn accesses(at: u64, regs: &Regs) -> Vec<Access> {
+    let b = code(at, 6);
+    let g = |r: u8| if r == 0 { 0 } else { regs.gprs[r as usize] };
+    let short =
+        |base: u8, high: u8, low: u8| g(base).wrapping_add(((high as u64 & 15) << 8) | low as u64);
+    let rx = g(b[1] & 15).wrapping_add(short(b[2] >> 4, b[2], b[3]));
+    let long_displacement =
+        ((b[2] as i64 & 15) << 8 | b[3] as i64 | (b[4] as i8 as i64) << 12) as u64;
+    let rxy = g(b[1] & 15)
+        .wrapping_add(g(b[2] >> 4))
+        .wrapping_add(long_displacement);
+    let rsy = g(b[2] >> 4).wrapping_add(long_displacement);
+    let rs = short(b[2] >> 4, b[2], b[3]);
+    let relative =
+        at.wrapping_add((i32::from_be_bytes([b[2], b[3], b[4], b[5]]) as i64 * 2) as u64);
+    let one = |address: u64, size: usize, load: bool, store: bool| {
+        vec![Access {
+            address,
+            size,
+            load,
+            store,
+        }]
+    };
+    let multiple = |address: u64, size: usize, load: bool| {
+        register_range(b[1] >> 4, b[1] & 15)
+            .iter()
+            .enumerate()
+            .map(|(k, _)| Access {
+                address: address + (k * size) as u64,
+                size,
+                load,
+                store: !load,
+            })
+            .collect()
+    };
+    let unknown =
+        || -> Vec<Access> { panic!("a load or store that the decoder does not know: {b:02x?}") };
+    match b[0] {
+        0x58 | 0x54 | 0x55 | 0x56 | 0x57 | 0x59 | 0x5a..=0x5f | 0x78 => one(rx, 4, true, false),
+        0x50 | 0x70 => one(rx, 4, false, true),
+        0x48..=0x4c => one(rx, 2, true, false),
+        0x40 => one(rx, 2, false, true),
+        0x43 => one(rx, 1, true, false),
+        0x42 => one(rx, 1, false, true),
+        0x68 => one(rx, 8, true, false),
+        0x60 => one(rx, 8, false, true),
+        0x98 => multiple(rs, 4, true),
+        0x90 => multiple(rs, 4, false),
+        0x92 => one(rs, 1, false, true),
+        0x91 | 0x95 => one(rs, 1, true, false),
+        0x94 | 0x96 | 0x97 => one(rs, 1, true, true),
+        // SS: mvc, clc, nc, xc, oc, L + 1 bytes from B2 + D2 and at B1 + D1
+        0xd2 | 0xd4..=0xd7 => {
+            let size = b[1] as usize + 1;
+            let first = short(b[2] >> 4, b[2], b[3]);
+            let second = short(b[4] >> 4, b[4], b[5]);
+            let (load, store) = match b[0] {
+                0xd2 => (false, true),
+                0xd5 => (true, false),
+                _ => (true, true),
+            };
+            vec![
+                Access {
+                    address: second,
+                    size,
+                    load: true,
+                    store: false,
+                },
+                Access {
+                    address: first,
+                    size,
+                    load,
+                    store,
+                },
+            ]
+        }
+        0xe3 => match b[5] {
+            0x02 | 0x04 | 0x08..=0x0c | 0x0f | 0x20 | 0x21 | 0x80..=0x82 | 0x88 | 0x89 => {
+                one(rxy, 8, true, false)
+            }
+            0x24 | 0x2f => one(rxy, 8, false, true),
+            0x12
+            | 0x14
+            | 0x16
+            | 0x18
+            | 0x19
+            | 0x1c
+            | 0x1e
+            | 0x30..=0x32
+            | 0x54..=0x59
+            | 0x5a..=0x5f => one(rxy, 4, true, false),
+            0x50 | 0x3e => one(rxy, 4, false, true),
+            0x15 | 0x78 | 0x7a | 0x7b | 0x91 | 0x95 | 0x1f => one(rxy, 2, true, false),
+            0x70 | 0x3f => one(rxy, 2, false, true),
+            0x73 | 0x76 | 0x77 | 0x90 | 0x94 => one(rxy, 1, true, false),
+            0x72 => one(rxy, 1, false, true),
+            0x71 => Vec::new(),
+            _ => unknown(),
+        },
+        0xeb => match b[5] {
+            0x04 => multiple(rsy, 8, true),
+            0x24 => multiple(rsy, 8, false),
+            0x98 => multiple(rsy, 4, true),
+            0x90 => multiple(rsy, 4, false),
+            0x52 => one(rsy, 1, false, true),
+            0x51 | 0x55 => one(rsy, 1, true, false),
+            0x54 | 0x56 | 0x57 => one(rsy, 1, true, true),
+            0x0a..=0x0d | 0x1c | 0x1d | 0xdc..=0xdf => Vec::new(),
+            _ => unknown(),
+        },
+        0xc4 => match b[1] & 15 {
+            0x8 => one(relative, 8, true, false),
+            0xc..=0xe => one(relative, 4, true, false),
+            0x2 | 0x4..=0x6 => one(relative, 2, true, false),
+            0xb => one(relative, 8, false, true),
+            0xf => one(relative, 4, false, true),
+            0x7 => one(relative, 2, false, true),
+            _ => unknown(),
+        },
+        0xe5 => match b[1] {
+            0x44 => one(rs, 2, false, true),
+            0x4c => one(rs, 4, false, true),
+            0x48 => one(rs, 8, false, true),
+            0x54 | 0x55 => one(rs, 2, true, false),
+            0x5c | 0x5d => one(rs, 4, true, false),
+            0x58 | 0x59 => one(rs, 8, true, false),
+            _ => unknown(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "powerpc64"))]
 fn word(address: u64) -> u32 {
     u32::from_le_bytes(code(address, 4).try_into().expect("4 bytes"))
 }
 
 /// The sign extension of the low `bits` bits of `value`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "powerpc64"
+))]
 fn sign(value: u32, bits: u32) -> i64 {
     ((value << (32 - bits)) as i32 >> (32 - bits)) as i64
 }
@@ -793,6 +1564,15 @@ fn decode(address: u64) -> (usize, Option<u64>) {
 const BREAKPOINT: &[u8] = &[0xcc];
 #[cfg(target_arch = "aarch64")]
 const BREAKPOINT: &[u8] = &[0x00, 0x00, 0x20, 0xd4];
+/// `c.ebreak`, which fits the place of a compressed instruction too.
+#[cfg(target_arch = "riscv64")]
+const BREAKPOINT: &[u8] = &[0x02, 0x90];
+/// `trap`.
+#[cfg(target_arch = "powerpc64")]
+const BREAKPOINT: &[u8] = &[0x08, 0x00, 0xe0, 0x7f];
+/// The halfword 0x0001, which the kernel reports as a breakpoint to the tracer.
+#[cfg(target_arch = "s390x")]
+const BREAKPOINT: &[u8] = &[0x00, 0x01];
 
 // ---------------------------------------------------------------------------------------------
 // The functions, by their names in the symbol table of this program.
@@ -925,13 +1705,119 @@ fn stopped_by(status: libc::c_int, signal: libc::c_int) -> bool {
     libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == signal
 }
 
+#[cfg(not(target_arch = "riscv64"))]
 fn single_step(pid: libc::pid_t) -> libc::c_int {
     // SAFETY: steps the traced child.
     unsafe { libc::ptrace(libc::PTRACE_SINGLESTEP, pid, 0usize, 0usize) };
     wait(pid)
 }
 
+/// One instruction of the child, in software: RISC-V Linux has no `PTRACE_SINGLESTEP`. The
+/// instruction is decoded from the child's memory, where a fault may have flipped a bit of it, a
+/// breakpoint goes at every address that it can go on to, and the child runs to one of them. A
+/// trap anywhere else, such as at an `ebreak` that a flipped bit made, is reported as SIGILL, which
+/// the callers count as a crash.
+#[cfg(target_arch = "riscv64")]
+fn single_step(pid: libc::pid_t) -> libc::c_int {
+    let regs = get_regs(pid);
+    let here = pc(&regs);
+    let bytes = read_bytes(pid, here, 4);
+    let low = u16::from_le_bytes([bytes[0], bytes[1]]) as u32;
+    let i = if low & 3 != 3 {
+        low
+    } else {
+        u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes"))
+    };
+    let next = next_pcs(i, here, &regs);
+    let saved: Vec<(u64, Vec<u8>)> = next
+        .iter()
+        .filter(|&&a| a != here)
+        .map(|&a| (a, read_bytes(pid, a, BREAKPOINT.len())))
+        .collect();
+    for (a, _) in &saved {
+        write_bytes(pid, *a, BREAKPOINT);
+    }
+    // SAFETY: continues the traced child.
+    unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0usize, 0usize) };
+    let status = wait(pid);
+    for (a, original) in saved.iter().rev() {
+        write_bytes(pid, *a, original);
+    }
+    if stopped_by(status, libc::SIGTRAP) && !saved.iter().any(|(a, _)| *a == pc(&get_regs(pid))) {
+        return libc::SIGILL << 8 | 0x7f;
+    }
+    status
+}
+
+/// Where the RISC-V instruction `i` at `here` can go on to, with `regs`: the next instruction,
+/// and the target of a branch or a jump.
+#[cfg(target_arch = "riscv64")]
+fn next_pcs(i: u32, here: u64, regs: &Regs) -> Vec<u64> {
+    let x = |r: u32| if r == 0 { 0 } else { regs.r[r as usize] };
+    if i & 3 != 3 {
+        let next = here + 2;
+        let rd = (i >> 7) & 31;
+        let rs2 = (i >> 2) & 31;
+        match (i & 3, i >> 13) {
+            // c.j: offset[11|4|9:8|10|6|7|3:1|5] at 12:2
+            (1, 5) => {
+                let imm = ((i >> 12) & 1) << 11
+                    | ((i >> 11) & 1) << 4
+                    | ((i >> 9) & 3) << 8
+                    | ((i >> 8) & 1) << 10
+                    | ((i >> 7) & 1) << 6
+                    | ((i >> 6) & 1) << 7
+                    | ((i >> 3) & 7) << 1
+                    | ((i >> 2) & 1) << 5;
+                vec![here.wrapping_add(sign(imm, 12) as u64)]
+            }
+            (1, 6 | 7) => vec![next, cb_target(i, here)],
+            // c.jr, c.jalr
+            (2, 4) if rs2 == 0 && rd != 0 => vec![x(rd) & !1],
+            _ => vec![next],
+        }
+    } else {
+        let next = here + 4;
+        let rs1 = (i >> 15) & 31;
+        match i & 0x7f {
+            0x63 => vec![next, b_target(i, here)],
+            // jal: offset[20|10:1|11|19:12]
+            0x6f => {
+                let imm = (i >> 31) << 20
+                    | ((i >> 21) & 0x3ff) << 1
+                    | ((i >> 20) & 1) << 11
+                    | ((i >> 12) & 0xff) << 12;
+                vec![here.wrapping_add(sign(imm, 21) as u64)]
+            }
+            0x67 => vec![x(rs1).wrapping_add(sign(i >> 20, 12) as u64) & !1],
+            _ => vec![next],
+        }
+    }
+}
+
+/// The target of a compressed branch, `c.beqz` or `c.bnez`, at `here`.
+#[cfg(target_arch = "riscv64")]
+fn cb_target(i: u32, here: u64) -> u64 {
+    let imm = ((i >> 12) & 1) << 8
+        | ((i >> 10) & 3) << 3
+        | ((i >> 5) & 3) << 6
+        | ((i >> 3) & 3) << 1
+        | ((i >> 2) & 1) << 5;
+    here.wrapping_add(sign(imm, 9) as u64)
+}
+
+/// The target of a branch of the base set at `here`.
+#[cfg(target_arch = "riscv64")]
+fn b_target(i: u32, here: u64) -> u64 {
+    let imm =
+        (i >> 31) << 12 | ((i >> 7) & 1) << 11 | ((i >> 25) & 0x3f) << 5 | ((i >> 8) & 0xf) << 1;
+    here.wrapping_add(sign(imm, 13) as u64)
+}
+
 fn kill(pid: libc::pid_t) {
+    // A pid of zero or below would signal the process group of the test, or every process that it
+    // may signal, the user's other work included.
+    assert!(pid > 0, "no child to end: pid {pid}");
     // SAFETY: ends the traced child, which this process forked.
     unsafe {
         libc::kill(pid, libc::SIGKILL);
@@ -948,6 +1834,21 @@ fn return_address(pid: libc::pid_t, regs: &Regs) -> u64 {
 #[cfg(target_arch = "x86")]
 fn return_address(pid: libc::pid_t, regs: &Regs) -> u64 {
     peek(pid, regs.esp as u32 as u64) as u64
+}
+
+#[cfg(target_arch = "riscv64")]
+fn return_address(_pid: libc::pid_t, regs: &Regs) -> u64 {
+    regs.r[1]
+}
+
+#[cfg(target_arch = "powerpc64")]
+fn return_address(_pid: libc::pid_t, regs: &Regs) -> u64 {
+    regs.link
+}
+
+#[cfg(target_arch = "s390x")]
+fn return_address(_pid: libc::pid_t, regs: &Regs) -> u64 {
+    regs.gprs[14]
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1016,6 +1917,161 @@ unsafe fn call_clean(victim: fn()) {
     }
 }
 
+/// As on x86-64, with r14 to r31, in a frame of its own: the header of 32 bytes, r14 to r31 and
+/// LR, which `bctrl` overwrites. The callee finds its address in r12, and the TOC pointer comes back
+/// from its place in the header.
+#[cfg(target_arch = "powerpc64")]
+unsafe fn call_clean(victim: fn()) {
+    // SAFETY: as on x86-64, with a frame that keeps r1 aligned to 16 bytes.
+    unsafe {
+        core::arch::asm!(
+            "stdu 1, -192(1)",
+            "std 2, 24(1)",
+            "mflr 0",
+            "std 0, 176(1)",
+            "std 14, 32(1)",
+            "std 15, 40(1)",
+            "std 16, 48(1)",
+            "std 17, 56(1)",
+            "std 18, 64(1)",
+            "std 19, 72(1)",
+            "std 20, 80(1)",
+            "std 21, 88(1)",
+            "std 22, 96(1)",
+            "std 23, 104(1)",
+            "std 24, 112(1)",
+            "std 25, 120(1)",
+            "std 26, 128(1)",
+            "std 27, 136(1)",
+            "std 28, 144(1)",
+            "std 29, 152(1)",
+            "std 30, 160(1)",
+            "std 31, 168(1)",
+            "li 14, 0",
+            "li 15, 0",
+            "li 16, 0",
+            "li 17, 0",
+            "li 18, 0",
+            "li 19, 0",
+            "li 20, 0",
+            "li 21, 0",
+            "li 22, 0",
+            "li 23, 0",
+            "li 24, 0",
+            "li 25, 0",
+            "li 26, 0",
+            "li 27, 0",
+            "li 28, 0",
+            "li 29, 0",
+            "li 30, 0",
+            "li 31, 0",
+            "mtctr 12",
+            "bctrl",
+            "ld 2, 24(1)",
+            "ld 14, 32(1)",
+            "ld 15, 40(1)",
+            "ld 16, 48(1)",
+            "ld 17, 56(1)",
+            "ld 18, 64(1)",
+            "ld 19, 72(1)",
+            "ld 20, 80(1)",
+            "ld 21, 88(1)",
+            "ld 22, 96(1)",
+            "ld 23, 104(1)",
+            "ld 24, 112(1)",
+            "ld 25, 120(1)",
+            "ld 26, 128(1)",
+            "ld 27, 136(1)",
+            "ld 28, 144(1)",
+            "ld 29, 152(1)",
+            "ld 30, 160(1)",
+            "ld 31, 168(1)",
+            "ld 0, 176(1)",
+            "mtlr 0",
+            "addi 1, 1, 192",
+            inout("r12") victim as usize => _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// As on x86-64, with r6 to r13, in a frame of its own: the 160 bytes that a callee may save
+/// registers to, then r6 to r13.
+#[cfg(target_arch = "s390x")]
+unsafe fn call_clean(victim: fn()) {
+    // SAFETY: as on x86-64, with a frame that keeps r15 aligned to 8 bytes.
+    unsafe {
+        core::arch::asm!(
+            "aghi %r15, -224",
+            "stmg %r6, %r13, 160(%r15)",
+            "lghi %r6, 0",
+            "lghi %r7, 0",
+            "lghi %r8, 0",
+            "lghi %r9, 0",
+            "lghi %r10, 0",
+            "lghi %r11, 0",
+            "lghi %r12, 0",
+            "lghi %r13, 0",
+            "basr %r14, %r1",
+            "lmg %r6, %r13, 160(%r15)",
+            "aghi %r15, 224",
+            inout("r1") victim as usize => _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// As on x86-64, with s0 to s11.
+#[cfg(target_arch = "riscv64")]
+unsafe fn call_clean(victim: fn()) {
+    // SAFETY: as on x86-64, with a frame of 96 bytes that keeps sp aligned to 16.
+    unsafe {
+        core::arch::asm!(
+            "addi sp, sp, -96",
+            "sd s0, 0(sp)",
+            "sd s1, 8(sp)",
+            "sd s2, 16(sp)",
+            "sd s3, 24(sp)",
+            "sd s4, 32(sp)",
+            "sd s5, 40(sp)",
+            "sd s6, 48(sp)",
+            "sd s7, 56(sp)",
+            "sd s8, 64(sp)",
+            "sd s9, 72(sp)",
+            "sd s10, 80(sp)",
+            "sd s11, 88(sp)",
+            "li s0, 0",
+            "li s1, 0",
+            "li s2, 0",
+            "li s3, 0",
+            "li s4, 0",
+            "li s5, 0",
+            "li s6, 0",
+            "li s7, 0",
+            "li s8, 0",
+            "li s9, 0",
+            "li s10, 0",
+            "li s11, 0",
+            "jalr t0",
+            "ld s0, 0(sp)",
+            "ld s1, 8(sp)",
+            "ld s2, 16(sp)",
+            "ld s3, 24(sp)",
+            "ld s4, 32(sp)",
+            "ld s5, 40(sp)",
+            "ld s6, 48(sp)",
+            "ld s7, 56(sp)",
+            "ld s8, 64(sp)",
+            "ld s9, 72(sp)",
+            "ld s10, 80(sp)",
+            "ld s11, 88(sp)",
+            "addi sp, sp, 96",
+            inout("t0") victim as usize => _,
+            clobber_abi("C"),
+        );
+    }
+}
+
 /// As on x86-64, with x19 to x29.
 #[cfg(target_arch = "aarch64")]
 unsafe fn call_clean(victim: fn()) {
@@ -1056,28 +2112,46 @@ unsafe fn call_clean(victim: fn()) {
 /// the child with `poke_inputs`, steps it from the first instruction of the function, counting the
 /// steps inside it, and applies the fault at step `fault.step()`, then lets the child run to its
 /// end. Returns the outcome and, when `trace`, the steps inside the function of a whole run, and
-/// reads the child's statics at its end with `read`.
+/// reads the child's statics at its end with `read`. With `place`, the instruction of the fault's
+/// step and how many times the run met it before (from [`place`]), the child runs at full speed to
+/// that step instead, through a breakpoint there.
 fn run(
     victim: fn(),
     range: &Range<u64>,
     fault: Fault,
     trace: bool,
+    place: Option<(u64, usize)>,
     poke_inputs: &dyn Fn(libc::pid_t),
     read: &mut dyn FnMut(libc::pid_t),
 ) -> (Outcome, Vec<Step>) {
+    // No alarm for the run without a fault, which steps through every instruction and has a
+    // bound of its own, and FAULT_NATIVE_ALARM seconds, 5 by default, for the others: a slow
+    // machine, such as an emulated one, must not end a run that a fault made bad as a hang.
+    let seconds = if trace {
+        0
+    } else {
+        std::env::var("FAULT_NATIVE_ALARM")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5)
+    };
     // SAFETY: the child traces itself, stops, runs the victim, which allocates nothing and takes
     // no lock, stops again and exits. The parent alone touches it in between.
     let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
     if pid == 0 {
         // SAFETY: in the child, calls that are safe after a fork, and the victim, as above. A
         // fault can send the victim into a panic, whose message would only fill the output.
         unsafe {
+            // A group of its own: a fault can send the child back into the code of the parent after
+            // the fork, where its pid is zero, and a signal to its group then reaches itself alone.
+            libc::setpgid(0, 0);
             let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
             libc::dup2(null, 2);
             // killed if the thread that traces it ends first, so that no child outlives the test
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             libc::ptrace(libc::PTRACE_TRACEME, 0, 0usize, 0usize);
-            libc::alarm(5);
+            libc::alarm(seconds);
             libc::raise(libc::SIGSTOP);
             call_clean(victim);
             libc::raise(libc::SIGSTOP);
@@ -1106,6 +2180,36 @@ fn run(
 
     let target = fault.step();
     let mut index = 0usize;
+    if let Some((at, occurrence)) = place {
+        let original = read_bytes(pid, at, BREAKPOINT.len());
+        let mut met = 0;
+        loop {
+            if pc(&get_regs(pid)) == at {
+                if met == occurrence {
+                    break;
+                }
+                met += 1;
+                if !stopped_by(single_step(pid), libc::SIGTRAP) {
+                    kill(pid);
+                    return (Outcome::Crash, steps);
+                }
+                continue;
+            }
+            write_bytes(pid, at, BREAKPOINT);
+            // SAFETY: continues the traced child.
+            unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0usize, 0usize) };
+            let status = wait(pid);
+            write_bytes(pid, at, &original);
+            if !stopped_by(status, libc::SIGTRAP) {
+                kill(pid);
+                return (Outcome::Crash, steps);
+            }
+            let mut regs = get_regs(pid);
+            set_pc(&mut regs, at);
+            set_regs(pid, &regs);
+        }
+        index = target;
+    }
     let mut total = 0usize;
     loop {
         let regs = get_regs(pid);
@@ -1115,16 +2219,20 @@ fn run(
         }
         let inside = range.contains(&here);
         if inside && index == target {
-            if let Some(status) = apply(pid, fault, here) {
-                if !stopped_by(status, libc::SIGTRAP) {
-                    kill(pid);
-                    return (Outcome::Crash, steps);
-                }
+            if let Some(status) = apply(pid, fault, here)
+                && !stopped_by(status, libc::SIGTRAP)
+            {
+                kill(pid);
+                return (Outcome::Crash, steps);
             }
             break;
         }
         let before = gprs(&regs);
-        let branch = if inside { decode(here).1 } else { None };
+        let branch = if inside {
+            branch_target(here, &regs)
+        } else {
+            None
+        };
         let memory = if inside && trace {
             accesses(here, &regs)
         } else {
@@ -1214,7 +2322,8 @@ fn apply(pid: libc::pid_t, fault: Fault, here: u64) -> Option<libc::c_int> {
             Some(status)
         }
         Fault::Condition { .. } => {
-            let (len, target) = decode(here);
+            let len = decode(here).0;
+            let target = branch_target(here, &get_regs(pid));
             let status = single_step(pid);
             if stopped_by(status, libc::SIGTRAP) {
                 let mut regs = get_regs(pid);
@@ -1266,6 +2375,24 @@ struct Tally {
     examples: Vec<String>,
 }
 
+/// The target of a conditional branch at `address`, where it does not come from a register.
+#[cfg(not(any(target_arch = "powerpc64", target_arch = "s390x")))]
+fn branch_target(address: u64, _: &Regs) -> Option<u64> {
+    decode(address).1
+}
+
+/// The instruction of the step of `fault` in the run without a fault, and how many times that run
+/// met it before, which [`run`] runs to at full speed.
+fn place(steps: &[Step], fault: Fault) -> Option<(u64, usize)> {
+    // FAULT_NATIVE_STEP=1 steps every run from the start instead, to compare.
+    if std::env::var_os("FAULT_NATIVE_STEP").is_some() {
+        return None;
+    }
+    let k = fault.step();
+    let at = steps.get(k)?.pc;
+    Some((at, steps[..k].iter().filter(|s| s.pc == at).count()))
+}
+
 /// Every single fault of every model at every step of a run without a fault.
 fn faults_of(steps: &[Step]) -> Vec<Fault> {
     let mut faults = Vec::new();
@@ -1300,39 +2427,153 @@ fn faults_of(steps: &[Step]) -> Vec<Fault> {
             }
         }
     }
+    // FAULT_NATIVE_SHARD=k/n keeps every n-th fault from the k-th, so that n runs, such as n
+    // virtual machines side by side, share a campaign.
+    if let Ok(shard) = std::env::var("FAULT_NATIVE_SHARD") {
+        let (k, n) = shard
+            .split_once('/')
+            .and_then(|(k, n)| Some((k.parse::<usize>().ok()?, n.parse::<usize>().ok()?)))
+            .filter(|&(k, n)| k < n)
+            .expect("FAULT_NATIVE_SHARD is k/n with k < n");
+        faults = faults.into_iter().skip(k).step_by(n).collect();
+    }
     faults
 }
 
-/// `job` on every fault, on as many threads as the machine has, each tracing the children that it
-/// forks itself, in the order of `faults`.
-fn in_parallel<R: Send>(faults: &[Fault], job: &(dyn Fn(Fault) -> R + Sync)) -> Vec<R> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let mut results: Vec<Option<R>> = (0..faults.len()).map(|_| None).collect();
-    let chunks: Vec<(usize, &mut [Option<R>])> = {
-        let size = faults.len().div_ceil(threads).max(1);
-        results
-            .chunks_mut(size)
-            .enumerate()
-            .map(|(i, c)| (i * size, c))
-            .collect()
-    };
-    std::thread::scope(|scope| {
-        for (offset, chunk) in chunks {
-            scope.spawn(move || {
-                for (i, slot) in chunk.iter_mut().enumerate() {
-                    *slot = Some(job(faults[offset + i]));
-                }
-            });
+/// What a run gives back, as bytes, from the process of a worker to the test.
+trait Wire: Sized {
+    fn put(&self, out: &mut Vec<u8>);
+    fn take(input: &mut &[u8]) -> Self;
+}
+
+fn take_bytes<'a>(input: &mut &'a [u8], n: usize) -> &'a [u8] {
+    let (head, tail) = input.split_at(n);
+    *input = tail;
+    head
+}
+
+impl Wire for (Outcome, u32) {
+    fn put(&self, out: &mut Vec<u8>) {
+        out.push(matches!(self.0, Outcome::Done) as u8);
+        out.extend_from_slice(&self.1.to_ne_bytes());
+    }
+
+    fn take(input: &mut &[u8]) -> Self {
+        let done = take_bytes(input, 1)[0] == 1;
+        let code = u32::from_ne_bytes(take_bytes(input, 4).try_into().expect("4 bytes"));
+        (if done { Outcome::Done } else { Outcome::Crash }, code)
+    }
+}
+
+impl Wire for ([bool; 2], [Vec<u8>; 2]) {
+    fn put(&self, out: &mut Vec<u8>) {
+        for i in 0..2 {
+            out.push(self.0[i] as u8);
+            out.extend_from_slice(&(self.1[i].len() as u32).to_ne_bytes());
+            out.extend_from_slice(&self.1[i]);
         }
-    });
-    results
-        .into_iter()
-        .map(|r| r.expect("every fault ran"))
+    }
+
+    fn take(input: &mut &[u8]) -> Self {
+        let mut done = [false; 2];
+        let mut outs = [Vec::new(), Vec::new()];
+        for i in 0..2 {
+            done[i] = take_bytes(input, 1)[0] == 1;
+            let len = u32::from_ne_bytes(take_bytes(input, 4).try_into().expect("4 bytes"));
+            outs[i] = take_bytes(input, len as usize).to_vec();
+        }
+        (done, outs)
+    }
+}
+
+/// `job` on every fault, in as many processes as the machine has processors, each forked from the
+/// test, taking every `workers`-th fault and tracing the children that it forks itself, the results
+/// in the order of `faults`. Processes and not threads: the forks of the threads of one process wait
+/// for each other on its memory map, which held a campaign to two or three processors natively and
+/// to one or two in a virtual machine.
+fn in_parallel<R: Wire>(faults: &[Fault], job: &dyn Fn(Fault) -> R) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, faults.len().max(1));
+    let mut pipes = Vec::new();
+    for worker in 0..workers {
+        let mut fds = [0; 2];
+        // SAFETY: creates a pipe into the array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+        // SAFETY: the worker runs the job, which forks and traces children of its own, writes its
+        // results to the pipe and exits without returning.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            // SAFETY: calls that are safe in the child of a fork.
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                libc::close(fds[0]);
+            }
+            let mut out = Vec::new();
+            for &fault in faults.iter().skip(worker).step_by(workers) {
+                job(fault).put(&mut out);
+            }
+            let mut written = 0;
+            while written < out.len() {
+                // SAFETY: writes the bytes of `out` that are left to the pipe.
+                let n = unsafe {
+                    libc::write(fds[1], out[written..].as_ptr().cast(), out.len() - written)
+                };
+                if n <= 0 {
+                    // SAFETY: ends the worker.
+                    unsafe { libc::_exit(1) };
+                }
+                written += n as usize;
+            }
+            // SAFETY: ends the worker.
+            unsafe { libc::_exit(0) };
+        }
+        // SAFETY: the parent's copy of the end that the worker writes.
+        unsafe { libc::close(fds[1]) };
+        pipes.push((pid, fds[0]));
+    }
+    let mut columns = Vec::new();
+    for (pid, fd) in pipes {
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 65536];
+        loop {
+            // SAFETY: reads into the buffer.
+            let n = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            assert!(n >= 0, "read: {}", std::io::Error::last_os_error());
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..n as usize]);
+        }
+        let mut status = 0;
+        // SAFETY: closes the pipe and waits for the worker, which this process forked.
+        unsafe {
+            libc::close(fd);
+            libc::waitpid(pid, &mut status, 0);
+        }
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "a worker failed: status {status:#x}"
+        );
+        let mut input = &bytes[..];
+        let mut column = Vec::new();
+        while !input.is_empty() {
+            column.push(R::take(&mut input));
+        }
+        columns.push(column.into_iter());
+    }
+    (0..faults.len())
+        .map(|i| columns[i % workers].next().expect("every fault ran"))
         .collect()
 }
 
 fn read_result(pid: libc::pid_t) -> u32 {
-    peek(pid, core::ptr::addr_of!(RESULT) as u64) as u32
+    let bytes = read_bytes(pid, core::ptr::addr_of!(RESULT) as u64, 4);
+    u32::from_ne_bytes(bytes.try_into().expect("4 bytes"))
 }
 
 /// The output and the guard after it.
@@ -1368,20 +2609,37 @@ fn report(what: &str, tallies: &BTreeMap<&'static str, Tally>) -> usize {
 /// A campaign on a function whose run gives a code: bad is the pass code.
 fn code_campaign(what: &str, victim: fn(), range: &Range<u64>) -> usize {
     let mut code = 0;
-    let (outcome, steps) = run(victim, range, Fault::None, true, &nothing, &mut |pid| {
-        code = read_result(pid)
-    });
+    let (outcome, steps) = run(
+        victim,
+        range,
+        Fault::None,
+        true,
+        None,
+        &nothing,
+        &mut |pid| code = read_result(pid),
+    );
     assert!(
         matches!(outcome, Outcome::Done),
         "{what}: the run without a fault ends"
     );
     assert_ne!(code, Verdict::PASS, "{what}: the run without a fault fails");
     let faults = faults_of(&steps);
+    eprintln!(
+        "{what}: {} steps, {} faults to run",
+        steps.len(),
+        faults.len()
+    );
     let results = in_parallel(&faults, &|fault| {
         let mut code = 0;
-        let (outcome, _) = run(victim, range, fault, false, &nothing, &mut |pid| {
-            code = read_result(pid)
-        });
+        let (outcome, _) = run(
+            victim,
+            range,
+            fault,
+            false,
+            place(&steps, fault),
+            &nothing,
+            &mut |pid| code = read_result(pid),
+        );
         (outcome, code)
     });
     let mut tallies = BTreeMap::<&'static str, Tally>::new();
@@ -1415,11 +2673,11 @@ fn set_strings(a: &[u8], b: &[u8]) {
     }
 }
 
-/// The compiled `eq_slices` on unequal strings: no single fault makes it pass.
+/// `eq_slices` on unequal strings: no single fault makes it pass.
 #[test]
 #[ignore = "traces child processes, see the top of this file"]
-fn no_single_fault_in_the_compiled_comparison_makes_it_pass() {
-    let range = range_of("5fault9eq_slices");
+fn no_single_fault_in_the_comparison_makes_it_pass() {
+    let range = range_of(NAMES[0]);
     let mut bad = 0;
     let base = [7u8; 16];
     for at in [0, 7, 15] {
@@ -1460,7 +2718,7 @@ fn no_single_fault_in_the_compiled_comparison_makes_it_pass() {
 #[test]
 #[ignore = "traces child processes, see the top of this file"]
 fn no_single_fault_in_the_combination_makes_it_pass() {
-    let range = range_of("7Verdict3and");
+    let range = range_of(NAMES[1]);
     let mut bad = 0;
     for (first, second, what) in [
         (false, true, "first failed, second passed"),
@@ -1480,7 +2738,7 @@ fn no_single_fault_in_the_combination_makes_it_pass() {
 #[test]
 #[ignore = "traces child processes, see the top of this file"]
 fn no_single_fault_in_a_release_lets_the_secret_out() {
-    let range = range_of("5fault7release");
+    let range = range_of(NAMES[2]);
     let secret_of = |byte: u8| {
         move |pid: libc::pid_t| write_bytes(pid, core::ptr::addr_of!(SECRET) as u64, &[byte; 16])
     };
@@ -1490,6 +2748,7 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
         &range,
         Fault::None,
         true,
+        None,
         &secret_of(0x5a),
         &mut |pid| out = read_out(pid),
     );
@@ -1503,6 +2762,11 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
         "the release writes nothing past its output"
     );
     let faults = faults_of(&steps);
+    eprintln!(
+        "fault::release: {} steps, {} faults to run twice",
+        steps.len(),
+        faults.len()
+    );
     let results = in_parallel(&faults, &|fault| {
         let mut outs = [Vec::new(), Vec::new()];
         let mut done = [false; 2];
@@ -1512,6 +2776,7 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
                 &range,
                 fault,
                 false,
+                place(&steps, fault),
                 &secret_of(byte),
                 &mut |pid| outs[i] = read_out(pid),
             );

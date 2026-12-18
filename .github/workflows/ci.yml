@@ -330,23 +330,36 @@ jobs:
           SIDE_CHANNEL_TOOLKIT_LEAKAGE_PROBES: embedded/leakage/target/${{ matrix.target }}/release/leakage-probes
 
   # Every single fault of the models of tests/fault_native.rs in eq_slices, Verdict::and and
-  # release, injected natively through ptrace on x86-64 and AArch64 Linux, where no simulation
+  # release, injected natively through ptrace on x86-64, AArch64 and x86 Linux, where no simulation
   # runs the code. The second step measures the compiled code of the combination and the release
   # (the portable build) for comparison, and fails nothing.
   fault-native:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        include:
+          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
+          - os: ubuntu-latest
+            target: i686-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
+    env:
+      TARGET_FLAG: ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
+      CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER: i686-linux-gnu-gcc
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
-      - run: cargo test --locked --release --features asmcheck,lock --test fault_native -- --ignored --nocapture --test-threads=1
-      - name: the compiled combination and release, for comparison
-        run: cargo test --locked --release --features asmcheck,lock --test fault_native -- --ignored --nocapture --test-threads=1 no_single_fault_in_a_release no_single_fault_in_the_combination || true
+          targets: ${{ matrix.target }}
+      - if: matrix.target == 'i686-unknown-linux-gnu'
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-i686-linux-gnu libc6-dev-i386-cross libc6:i386
+      - run: cargo test --locked --release $TARGET_FLAG --features asmcheck,lock --test fault_native -- --ignored --nocapture --test-threads=1
+      - name: the compiled countermeasures, for comparison
+        run: cargo test --locked --release $TARGET_FLAG --features asmcheck,lock --test fault_native -- --ignored --nocapture --test-threads=1 || true
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
 
