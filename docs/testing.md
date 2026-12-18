@@ -484,18 +484,18 @@ architectures run the gadgets in Rust, which no simulation checks.
   the release let the secret out under 286 of 76,485 faults, made a crash depend on it under 30 and
   a write past the output under 6, the combination passed under 3, 6 and 2 of 5,943 in its three
   cases and the comparison under 1 or 2 in three of its cases. The compiler had made the release's
-  four masks as four comparisons but inverted all four with one constant in one register, so that
-  a flipped bit of it, or the register reset to zero, opened all four. On x86 the release let the
-  secret out under 2 of 51,691, made a crash depend on it under 24, the combination passed under
-  13, 12 and 1 of 4,226 and the comparison under 38 to 47 of 29,695 in each case of 16 bytes: it
-  loaded each pointer once for both checks. On AArch64 the release let the secret out under 16 of
-  71,410 faults, one for each byte: a flipped bit 26 made its store of the byte a store of a vector
-  register, as in the assembly of 0.2.4, and the combination passed under 12 of 7,241 when the
-  first verdict passed and the second failed, while the comparison withstood the campaign and stays
-  compiled there. On RISC-V 64 the release let the secret out under 68 of 93,332 and the
-  combination passed under 1, 1 and 0 of 8,582, on PowerPC 64 under 109 of 239,096 and 7, 8 and 2
-  of 16,660, and on s390x the combination passed under 2, 3 and 1 of 8,836 to 9,298, while the
-  release withstood all 119,301.
+  four masks as four comparisons but inverted all four with one constant in one register, so that a
+  flipped bit of it, or the register reset to zero, opened all four. On x86 the release let the
+  secret out under 2 of 51,691, made a crash depend on it under 24, the combination passed under 13,
+  12 and 1 of 4,226 and the comparison under 38 to 47 of 29,695 in each case of 16 bytes: it loaded
+  each pointer once for both checks. On AArch64 the release let the secret out under 16 of 71,410
+  faults, one for each byte: a flipped bit 26 made its store of the byte a store of a vector
+  register, as in the assembly of 0.2.4, and the combination passed under 11 and 12 of 7,241 in two
+  runs, on GitHub's runner and in a virtual machine, when the first verdict passed and the second
+  failed, while the comparison withstood the campaign and stays compiled there. On RISC-V 64 the
+  release let the secret out under 68 of 93,332 and the combination passed under 1, 1 and 0 of
+  8,582, on PowerPC 64 under 109 of 239,096 and 7, 8 and 2 of 16,660, and on s390x the combination
+  passed under 2, 3 and 1 of 8,836 to 9,298, while the release withstood all 119,301.
 
   What the campaigns found on the way. The combination puts a failure in its result register before
   anything else on x86-64: an instruction that a flipped bit turned into a jump past the parts, `xor
