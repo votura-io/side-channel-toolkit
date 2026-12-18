@@ -6,19 +6,53 @@ of the maintainer's local time zone.
 
 ## [Unreleased]
 
+`fault`'s campaigns now test what a caller leaves in its registers: both the simulation and the
+campaign on the processor, which runs on six Linux architectures, four of them in virtual machines
+under QEMU, start each function with the pass code of another verdict, or the pointers and lengths
+of both strings, in the registers that hold no argument, and the release with the secret in the
+vector registers. They found single faults that let the secret out or make a check pass in the
+assembly of 0.2.4 on 32-bit Arm, x86-64 and AArch64, all fixed here (below), and in the compiled
+comparison of x86-64, which is assembly now. All three countermeasures are assembly on RISC-V 64,
+PowerPC 64, s390x and 32-bit x86 too, and the combination and the release on RV32. `wipe::Bytes`
+gives a `Secret` of a byte array the fast wipe, and `wipe` is inlined. The minimum supported Rust
+version is 1.95.
+
 ### Added
 
 - `wipe::Bytes<N>`, a byte array whose `Zeroize` is `wipe`, so that a `Secret<Bytes<N>>` is wiped
   with `memset` and the block that keeps the writes, where `zeroize` writes a `[u8; N]` one byte at
   a time.
+- `leakage::Program::set_poison`: the registers that hold no argument of a function get the given
+  values when a call reaches it, and the ones that a call preserves come back at its return, so
+  that a campaign of faults sees what a fault does with what a caller left there.
 - `tests/fault_native.rs` flips a flag before any instruction, which reaches the conditions of
   `cmov`, `setcc`, `csel`, `cset`, `isel`, `adc` and `sbb`, and a bit of a value that an
   instruction loads or stores, from its decoded memory operands. The registers that an instruction
   writes come from its operands too, as a failed release stores zeros over zeros. The campaign
-  runs on 32-bit x86, natively, and on RISC-V 64, PowerPC 64 and s390x in virtual machines under
-  QEMU (`scripts/fault-native-vm.sh`), whose user mode has no `ptrace`: Debian's kernel and
+  runs on 32-bit x86, natively, and on RISC-V 64, PowerPC 64, s390x and AArch64 in virtual machines
+  under QEMU (`scripts/fault-native-vm.sh`), whose user mode has no `ptrace`: Debian's kernel and
   busybox in an initramfs, several machines side by side, each with a share of the faults
-  (`FAULT_NATIVE_SHARD`).
+  (`FAULT_NATIVE_SHARD`). A workflow, `fault-vm.yml`, runs RISC-V 64, PowerPC 64 and s390x in 16
+  shards on each change of the countermeasures and each Monday.
+- Both campaigns start each countermeasure with what a caller could leave in the registers that
+  hold no argument: the pass code for the combination and the release, and the addresses and
+  lengths of both strings for the comparison, rotated over the cases so that each register holds
+  each. On the processor the floating-point and vector registers hold the secret of the run for
+  the release. Up to 0.2.4 those registers were zero or what the code of the test left there, and
+  zero, a code that fails and a pointer that faults, hides what a fault makes of them.
+- The release runs with a third secret, whose first 8 bytes are an address in the guard after the
+  output and whose last 8 are zero: a pointer that a fault makes of the secret writes into the
+  guard with it alone, and a branch on whether a byte is zero is taken with it alone.
+- The strings of the comparison on the processor lie in one buffer, with a copy of the other string
+  at each place one bit, from bit 4 to bit 12, from either, so that a fault that flips a bit of a
+  pointer makes it read the other string. Up to 0.2.4 they were two statics wherever the linker put
+  them, and the 4 faults in each case that made the compiled comparison of 32-bit x86 pass showed
+  in one build and not in the next.
+- The child of each run on the processor closes its file descriptors and runs in the strict mode of
+  seccomp, and its end is a breakpoint, so that a fault that sends it back into the code of the
+  test cannot fork, signal or write as the test would. A fault whose three runs of the release do
+  not all crash or all end runs again once, so that a busy machine that keeps a run past its alarm
+  makes no crash that depends on the secret.
 - The campaign runs each fault to its instruction at full speed, through a breakpoint there, and
   runs its faults in processes rather than threads: the forks of the threads of one process waited
   for each other on its memory map, which held a campaign to two or three processors. On a 64-core
@@ -28,15 +62,36 @@ of the maintainer's local time zone.
 ### Changed
 
 - The minimum supported Rust version is 1.95, the first with stable inline assembly on PowerPC.
-  The countermeasures of `fault` on 32-bit x86 are naked functions, which need 1.88.
+  The countermeasures of `fault` on x86 and x86-64 and the release on 32-bit Arm are naked
+  functions, which need 1.88.
 - `eq_slices`, `Verdict::and` and `release` are assembly on 32-bit x86 (`src/fault/x86.rs`):
   functions of their own that take their arguments on the stack and load each of them once for
-  each check, from offsets that differ in two bits or more. Their compiled code lost to the native
-  campaign: a flipped bit of the offset of the load of the first code of the combination made it
-  load the second (3 faults), and the comparison shared one load of a length between its checks (4
-  faults in each case of 16 bytes).
+  each check, from offsets that differ in two bits or more, into a register that is zero before.
+  Their compiled code lost to the native campaign: a flipped bit of the offset of the load of the
+  first code of the combination made it load the second (3 faults), and the comparison loaded each
+  pointer once for both checks, so that a flipped bit of it made both read the other string (4
+  faults in each case, in a build where the linker had put the second string one bit from the
+  first, and 38 to 47 with the strings and registers of 0.2.5). A first version of the assembly
+  loaded the arguments into registers that held what the caller left there, and a flipped bit that
+  turned the load of the pointer of the second string into a store of its register, with the
+  pointer of the first string left in it, made both checks compare the first with itself.
+- `eq_slices`, `Verdict::and` and `release` are assembly on RISC-V 64, PowerPC 64 and s390x
+  (`src/fault/riscv64.rs`, `src/fault/powerpc64.rs`, `src/fault/s390x.rs`), made as on RV32 and
+  x86-64. The pointers of their releases move by an addition of a register that holds 1, since `la`
+  on s390x and `addi` on PowerPC and RISC-V are one bit from a load into the pointer (15 faults on
+  s390x), and PowerPC's loads zero into f8, since `stb` is one bit from `stfd`, which stored what
+  the caller left there (16 faults, one for each byte, with the secret in it). The compiled
+  combinations passed under 1 and 1 faults on RISC-V 64, 7, 8 and 2 on PowerPC 64, and 2, 3 and 1 on
+  s390x, and the compiled releases let the secret out under 68 faults on RISC-V 64 and 109 on
+  PowerPC 64.
 - `Verdict::and` and `release` are assembly on RV32 (`src/fault/riscv.rs`), as on 32-bit Arm:
-  their compiled code passed the simulation, which another compiler could change.
+  their compiled code passed the simulation, which another compiler could change. The loop of the
+  release has no compressed instructions, since `c.and` is one bit from `c.beqz`, a branch on
+  whether a byte of the secret is zero (10 faults), and the combination clears the registers of its
+  copies first.
+- `eq_slices` is assembly on x86-64 (`src/fault/x86_64.rs`), a naked function that pushes the four
+  arguments, the copies of its second check, before anything else, and leaves two lengths that
+  differ in the registers of the arguments.
 - `wipe` is inlined into its caller, so that a wipe of a length that the caller knows, such as of a
   key in an array, becomes a few stores: 2.3 ns for 32 bytes on an Apple M4, where the call took
   2.75 ns. The test that the compiler keeps the writes of `wipe` now runs on such a wipe without
@@ -44,6 +99,25 @@ of the maintainer's local time zone.
 
 ### Fixed
 
+- On 32-bit Arm, `release` let the secret out under one flipped bit when the caller left the pass
+  code of another verdict in r8: the compiler moved the code into the register of the block with
+  `mov r3, r0`, which the bit made `mov r3, r8`, and all four masks opened, in the simulation of
+  each of the four Arm builds. It is a function of its own in assembly now, which makes the copies
+  of the code from r0, where it arrives.
+- On AArch64, `release` let the secret out under a flipped bit of its store of each byte when the
+  caller left bytes of the secret in v0, as a copy with vector instructions does: bit 26 of `strb
+  w0` selects a vector register, and `str b0` stored the byte of v0 in place of the masked byte.
+  The release zeroes v0 first.
+- On x86-64, `Verdict::and` passed with a failed first verdict, and with a failed second one, under
+  one flipped bit each when the caller left the pass code in r8 or r9: a flipped bit of the opcode
+  turned the copy `mov r8d, edi` around, into `mov edi, r8d`, which wrote it over the code and made
+  no copy. The registers of the copies are zero first.
+- On x86-64, the compiled `eq_slices` passed under 3 flipped bits when the caller left the pointer
+  of one string in a register: they turned a copy of a pointer around, or redirected it, so that
+  both checks compared a string with itself. It is assembly now.
+- On x86-64, whether a run of `release` crashed depended on the secret under 4 flipped bits: its
+  load of a byte, `movzx eax, byte ptr [rsi]`, is one bit from `lfs` and `lss`, which load a segment
+  register from the secret. It loads the bytes with `lodsb`.
 - `tests/fault_native.rs` checks that `fork` succeeded and never signals a pid of zero or below,
   and each traced child has a process group of its own. A fault that sent a child back into the
   code of the test after the fork, where its pid is zero, could kill the whole process group of

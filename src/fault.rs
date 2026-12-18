@@ -69,14 +69,15 @@
 //! are assembly, and the comparison too on all but AArch64, whose compiled comparison withstands
 //! the campaign. No fault makes them pass or let anything out, on any of the six. The compiled code
 //! did not withstand it: on x86-64 the compiled release let the secret out under 286 of 76,485
-//! faults, and the compiled combination and comparison passed under 2 to 6 faults of each case,
-//! and on the other five the compiled combination passed too. And it found faults in the assembly
-//! of 0.2.4 that a caller's registers decide: on x86-64 a flipped bit turned a copy of a code around
-//! and wrote what the caller left in r8 over it, and on AArch64 one turned the store of each byte
-//! of the release into a store of v0, which a copy of the secret with vector instructions fills.
-//! Faults in the caller's moves of the arguments can make the comparison pass too, by making both
-//! lengths zero or both pointers equal, which is the limit above. On other architectures the code
-//! is compiled and nothing checks it.
+//! faults, the compiled combination passed under 2 to 6 faults in each of its cases and the
+//! compiled comparison under 1 or 2 in three of its cases, and on the other five the compiled
+//! combination passed too, and the compiled release let the secret out on all of them but s390x.
+//! And it found faults in the assembly of 0.2.4 that a caller's registers decide: on x86-64 a
+//! flipped bit turned a copy of a code around and wrote what the caller left in r8 over it, and on
+//! AArch64 one turned the store of each byte of the release into a store of v0, which a copy of the
+//! secret with vector instructions fills. Faults in the caller's moves of the arguments can make
+//! the comparison pass too, by making both lengths zero or both pointers equal, which is the limit
+//! above. On other architectures the code is compiled and nothing checks it.
 
 use crate::barrier;
 

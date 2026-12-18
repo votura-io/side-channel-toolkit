@@ -218,39 +218,45 @@ No feature.
 - **Protects.** `eq_slices` compares two byte strings in two separate loops, each with copies of
   its own, and returns a 32-bit code with 16 bits set only when both comparisons pass.
   `Verdict::and` combines two verdicts so that a failed one stays failed. `release` copies a secret
-  only for a verdict that passed, through four masks made again for every byte. Since 0.2.3 the
-  comparison is assembly on 32-bit Arm and RV32, and the combination on 32-bit Arm, written so that
-  no flipped bit of an instruction makes them pass, and since 0.2.4 the release on 32-bit Arm too,
-  and the combination and the release on x86-64 and AArch64. In the simulation on the Cortex-M0,
-  M3, M4 and M33 and on RV32, plain and for the Hazard3, no single fault of any of its models makes
-  `eq_slices` or `Verdict::and` pass, or makes the output of `release`, what it writes past the
-  output, or whether a run of it crashes, depend on the secret: a skip of one to three
-  instructions, a flipped bit of a result, a result reset to zero or set to all ones, a flipped bit
-  of a load or a store, a condition taken the other way, or a flipped bit of an instruction as it is
-  fetched. On x86-64 and AArch64 Linux a campaign on the processor itself, through `ptrace`, finds
-  the same under the same models but the flipped bits of loads and stores.
+  only for a verdict that passed, through four masks made again for every byte. All three are
+  assembly on 32-bit Arm, RV32, 32-bit x86, RISC-V 64, PowerPC 64 and s390x, and on x86-64 since
+  0.2.5, and the combination and the release on AArch64, whose comparison is compiled code. No
+  single fault of the models below makes `eq_slices` or `Verdict::and` pass, or makes the output of
+  `release`, what it writes past the output, or whether a run of it crashes, depend on the secret,
+  in the simulation of the Cortex-M0, M3, M4 and M33 and of RV32, plain and for the Hazard3, or on
+  the processor on the six Linux architectures that `tests/fault_native.rs` runs on: a skip of one
+  to three instructions, a flipped bit of a result, a result reset to zero or set to all ones, a
+  flipped bit of a load or a store, a condition taken the other way, a flipped bit of an
+  instruction as it is fetched, and on the processor a flipped flag. Both campaigns start each
+  function with what a caller could leave in the registers that hold no argument: the pass code
+  of another verdict, or the pointers and lengths of both strings, and for the release the secret
+  in the floating-point and vector registers on the processor.
 - **Assumes.** One fault in a run. Operands that are right when the countermeasures take them:
   faults in the caller's moves of the arguments, which can make both lengths zero or both pointers
   equal, are outside. A caller that checks the verdict again on the path that acts on a pass, acts
   on the code itself, or lets `release` act on it. Lengths are public.
 - **Does not protect.** Two faults in one run. The caller's branch on the verdict, which one fault
   can skip. Faults in the code that computed the operands or the verdict. Code that another compiler
-  makes for the combination and the release on RV32 and for the comparison on x86-64 and AArch64,
-  which the campaigns check only as this one compiles them. On x86-64 and AArch64, flipped bits of
-  loads and stores, which the campaign there does not inject. Other architectures, where the
+  makes for the compiled parts, such as the comparison on AArch64, which the campaigns check only as
+  this one compiles them. Values in registers that the campaigns do not set: the vector registers of
+  PowerPC's VMX and VSX and of s390x's vector facility. Floating-point instructions that a flipped
+  bit makes in the simulation, whose interpreters do not run them and count them apart. The A32 code
+  of 32-bit Arm on Linux, whose encodings no campaign flips. Other architectures, where the
   countermeasures are compiled code that nothing checks. Real fault injection, which may do things
   that these models do not, and only a board can say which.
 
 - **Evidence.** Every single fault of every model at every instruction of a run of each function,
   on unequal strings of 16 and 3 bytes and on 16 bytes against their first 15 for `eq_slices`, on
-  combinations with one or both verdicts failed for `Verdict::and`, and with two secrets that
-  differ in every bit for `release`, followed by a guard of 512 bytes, in CI's leakage job, and the
-  same natively on x86-64 and AArch64 Linux in its fault-native job, which assert that none is bad.
-  A test of the simulation that the three run the same instructions and use the same addresses
-  whatever the bytes, verdicts and secrets, and unit tests of the codes, which run the assembly
-  where there is some ([testing.md](testing.md#fault-countermeasures-fault)). Memcheck and the
-  assembly checker find no branch or address that depends on the bytes in the code of x86-64 and
-  AArch64, the assembly of the combination and the release included.
+  combinations with one or both verdicts failed for `Verdict::and`, and with three secrets for
+  `release`, two that differ in every bit and one whose first 8 bytes are an address in a guard of
+  512 bytes after the output and whose last 8 are zero, in CI's leakage job, natively on x86-64,
+  AArch64 and x86 in its fault-native job, and on RISC-V 64, PowerPC 64 and s390x in virtual
+  machines in the fault-vm workflow, which assert that none is bad. A test of the simulation that
+  the three run the same instructions and use the same addresses whatever the bytes, verdicts and
+  secrets, and unit tests of the codes, which run the assembly where there is some
+  ([testing.md](testing.md#fault-countermeasures-fault)). Memcheck and the assembly checker find no
+  branch or address that depends on the bytes in the code of x86-64 and AArch64, the assembly of
+  the combination and the release included.
 
 ## `ctgrind`
 

@@ -126,7 +126,7 @@ Each module's documentation says what its check finds and what it cannot see.
 | `leakage` | no | The module `leakage`, a simulation of compiled Cortex-M and RV32 code |
 | `rayon` | no | `dit::pool`, a rayon thread pool whose threads run with DIT |
 | `subtle` | no | Conversions between `ct::Mask` and `subtle::Choice` |
-| `ctutils` | no | Conversions between `ct::Mask` and `ctutils::Choice` (Rust 1.87) |
+| `ctutils` | no | Conversions between `ct::Mask` and `ctutils::Choice` |
 
 ## Platforms
 
@@ -138,6 +138,7 @@ Each module's documentation says what its check finds and what it cannot see.
 | `wipe::stack_depth` | x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x |
 | `wipe::Locked` | Unix and Windows |
 | `ct-asmcheck` reads | x86-64 and AArch64 in ELF and Mach-O, 32-bit Arm (A32, Thumb) and RISC-V in ELF |
+| `fault` in assembly | 32-bit Arm, RV32, x86, x86-64, RISC-V 64, PowerPC 64 and s390x: the comparison, the combination and the release. AArch64: the combination and the release |
 | `mask` gadgets and the `shuffle` drawing in assembly | 32-bit Arm: with two shares, with three for AND, the addition, the product and the conversion from Boolean shares modulo a prime, and with any number for the operations on each share modulo a prime. RV32: the gadgets whose compiled Rust leaked, with two and three shares. Rust elsewhere |
 | `leakage` simulates | Programs for ARMv6-M, ARMv7-M, ARMv7E-M and ARMv8-M Mainline (Cortex-M0 to M33) and RV32 with M, A, C, Zcb, Zcmp and bit manipulation |
 
@@ -153,7 +154,8 @@ a probing check on every value of their randomness or a sample of it, as does th
 shuffle, and both a simulation of their compiled code for the Cortex-M0, M3, M4 and M33 and for
 RV32. The countermeasures of `fault` pass a campaign of every single fault for the same processors,
 of every model of the simulation, flips of the bits of instructions included, and one run on the
-processor itself on x86-64 and AArch64 Linux, of the same models but flips of loads and stores. The
+processor itself on Linux, of the same models and flips of the flags, on x86-64, AArch64 and 32-bit
+x86 and in virtual machines on RISC-V 64, PowerPC 64 and s390x. The
 interpreters of the simulation run 20 functions compiled for each target to the results that the
 host computes, the Thumb-2 one agrees with QEMU on every instruction of the DSP extension, and the
 RV32 one on every instruction that it runs.

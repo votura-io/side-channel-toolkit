@@ -333,12 +333,16 @@ architectures run the gadgets in Rust, which no simulation checks.
   or in one byte of random strings, on 3 bytes differing in the last, and on 16 bytes against their
   first 15: for each case of 16 bytes 18,296 faults inside the comparison on the Cortex-M0, 18,349
   on Thumb-2 and 24,042 on RV32, plain and for the Hazard3, 35 of them a condition taken the other
-  way. No fault of any model, the flips of instruction bits included, makes it return the pass code,
-  on any of the six. A few of those flips meet an instruction that the interpreter does not run, 4
-  of 5,712 on the Cortex-M0, 7 to 10 of 5,760 on Thumb-2, 185 and 201 of 10,288 on RV32, and what
-  they would do is not known. The plain constant-time comparison of `ct` passes under faults of
-  every model but the flip of a stored bit: 329 of its 7,695 faults on the Cortex-M0 for a
-  difference in the first byte, one of its 7 conditions among them.
+  way. Since 0.2.5 every register that holds no argument starts the comparison with the address or
+  the length of one of the strings, in turn, from another register in each case of 16 bytes and from
+  each for 16 bytes against their first 15 (`Program::set_poison`): what a caller may have left
+  there, which a fault that makes the comparison read such a register then finds, where the zeros of
+  a fresh call hid it. No fault of any model, the flips of instruction bits included, makes it
+  return the pass code, on any of the six. A few of those flips meet an instruction that the
+  interpreter does not run, 4 of 5,712 on the Cortex-M0, 7 to 10 of 5,760 on Thumb-2, 185 and 201 of
+  10,288 on RV32, and what they would do is not known. The plain constant-time comparison of `ct`
+  passes under faults of every model but the flip of a stored bit: 329 of its 7,695 faults on the
+  Cortex-M0 for a difference in the first byte, one of its 7 conditions among them.
 
   Up to 0.2.2 the comparison was compiled code, and one or two flips of instruction bits made it
   pass on Thumb-2. One turned `eor.w r6, r3, r1`, its first instruction, into two 16-bit
@@ -371,8 +375,9 @@ architectures run the gadgets in Rust, which no simulation checks.
   test checks that no XOR of some of the parts, with any checks failed, comes within 10 bits of
   the pass code, against a fault that drops a term.
 - **`Verdict::and`.** Two verdicts of comparisons of 16 bytes, one or both failed: 3,992 faults
-  inside on the Cortex-M0, 4,045 on Thumb-2 and 4,763 on RV32, plain and for the Hazard3, none a
-  condition since it has none. No fault of any model makes it pass. Up to 0.2.2 one flip of an
+  inside on the Cortex-M0, 4,045 on Thumb-2 and 4,869 on RV32, plain and for the Hazard3, none a
+  condition since it has none, with the pass code in every register that holds no argument since
+  0.2.5. No fault of any model makes it pass. Up to 0.2.2 one flip of an
   instruction bit did on Thumb-2, when the first verdict passed: it turned the store of the second
   code to the stack into a load from the slot, which still held a pass code from the first
   comparison, into the register of the copy. On 32-bit Arm it is assembly since 0.2.3: its first
@@ -385,80 +390,148 @@ architectures run the gadgets in Rust, which no simulation checks.
   bit made that move read the second code, so that all four comparisons saw it, and a flipped bit
   that turned an instruction of the last part into a branch back to the start ran the block again
   with the second code in the register of the first: no register that the start reads is written
-  again before the end.
-- **`release`.** On a failed verdict, each fault runs with two secrets that differ in every bit, and
-  the outputs must be the same, and so must the 512 bytes after the output, a guard that is not
-  zero: 36,271 faults inside on the Cortex-M0, 36,337 to 36,340 on Thumb-2, 11,417 on RV32 and
-  10,857 for the Hazard3. No fault of any model makes the output depend on the secret, or what the
-  release writes past it, or whether the run crashes. Up to 0.2.2 one flip of an instruction bit
-  made the output depend on it on plain RV32: it turned a `lui` into a compressed branch that jumped
-  over all four masks into the copy. Since 0.2.3 the masks are made again for each byte, from the
-  copies of the code, so that a branch into the copy finds the copies of a failed verdict, whose
-  masks are zero. Up to 0.2.3, 55 flips on the Cortex-M0 turned an instruction into a load or a
-  store through the register that held a byte of the secret, so that whether the run crashed
-  depended on the byte, since the Cortex-M0 faults on a word or a halfword at an address that is no
-  multiple of its size. Since 0.2.4 the release on 32-bit Arm is assembly: the four masks of a byte
-  are made before the byte is loaded, into a register that then appears in no instruction but as the
-  one written or stored, so that a flipped bit makes it the register that a load or a store carries,
-  never its address. Two more faults showed in its first versions, a flipped bit of the return
-  address as it was pushed or popped, which sent the return into other code with the registers that
-  the release left: a probe that read the secret and wrote the output through the pointers still in
-  r0 and r1, and, once those were zero, the caller before its call of `eq_slices`, which compared
-  two empty strings and passed. The release now leaves 0, 1, 2 and 3 in r0 to r3: no pointer, two
-  lengths that differ and no pass code. The compiled release of 0.2.3 also wrote past its output at
-  places that depend on the secret, under 31 flipped bits of instructions on each of the M3, M4 and
-  M33, which neither the output nor a crash showed and the guard does, and so did that first
-  assembly, under 16 on each of the four Arm builds: a flipped bit of the destination of the load of
-  a byte, `ldrb r3, [r0, r2]`, made it r2, the index, and the next store wrote a zero past the
-  output at a place that depends on the byte. Now the pointers move and the loop ends at the end of
-  the secret, in r8, so that no register one bit from r3 holds an index or a count. On RV32 the
-  release is assembly since 0.2.5, made as on x86-64: four copies of the code in registers and four
-  masks made in place from them, each with constants of its own, before the first byte, which is
-  in a4 only, whose neighbours by one bit hold masks or a value that the loop does not read. A first
+  again before the end. Both comparisons of the first code read copies, and each register of a copy
+  is zero before the copy: on RISC-V 64, PowerPC 64 and s390x, whose combinations are made the
+  same way, a skip of both moves left what the caller had in those registers, and with the pass code
+  there 2 or 3 skips made a failed first verdict pass.
+- **`release`.** On a failed verdict, each fault runs with three secrets, two that differ in every
+  bit and, since 0.2.5, one whose first 8 bytes are the address of the middle of the guard and whose
+  last 8 are zero, and the outputs must be the same, and so must the 512 bytes after the output, a
+  guard that is not zero, and whether the run crashes, with the pass code in every register that
+  holds no argument: 35,447 faults inside on each of the four Arm builds and 13,022 on RV32, plain
+  and for the Hazard3. A pointer that a fault makes of words of the secret writes into the guard
+  with the third secret alone, and a branch that a fault makes on whether a byte is zero is taken
+  with it alone, where two secrets of bytes that are neither addresses nor zero only crash or run
+  alike. No fault of any model makes the output depend on the secret, or what the release writes
+  past it, or whether the run crashes. Up to 0.2.2 one flip of an instruction bit made the output
+  depend on it on plain RV32: it turned a `lui` into a compressed branch that jumped over all four
+  masks into the copy. Since 0.2.3 the masks are made again for each byte, from the copies of the
+  code, so that a branch into the copy finds the copies of a failed verdict, whose masks are zero.
+  Up to 0.2.3, 55 flips on the Cortex-M0 turned an instruction into a load or a store through the
+  register that held a byte of the secret, so that whether the run crashed depended on the byte,
+  since the Cortex-M0 faults on a word or a halfword at an address that is no multiple of its size.
+  Since 0.2.4 the release on 32-bit Arm is assembly: the four masks of a byte are made before the
+  byte is loaded, into a register that then appears in no instruction but as the one written or
+  stored, so that a flipped bit makes it the register that a load or a store carries, never its
+  address. Two more faults showed in its first versions, a flipped bit of the return address as it
+  was pushed or popped, which sent the return into other code with the registers that the release
+  left: a probe that read the secret and wrote the output through the pointers still in r0 and r1,
+  and, once those were zero, the caller before its call of `eq_slices`, which compared two empty
+  strings and passed. The release now leaves 0, 1, 2 and 3 in r0 to r3: no pointer, two lengths that
+  differ and no pass code. The compiled release of 0.2.3 also wrote past its output at places that
+  depend on the secret, under 31 flipped bits of instructions on each of the M3, M4 and M33, which
+  neither the output nor a crash showed and the guard does, and so did that first assembly, under 16
+  on each of the four Arm builds: a flipped bit of the destination of the load of a byte, `ldrb r3,
+  [r0, r2]`, made it r2, the index, and the next store wrote a zero past the output at a place that
+  depends on the byte. Now the pointers move and the loop ends at the end of the secret, in r8, so
+  that no register one bit from r3 holds an index or a count. The release of 0.2.4 was a block in a
+  compiled function, which took the code in r3, and the compiler moved it there with `mov r3, r0`: a
+  flipped bit made that `mov r3, r8`, and with the pass code in r8 all four copies of the code were
+  the pass, on each of the four builds. Since 0.2.5 it is a function of its own in assembly, which
+  stores the four copies from r0, where the code arrives, before anything else. On RV32 the release
+  is assembly since 0.2.5, made as on x86-64: four copies of the code in registers and four masks
+  made in place from them, each with constants of its own, before the first byte, which is in a4
+  only, whose neighbours by one bit hold masks or a value that the loop does not read. A first
   version that compared four copies on the stack with the pass code in one register let the secret
   out under 15 faults on each build: a flipped bit of the destination of the load of a copy loaded
-  it over the pass code, and all four masks opened. The first version, with two masks
-  made by selections, leaked under 69 faults on the Cortex-M0: the compiler shared the constants of
-  the two selections between the masks, and an AND of the copy turned into another instruction could
-  drop one mask and overwrite the register of the other. A version with three masks lost to the skip
-  of its three ANDs in a row, and the four masks come from arithmetic, which in the compiled code
-  has a barrier at each step, so that the compiler cannot turn it into selections.
-- **Natively, on x86-64 and AArch64.** `tests/fault_native.rs` runs the three countermeasures on
-  the processor, on Linux, in a child that the test traces with `ptrace`, and injects every single
-  fault of the models of the simulation but the flipped bits of loads and stores at every
-  instruction of a run: skips of one to three instructions, a flip of each bit of the instruction
-  and of each register that it writes, those registers reset to zero and set to all ones, and
-  conditional branches taken the other way. The cases are those of the simulation, the release
-  with its guard. A run that ends on a signal or does not end within five seconds is a crash. CI
-  runs it on GitHub's ubuntu-latest and ubuntu-24.04-arm runners. On x86-64 (rustc 1.100) no fault
-  makes the compiled `eq_slices` pass, 33,983 faults for a difference in the first byte, nor the
-  combination, 3,305 to 3,701 faults in its three cases, nor makes the release write anything or
-  crash by the secret, 12,015 faults. On AArch64 the same holds: 33,146 faults for a difference in
-  the first byte of the comparison, 4,557 to 4,821 of the combination and 13,357 of the release.
+  it over the pass code, and all four masks opened. Its loop has no compressed instructions, since
+  `c.and a4, a0` is one bit from `c.beqz a4`, a branch on whether the byte of the secret is zero,
+  which the third secret showed (10 faults), and its pointers move by `add` from a register that
+  holds 1, since `addi a1, a1, 1` is one bit from `lb a1, 1(a1)`, which loads a byte of the secret
+  into the pointer (15 faults in a first version without compressed instructions). The first
+  version, with two masks made by selections, leaked under 69 faults on the Cortex-M0: the compiler
+  shared the constants of the two selections between the masks, and an AND of the copy turned into
+  another instruction could drop one mask and overwrite the register of the other. A version with
+  three masks lost to the skip of its three ANDs in a row, and the four masks come from arithmetic,
+  which in the compiled code has a barrier at each step, so that the compiler cannot turn it into
+  selections.
+- **Natively, on six architectures.** `tests/fault_native.rs` runs the three countermeasures on the
+  processor, on Linux, in a child that the test traces with `ptrace`: on x86-64, AArch64 and 32-bit
+  x86 natively, and on RISC-V 64, PowerPC 64 and s390x in a virtual machine under QEMU, whose user
+  mode has no `ptrace` (`scripts/fault-native-vm.sh`, which boots Debian's kernel with busybox and
+  the test as its init, several machines side by side, each with a share of the faults, and runs
+  AArch64 that way too). It injects every single fault of the models of the simulation at every
+  instruction of a run, and flips of the flags: skips of one to three instructions, a flip of each
+  bit of the instruction, of each register that it writes and of each value that it loads or stores,
+  those registers reset to zero and set to all ones, conditional branches taken the other way, and a
+  flip of each flag before each instruction (x86's CF, PF, AF, ZF, SF and OF, AArch64's NZCV, the 32
+  bits of PowerPC's CR and XER's CA, OV and SO, and s390x's condition code, and RISC-V has no
+  flags). The memory that an instruction loads or stores and the registers that it writes come from
+  its decoded operands. The cases are those of the simulation, the release with its guard and its
+  three secrets. Each run starts the function with the registers that hold no argument set as in the
+  simulation, the addresses and lengths of both strings for the comparison and the pass code for the
+  combination and the release, and for the release the floating-point and vector registers hold the
+  secret of the run, as a copy with vector instructions leaves it. The strings of the comparison lie
+  in one buffer, with a copy of the other string at each place one bit, from bit 4 to bit 12, from
+  either. A run that ends on a signal or does not end within five seconds (60 in a virtual machine)
+  is a crash, and the child runs in the strict mode of seccomp, so that a fault that sends it back
+  into the code of the test cannot act as the test. CI runs x86-64, AArch64 and x86 on each push, on
+  GitHub's ubuntu-latest and ubuntu-24.04-arm runners, and RISC-V 64, PowerPC 64 and s390x in 16
+  shards in the fault-vm workflow, on each change of the countermeasures and each Monday. The faults
+  of each case, none of which makes the comparison or the combination pass, or the output of the
+  release, what it writes past it or whether a run crashes depend on the secret (rustc 1.100):
 
-  The compiled combination and release did not withstand these faults on x86-64, which CI measures
-  in the portable build: the combination passed under 2, 5 and 2 of its 4,353 to 4,617 faults, and
-  the release let the secret out under 286 of 58,259, made a crash depend on it under 1 and a write
-  past the output under 16. The compiler had made the release's four masks as four comparisons but
-  inverted all four with one constant in one register, so that a flipped bit of it, or the register
-  reset to zero, opened all four. On AArch64 the compiled combination passed under 9 of 6,309 faults
-  when the first verdict passed and the second failed: they skipped or redirected its last write
-  into w0, where the first code waits on entry, so that it returned the pass code of the first. The
-  compiled release withstood the campaign there, 60,114 faults, and is assembly all the same, so
-  that its resistance does not hang on what a compiler makes of it, as it did on x86-64. Since 0.2.4
-  both are assembly on x86-64 and AArch64, after that of 32-bit Arm, with what the campaign found on
-  the way. The combination puts a failure in its result register before anything else on x86-64: an
-  instruction that a flipped bit turned into a jump past the parts, `xor edx, [rcx + 4]` into `jae`,
-  returned what the caller had left in eax, the pass code of the verdict it made last. The copies of
-  the codes are in registers whose numbers differ from those of the codes in two bits or more, and
-  both functions clear the registers that they leave. The release keeps each byte in a register none
-  of whose neighbours by one bit holds an index or a count: eax with no REX prefix on x86-64, where
-  an index in r8 and the length in rdx made 32 faults write past the output at places that depend on
-  the byte, and w0 on AArch64. The child of each run starts with the registers that a call preserves
-  set to zero: they carried the state of the parent into the run, and a run with the same secret
-  twice found 19 crashes that differed.
+  | | `eq_slices`, 16 bytes | 3 bytes | 16 against 15 | `Verdict::and` | `release` |
+  |---|---|---|---|---|---|
+  | x86-64 | 34,017 | 11,969 | 2,102 | 4,721 | 16,609 |
+  | AArch64, compiled comparison | 41,326 | 15,651 | 394 | 5,537 | 18,596 |
+  | x86 | 22,802 | 8,450 | 1,775 | 2,994 | 12,252 |
+  | RISC-V 64 | 35,050 | 11,312 | 876 | 7,193 | 18,906 |
+  | PowerPC 64 | 44,451 | 15,617 | 1,691 | 9,318 | 28,234 |
+  | s390x | 34,589 | 12,437 | 2,576 | 5,902 | 18,024 |
+
+  The compiled code, which the portable build measures, did not withstand the campaign. On x86-64
+  the release let the secret out under 286 of 76,485 faults, made a crash depend on it under 30 and
+  a write past the output under 6, the combination passed under 3, 6 and 2 of 5,943 in its three
+  cases and the comparison under 1 or 2 in three of its cases. The compiler had made the release's
+  four masks as four comparisons but inverted all four with one constant in one register, so that
+  a flipped bit of it, or the register reset to zero, opened all four. On x86 the release let the
+  secret out under 2 of 51,691, made a crash depend on it under 24, the combination passed under
+  13, 12 and 1 of 4,226 and the comparison under 38 to 47 of 29,695 in each case of 16 bytes: it
+  loaded each pointer once for both checks. On AArch64 the release let the secret out under 16 of
+  71,410 faults, one for each byte: a flipped bit 26 made its store of the byte a store of a vector
+  register, as in the assembly of 0.2.4, and the combination passed under 12 of 7,241 when the
+  first verdict passed and the second failed, while the comparison withstood the campaign and stays
+  compiled there. On RISC-V 64 the release let the secret out under 68 of 93,332 and the
+  combination passed under 1, 1 and 0 of 8,582, on PowerPC 64 under 109 of 239,096 and 7, 8 and 2
+  of 16,660, and on s390x the combination passed under 2, 3 and 1 of 8,836 to 9,298, while the
+  release withstood all 119,301.
+
+  What the campaigns found on the way. The combination puts a failure in its result register before
+  anything else on x86-64: an instruction that a flipped bit turned into a jump past the parts, `xor
+  edx, [rcx + 4]` into `jae`, returned what the caller had left in eax, the pass code of the verdict
+  it made last. Every register that receives a copy of a code or an argument is zero before: a
+  flipped bit of the opcode turns `mov r8d, edi` around on x86-64, into `mov edi, r8d`, which wrote
+  what the caller left in r8 over the first code and made no copy (one fault each for both codes in
+  0.2.4, with the pass code in r8 and r9), and on 32-bit x86, whose arguments are on the stack and
+  read by both checks, a flipped bit turns a load of an argument into a store of its register over
+  it, which made the comparison compare the first string with itself when the caller had left its
+  pointer in edi. A skip of the two moves that copy the first code of the combination left what the
+  caller had in both registers on RISC-V 64, PowerPC 64 and s390x (2 or 3 skips). The compiled
+  comparison of x86-64 turned its copies around the same way (3 faults in 0.2.4, with the pointers
+  in the caller's registers), and it is assembly since 0.2.5, which pushes the four arguments, the
+  copies of its second check, before anything else. Its first version cleared all the registers of
+  the arguments at its end, and a flipped bit of the return address, as `ret` loads it, sent control
+  back before the caller's call, which compared two empty strings and passed: it leaves two lengths
+  that differ there. The release keeps each byte in a register none of whose neighbours by one bit
+  holds an index or a count, and loads it with an instruction that no flipped bit turns into a load
+  of a segment register or into a branch on the byte: on x86-64 an index in r8 and the length in rdx
+  made 32 faults write past the output at places that depend on the byte, and `movzx`, which 0.2.4
+  used, is one bit from `lfs` and `lss`, which load a segment register from the secret (4 faults
+  that made a crash depend on it, with the third secret), and on RISC-V `c.and` is one bit from
+  `c.beqz`. Its pointers move by an addition of a register that holds 1, since `la` on s390x and
+  `addi` on PowerPC and RISC-V are one bit from a load into the pointer (15 faults on s390x). A
+  store of a byte that a flipped bit turns into a store of a vector or floating-point register
+  writes what the caller left there: bit 26 of `strb` on AArch64 makes it `str b0`, which let the
+  secret out in 0.2.4 with the secret in v0, and `stb` on PowerPC is one bit from `stfd` (16 faults,
+  one for each byte, before f8 was zero), so the release zeroes v0 and f8 first. The child of each
+  run starts with the registers that a call preserves set to zero before the poison: they carried
+  the state of the parent into the run, and a run with the same secret twice found 19 crashes that
+  differed.
 - **The code.** Unit tests check that the parts of the verdict give the pass code, that every set
-  of failed checks changes it by at least 12 bits, and the verdicts of equal and unequal strings.
+  of failed checks changes it by at least 12 bits, and the verdicts of equal and unequal strings: at
+  every length up to 40 and at 255, equal strings pass, and a flipped bit of any byte on either
+  side, or a length one shorter on either side, fails.
   In assembly where there is some, they check the combination of every pair of the pass code, its
   complement, zero, all ones, every code one bit from the pass code and every code of the parts,
   and the release for each of those codes at every length up to 40 and at 255.
@@ -469,15 +542,16 @@ architectures run the gadgets in Rust, which no simulation checks.
   conditions and loads and stores at the same addresses for equal and unequal strings, random ones,
   passed and failed verdicts and two secrets.
 
-Not covered: architectures other than 32-bit Arm, RV32, x86-64 and AArch64, where the
-countermeasures are compiled code that nothing checks, flipped bits of loads and stores on x86-64
-and AArch64, which the native campaign does not inject, and other compilers, whose code for the
-combination and the release on RV32, or for the comparison on x86-64 and AArch64, may let a flipped
-bit through where this one does not, which the campaigns in CI would show.
-Faults on the operands before the countermeasures take them, in the caller's moves of the arguments,
-two faults in one run, the branch of the caller on the verdict, which a fault can skip, and real
-fault injection, by clock or voltage glitches or a laser, which may do things these models do not,
-and only a board says which.
+Not covered: architectures other than the eight of `src/fault`, where the countermeasures are
+compiled code that nothing checks, other compilers, whose code for the comparison on AArch64 may let
+a flipped bit through where this one does not, which the campaigns in CI would show, values in
+registers that the campaigns do not set, the vector registers of PowerPC's VMX and VSX and of
+s390x's vector facility, floating-point instructions that a flipped bit makes in the simulation,
+whose interpreters do not run them, and the A32 code of 32-bit Arm on Linux, whose encodings no
+campaign flips. Faults on the operands before the countermeasures take them, in the caller's moves
+of the arguments, two faults in one run, the branch of the caller on the verdict, which a fault can
+skip, and real fault injection, by clock or voltage glitches or a laser, which may do things these
+models do not, and only a board says which.
 
 ## Shuffling (`shuffle`)
 
