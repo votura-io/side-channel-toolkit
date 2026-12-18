@@ -776,14 +776,14 @@ fn smaps(address: usize) -> (usize, Vec<String>) {
     for line in text.lines() {
         // A mapping starts with its range, `start-end`, in hexadecimal.
         let first = line.split_whitespace().next().unwrap_or("");
-        if let Some((start, end)) = first.split_once('-') {
-            if let (Ok(start), Ok(end)) = (
+        if let Some((start, end)) = first.split_once('-')
+            && let (Ok(start), Ok(end)) = (
                 usize::from_str_radix(start, 16),
                 usize::from_str_radix(end, 16),
-            ) {
-                inside = (start..end).contains(&address);
-                continue;
-            }
+            )
+        {
+            inside = (start..end).contains(&address);
+            continue;
         }
         if !inside {
             continue;

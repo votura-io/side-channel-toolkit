@@ -84,10 +84,10 @@ mod msan {
     static CASE: Mutex<String> = Mutex::new(String::new());
 
     extern "C" fn on_death() {
-        if let Ok(case) = CASE.lock() {
-            if !case.is_empty() {
-                eprintln!("ctgrind_selftest: MemorySanitizer reported nothing in {case}");
-            }
+        if let Ok(case) = CASE.lock()
+            && !case.is_empty()
+        {
+            eprintln!("ctgrind_selftest: MemorySanitizer reported nothing in {case}");
         }
     }
 
