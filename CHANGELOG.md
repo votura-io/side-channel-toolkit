@@ -62,6 +62,13 @@ version is 1.95.
   for each other on its memory map, which held a campaign to two or three processors. On a 64-core
   EPYC the combination, the release and the comparison now take 1, 3 and 13 seconds, where they
   took 24, 88 and 463.
+- `tests/fault_native.rs` takes `FAULT_NATIVE_WORKERS` for its number of workers, and
+  `scripts/fault-native-vm.sh` takes `WORKERS`, `TCG` (QEMU's threading of its translated code)
+  and `LOGLEVEL` (the kernel's on the console), for runs of machines with more than one processor.
+  Such runs found that on s390x a forked child dies of a segmentation fault before it runs
+  whenever the machine runs more than one process at a time, with two processors and one worker,
+  with one processor and two workers, and with QEMU's single thread too, which keeps CI's machines
+  at one processor (`docs/testing.md`). RISC-V 64 and PowerPC 64 ran through with two.
 
 ### Changed
 

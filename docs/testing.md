@@ -542,6 +542,21 @@ architectures run the gadgets in Rust, which no simulation checks.
   release zeroes v0 and f8 first. The child of each run starts with the registers that a call
   preserves set to zero before the poison: they carried the state of the parent into the run, and a
   run with the same secret twice found 19 crashes that differed.
+- **Virtual machines of one processor.** Each machine of `scripts/fault-native-vm.sh` has one
+  processor, so that the test runs one worker there, as CI does, and several small machines use the
+  host better than one large one. Runs with two processors on 18 December 2026 (QEMU 10.0.13 and
+  the 6.12 kernel of Debian trixie, on an AMD EPYC): on RISC-V 64 the comparison lost a worker to
+  SIGKILL in 5 of 8 shards in the morning, with the harness of that hour, and ran through in 16 of
+  16 shards later that day, 8 with the sandbox of seccomp and 8 without it, so the sandbox is not
+  what changed, and what killed those workers was not found. PowerPC 64 ran its three campaigns
+  through in 8 of 8 shards. On s390x a child dies of a segmentation fault right after its fork,
+  before it stops for the test, in each of 4 shards, and with two workers a worker does too: with
+  two processors and one worker (`WORKERS=1`), with one processor and two workers, and with two
+  processors under QEMU's single thread of translated code (`TCG=single`), so that it is no race
+  of QEMU's threads. One processor with one worker runs through. Natively the same harness runs
+  four workers on x86-64, AArch64 and x86, which points to the emulation of s390x or its kernel,
+  and the cause was not found. The script takes `WORKERS`, `TCG` and `LOGLEVEL` for such runs, and
+  the test `FAULT_NATIVE_WORKERS`.
 - **The code.** Unit tests check that the parts of the verdict give the pass code, that every set
   of failed checks changes it by at least 12 bits, and the verdicts of equal and unequal strings: at
   every length up to 40 and at 255, equal strings pass, and a flipped bit of any byte on either

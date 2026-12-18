@@ -2795,14 +2795,16 @@ impl Wire for ([bool; 3], [Vec<u8>; 3]) {
     }
 }
 
-/// `job` on every fault, in as many processes as the machine has processors, each forked from the
-/// test, taking every `workers`-th fault and tracing the children that it forks itself, the results
-/// in the order of `faults`. Processes and not threads: the forks of the threads of one process wait
-/// for each other on its memory map, which held a campaign to two or three processors natively and
-/// to one or two in a virtual machine.
+/// `job` on every fault, in as many processes as the machine has processors, or
+/// `FAULT_NATIVE_WORKERS`, each forked from the test, taking every `workers`-th fault and tracing
+/// the children that it forks itself, the results in the order of `faults`. Processes and not
+/// threads: the forks of the threads of one process wait for each other on its memory map, which
+/// held a campaign to two or three processors natively and to one or two in a virtual machine.
 fn in_parallel<R: Wire>(faults: &[Fault], job: &dyn Fn(Fault) -> R) -> Vec<R> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
+    let workers = std::env::var("FAULT_NATIVE_WORKERS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
         .clamp(1, faults.len().max(1));
     let mut pipes = Vec::new();
     for worker in 0..workers {

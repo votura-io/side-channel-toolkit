@@ -17,10 +17,14 @@
 # virtual machines side by side for the shards from SHARD_FROM (0), so that several runs can share a
 # campaign, each with CPUS processors (1) and MEMORY (2G): several small machines use the host
 # better than one large one, whose processors QEMU makes wait for each other whenever the guest
-# flushes the translations of all of them, at every fork and exit. Machines of two processors lost
-# forked children to segmentation faults before they ran on s390x, and on RISC-V 64 and PowerPC 64
-# lost workers of the test to SIGKILL or waited for ever in some shards, for causes not found:
-# machines of one processor ran those shards through.
+# flushes the translations of all of them, at every fork and exit. The test runs as many workers
+# as the machine has processors, or WORKERS (FAULT_NATIVE_WORKERS). TCG (multi) is QEMU's threading
+# of its translated code, single or multi, and LOGLEVEL (1) the kernel's on the console, 4 for its
+# errors and warnings. On s390x a forked child, and with two workers a worker, dies of a
+# segmentation fault before it runs whenever the machine runs more than one process at a time:
+# with two processors and one worker, with one processor and two workers, and with TCG=single too,
+# for a cause not found in the emulation or the kernel (docs/testing.md). One processor with one
+# worker runs through. RISC-V 64 and PowerPC 64 run through with two processors.
 set -eu
 
 target=$1
@@ -36,6 +40,9 @@ from=${SHARD_FROM:-0}
 count=${SHARD_COUNT:-$shards}
 cpus=${CPUS:-1}
 memory=${MEMORY:-2G}
+tcg=${TCG:-multi}
+loglevel=${LOGLEVEL:-1}
+workers=${WORKERS:-}
 
 case $target in
 aarch64-unknown-linux-gnu)
@@ -110,9 +117,10 @@ chmod +x "$root/init"
 boot() {
     shard=""
     if [ "$shards" -gt 1 ]; then shard=" FAULT_NATIVE_SHARD=$1/$shards"; fi
-    $qemu -smp "$cpus" -m "$memory" -accel tcg,thread=multi -nographic -no-reboot \
+    if [ -n "$workers" ]; then shard="$shard FAULT_NATIVE_WORKERS=$workers"; fi
+    $qemu -smp "$cpus" -m "$memory" -accel tcg,thread="$tcg" -nographic -no-reboot \
         -kernel "$kernel" -initrd "$work/$arch.initrd" \
-        -append "console=$console rdinit=/init quiet loglevel=1$shard"
+        -append "console=$console rdinit=/init quiet loglevel=$loglevel$shard"
 }
 last=$((from + count))
 if [ "$count" -eq 1 ]; then
