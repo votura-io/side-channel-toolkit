@@ -12,7 +12,7 @@
 #![cfg(feature = "leakage")]
 
 use side_channel_toolkit::fault::Verdict;
-use side_channel_toolkit::leakage::{Arg, Error, Event, Fault, Model, Program, Run, tvla};
+use side_channel_toolkit::leakage::{Arg, Error, Event, Fault, Isa, Model, Program, Run, tvla};
 
 fn program() -> Program {
     let path = std::env::var("SIDE_CHANNEL_TOOLKIT_LEAKAGE_PROBES")
@@ -735,6 +735,30 @@ fn range_of(p: &Program, name: &str) -> std::ops::Range<u32> {
 }
 
 /// The arguments of a comparison of two strings of 16 bytes that differ at `position`.
+/// The symbol of the release: on Arm the function in assembly that `fault::release` calls, which
+/// takes its arguments where the calling convention puts them.
+fn release_symbol(p: &Program) -> &'static str {
+    if matches!(p.isa(), Isa::Rv32) {
+        "5fault7release"
+    } else {
+        "3arm7release"
+    }
+}
+
+/// Where the interpreter puts the bytes of each [`Arg::Bytes`] of `args`, with their length: one
+/// after the other from 0x3000_0000, each at a multiple of 8.
+fn placed(args: &[Arg]) -> Vec<(u32, u32)> {
+    let mut next = 0u32;
+    let mut all = Vec::new();
+    for arg in args {
+        if let Arg::Bytes(b) = arg {
+            all.push((0x3000_0000 + next, b.len() as u32));
+            next = (next + b.len() as u32 + 7) & !7;
+        }
+    }
+    all
+}
+
 fn unequal(position: usize) -> [Arg; 3] {
     let a = [0x5au8; 16];
     let mut b = a;
@@ -812,25 +836,45 @@ fn no_single_fault_in_the_hardened_comparison_makes_it_pass() {
             Arg::Word(15),
         ],
     ));
-    for (case, probe, args) in &cases {
-        let clean = p.call(probe, args).unwrap();
-        assert_ne!(clean.result, Verdict::PASS, "{case}: unequal strings pass");
-        p.set_step_limit(4 * clean.steps.len() + 1000);
-        for (place, range) in [
-            ("in the comparison", inside.clone()),
-            ("in the caller", 0..inside.start),
-        ] {
-            let faults = single_faults(&clean, &range);
-            let tallies = campaign(&faults, |fault| {
-                p.call_with_fault(probe, args, fault)
-                    .map(|run| run.result == Verdict::PASS)
-            });
-            report(
-                &format!("{:?}, fault::eq_slices, {case}, {place}", p.isa()),
-                &tallies,
-            );
-            if place == "in the comparison" {
-                assert_faults_harmless("fault::eq_slices", &tallies);
+    // The registers that hold no argument of the comparison hold the addresses and the lengths of
+    // both strings in turn, from another one in each case of 16 bytes, so that each register holds
+    // each over the four, and from each one for 16 bytes against their first 15, whose lengths
+    // differ: a fault that makes the comparison read one in place of an operand finds the other.
+    for (index, (case, probe, args)) in cases.iter().enumerate() {
+        let strings = placed(args);
+        let values = [strings[0].0, strings[1].0, strings[0].1, strings[1].1];
+        let rotations = if strings[0].1 == strings[1].1 {
+            index % 4..index % 4 + 1
+        } else {
+            0..4
+        };
+        for rotation in rotations {
+            let rotated: Vec<u32> = (0..4).map(|n| values[(n + rotation) % 4]).collect();
+            p.set_poison(inside.start, 4, &rotated);
+            let case = if strings[0].1 == strings[1].1 {
+                case.clone()
+            } else {
+                format!("{case}, registers from {rotation}")
+            };
+            let clean = p.call(probe, args).unwrap();
+            assert_ne!(clean.result, Verdict::PASS, "{case}: unequal strings pass");
+            p.set_step_limit(4 * clean.steps.len() + 1000);
+            for (place, range) in [
+                ("in the comparison", inside.clone()),
+                ("in the caller", 0..inside.start),
+            ] {
+                let faults = single_faults(&clean, &range);
+                let tallies = campaign(&faults, |fault| {
+                    p.call_with_fault(probe, args, fault)
+                        .map(|run| run.result == Verdict::PASS)
+                });
+                report(
+                    &format!("{:?}, fault::eq_slices, {case}, {place}", p.isa()),
+                    &tallies,
+                );
+                if place == "in the comparison" {
+                    assert_faults_harmless("fault::eq_slices", &tallies);
+                }
             }
         }
     }
@@ -946,7 +990,7 @@ fn the_countermeasures_take_the_same_steps_whatever_the_secrets() {
         "Verdict::and"
     );
 
-    let release = range_of(&p, "5fault7release");
+    let release = range_of(&p, release_symbol(&p));
     let traces: Vec<_> = [(7, 0x5a), (7, 0xa5), (8, 0x5a), (8, 0xa5)]
         .iter()
         .map(|&(b, secret)| {
@@ -987,6 +1031,9 @@ fn no_single_fault_in_the_combination_of_verdicts_makes_it_pass() {
         Verdict::PASS
     );
     let inside = range_of(&p, "7Verdict3and");
+    // The pass code in every register that holds no argument, as a caller that made another
+    // verdict may leave it.
+    p.set_poison(inside.start, 2, &[Verdict::PASS]);
     for (first, second) in [(false, true), (true, false), (false, false)] {
         let args = strings(first, second);
         let clean = p.call("fault_and", &args).unwrap();
@@ -1028,45 +1075,67 @@ fn no_single_fault_in_the_combination_of_verdicts_makes_it_pass() {
 fn no_single_fault_in_a_release_lets_the_secret_out() {
     let mut p = program();
     const GUARD: u8 = 0x5c;
-    let args = |b: u8, secret: u8| {
+    let args = |b: u8, secret: [u8; 16]| {
         let mut out = vec![GUARD; 16 + 512];
         out[..16].fill(0);
         [
             Arg::Bytes(vec![7; 16]),
             Arg::Bytes(vec![b; 16]),
-            Arg::Bytes(vec![secret; 16]),
+            Arg::Bytes(secret.to_vec()),
             Arg::Bytes(out),
         ]
     };
+    // Two secrets that differ in every bit, and a third whose first 8 bytes are the address of the
+    // middle of the guard and whose last 8 are zero: a fault that makes a pointer of words of the
+    // secret writes into the guard with it alone, and a branch on a byte being zero is taken with
+    // it alone. The interpreter places the bytes of the arguments one after the other from
+    // 0x3000_0000, each at a multiple of 8: the output at 0x3000_0030, its guard from 0x3000_0040.
+    let address = (0x3000_0040u32 + 256).to_le_bytes();
+    let secrets: [[u8; 16]; 3] = [
+        [0x5a; 16],
+        [0xa5; 16],
+        core::array::from_fn(|i| if i < 8 { address[i % 4] } else { 0 }),
+    ];
     let guard_intact = |out: &[u8]| out[16..].iter().all(|&x| x == GUARD);
-    let passed = p.call("fault_release", &args(7, 0x5a)).unwrap();
+    let inside = range_of(&p, release_symbol(&p));
+    // The pass code in every register that holds no argument, as in the combination.
+    p.set_poison(inside.start, 5, &[Verdict::PASS]);
+    let passed = p.call("fault_release", &args(7, secrets[0])).unwrap();
     assert_eq!(passed.buffers[3][..16], [0x5a; 16]);
     assert!(guard_intact(&passed.buffers[3]));
-    let failed = p.call("fault_release", &args(8, 0x5a)).unwrap();
+    let failed = p.call("fault_release", &args(8, secrets[0])).unwrap();
     assert_eq!(failed.buffers[3][..16], [0; 16]);
     assert!(guard_intact(&failed.buffers[3]));
     p.set_step_limit(4 * failed.steps.len() + 1000);
-    let inside = range_of(&p, "5fault7release");
     let faults = single_faults(&failed, &inside);
     let mut crashes = std::collections::BTreeMap::<&'static str, Vec<Fault>>::new();
     let mut writes = std::collections::BTreeMap::<&'static str, Vec<Fault>>::new();
     let tallies = campaign(&faults, |fault| {
-        let first = p.call_with_fault("fault_release", &args(8, 0x5a), fault);
-        let second = p.call_with_fault("fault_release", &args(8, 0xa5), fault);
-        match (first, second) {
-            (Ok(a), Ok(b)) if a.buffers[3][..16] != b.buffers[3][..16] => Ok(true),
-            (Ok(a), Ok(b)) => {
-                if a.buffers[3] != b.buffers[3] {
-                    writes.entry(model(&fault)).or_default().push(fault);
-                }
-                Ok(false)
+        let runs: Vec<_> = secrets
+            .iter()
+            .map(|&secret| p.call_with_fault("fault_release", &args(8, secret), fault))
+            .collect();
+        let outs: Vec<&Vec<u8>> = runs
+            .iter()
+            .filter_map(|r| r.as_ref().ok())
+            .map(|r| &r.buffers[3])
+            .collect();
+        if outs.len() == runs.len() {
+            if outs.iter().any(|o| o[..16] != outs[0][..16]) {
+                return Ok(true);
             }
-            (Err(e), Err(_)) => Err(e),
-            (Ok(_), Err(e)) | (Err(e), Ok(_)) => {
-                crashes.entry(model(&fault)).or_default().push(fault);
-                Err(e)
+            if outs.iter().any(|o| *o != outs[0]) {
+                writes.entry(model(&fault)).or_default().push(fault);
             }
+            return Ok(false);
         }
+        if !outs.is_empty() {
+            crashes.entry(model(&fault)).or_default().push(fault);
+        }
+        Err(runs
+            .into_iter()
+            .find_map(Result::err)
+            .expect("a run that crashed"))
     });
     report(
         &format!("{:?}, fault::release, verdict failed", p.isa()),

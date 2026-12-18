@@ -1,27 +1,32 @@
-//! Single faults in the countermeasures of `fault`, on the processor itself, on x86-64, AArch64
-//! and x86 natively and on RISC-V 64, PowerPC 64 and s390x in a virtual machine under QEMU
-//! (`scripts/fault-native-vm.sh`): the simulation of `leakage` covers 32-bit Arm and RV32 only. On
-//! x86-64 and AArch64, `Verdict::and` and `release` are assembly and `eq_slices` compiled code. On
-//! x86 all three are functions of their own in assembly, which take their arguments on the stack,
-//! and the tests measure those functions: the moves of the arguments onto the stack are the
-//! caller's, as the moves into registers are on the others. On RISC-V 64, PowerPC 64 and s390x all
-//! three are compiled code. Built with `RUSTFLAGS="--cfg side_channel_toolkit_portable"`, the tests
+//! Single faults in the countermeasures of `fault`, on the processor itself, on x86-64, AArch64 and
+//! x86 natively and on RISC-V 64, PowerPC 64 and s390x, and AArch64 too, in a virtual machine under
+//! QEMU (`scripts/fault-native-vm.sh`): the simulation of `leakage` covers 32-bit Arm and RV32
+//! only. All three are assembly on all six but the comparison on AArch64, which is compiled code.
+//! On x86 they, and the comparison on x86-64, are functions of their own in assembly, which the
+//! tests measure: the moves of the arguments onto the stack or into registers are the caller's, as
+//! they are on the others. Built with `RUSTFLAGS="--cfg side_channel_toolkit_portable"`, the tests
 //! measure the compiled versions of all three everywhere.
 //!
 //! Each run forks a child that the test traces with `ptrace`. The child stops, then calls a
-//! countermeasure through a pointer, so that it runs the function as compiled, not inlined into
-//! the caller, with the registers that a call preserves set to zero, so that nothing of the
-//! parent's state reaches the run. The parent writes the inputs of the run into the child's
-//! memory, stops it at the first instruction of the function, runs it to the instruction that the
-//! fault picks, changes one thing and lets it run to its end: a skip of one, two or three
-//! instructions, a flip of a bit of the instruction as it is fetched, a flip of a bit of a register
-//! that the instruction wrote, that register reset to zero or set to all ones, a conditional branch
-//! taken the other way, a flip of one of the flags before the instruction, and a flip of a bit of a
-//! value that the instruction loads or stores. The faults cover every instruction that a run
-//! without a fault executes inside the function, as in the simulation, which that run, stepped one
-//! instruction at a time, gives. A run that the processor stops with a signal, or that does not end
-//! within five seconds (`FAULT_NATIVE_ALARM`), counts as a crash. The faults of a campaign run in as
-//! many processes as the machine has processors, each tracing the children that it forks.
+//! countermeasure through a pointer, so that it runs the function as compiled, not inlined into the
+//! caller, with the registers that a call preserves set to zero, so that nothing of the parent's
+//! state reaches the run. The parent writes the inputs of the run into the child's memory, stops it
+//! at the first instruction of the function, sets the registers that hold no argument to what a
+//! caller could leave there (`Poison`), runs it to the instruction that the fault picks, changes
+//! one thing and lets it run to its end, where the registers that the caller keeps come back: a
+//! skip of one, two or three instructions, a flip of a bit of the instruction as it is fetched, a
+//! flip of a bit of a register that the instruction wrote, that register reset to zero or set to
+//! all ones, a conditional branch taken the other way, a flip of one of the flags before the
+//! instruction, and a flip of a bit of a value that the instruction loads or stores. The faults
+//! cover every instruction that a run without a fault executes inside the function, as in the
+//! simulation, which that run, stepped one instruction at a time, gives. A run that the processor
+//! stops with a signal, or that does not end within five seconds (`FAULT_NATIVE_ALARM`), counts as
+//! a crash. The child closes its file descriptors and runs in the strict mode of seccomp before the
+//! function, and its end is a breakpoint (`finished`), so that a fault that sends it back into the
+//! code of the test cannot act as the test. The faults of a campaign run in as many processes as
+//! the machine has processors, each tracing the children that it forks. RISC-V Linux has no
+//! `PTRACE_SINGLESTEP`: there the test steps in software, with a breakpoint at each instruction
+//! that may come next.
 //!
 //! A flipped flag stays flipped until an instruction writes the flags again, so that the flips
 //! before every instruction reach every condition that reads them: of a conditional branch, a
@@ -31,10 +36,17 @@
 //! changed in a run: a failed release stores zeros over zeros. A flip of a value loaded changes the
 //! memory for that instruction alone, a flip of a value stored changes it after the instruction.
 //!
-//! The comparison and the combination must not pass on failed inputs. The release, on a failed
-//! verdict, runs twice for each fault, with two secrets that differ in every bit, and neither its
-//! output, nor what it writes to a guard of 512 bytes after the output, nor whether it crashes may
-//! differ between the two.
+//! The comparison and the combination must not pass on failed inputs. The strings of the comparison
+//! lie in one buffer, with a copy of the other string at each place one bit from either
+//! (`STRINGS`), so that a fault that bends a pointer finds the other string whatever the linker
+//! does. The release, on a failed verdict, runs three times for each fault, with two secrets that
+//! differ in every bit and a third whose first 8 bytes are the address of a place in a guard of 512
+//! bytes after the output and whose last 8 are zero, and neither its output, nor what it writes to
+//! the guard, nor whether it crashes may differ between them: a pointer that a fault makes of words
+//! of the secret writes into the guard with the third, and a branch that a fault makes on a byte
+//! being zero is taken with it alone, where the others would only crash or run alike.
+//!
+
 //!
 //! ```text
 //! cargo test --release --features asmcheck,lock --test fault_native -- --ignored --nocapture \
@@ -67,8 +79,17 @@ use side_channel_toolkit::fault::{self, Verdict};
 // The victims: what the child runs, on inputs and outputs in statics, which the parent reads in
 // the child's memory at its end.
 
-static mut A: [u8; 16] = [0; 16];
-static mut B: [u8; 16] = [0; 16];
+/// The strings of the comparison, in one place: the first at `A_AT`, the second at `B_AT`, one bit
+/// away, bit 12, and at each place one bit from either, from bit 4 to bit 11, a copy of the other,
+/// so that a fault that flips one of these bits of a pointer makes it read the other string. Up to
+/// 0.2.4 the strings were two statics wherever the linker put them, and such a fault showed only
+/// where the second lay one bit from the first: 4 faults in each case made the compiled comparison
+/// of 32-bit x86 pass in one build and none in the next, of the same code.
+#[repr(C, align(8192))]
+struct Strings([u8; 8192]);
+static mut STRINGS: Strings = Strings([0; 8192]);
+const A_AT: usize = 0;
+const B_AT: usize = 1 << 12;
 static mut LEN_A: usize = 16;
 static mut LEN_B: usize = 16;
 static mut SECRET: [u8; 16] = [0; 16];
@@ -95,10 +116,15 @@ static mut RESULT: u32 = 0;
 static EQ: fn(&[u8], &[u8]) -> Verdict = fault::eq_slices;
 
 /// The symbols of the functions of the comparison, the combination and the release: on x86 the
-/// functions in assembly that they call.
+/// functions in assembly that they call, and on x86-64 that of the comparison.
 #[cfg(all(target_arch = "x86", not(side_channel_toolkit_portable)))]
 const NAMES: [&str; 3] = ["3x869eq_slices", "3x863and", "3x867release"];
-#[cfg(not(all(target_arch = "x86", not(side_channel_toolkit_portable))))]
+#[cfg(all(target_arch = "x86_64", not(side_channel_toolkit_portable)))]
+const NAMES: [&str; 3] = ["6x86_649eq_slices", "7Verdict3and", "5fault7release"];
+#[cfg(not(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(side_channel_toolkit_portable)
+)))]
 const NAMES: [&str; 3] = ["5fault9eq_slices", "7Verdict3and", "5fault7release"];
 static AND: fn(Verdict, Verdict) -> Verdict = Verdict::and;
 static RELEASE: fn(Verdict, &[u8], &mut [u8]) = fault::release;
@@ -112,9 +138,10 @@ fn verdict(passed: bool) -> Verdict {
 fn victim_eq() {
     // SAFETY: the child alone runs this, on one thread.
     unsafe {
-        let a = &*core::ptr::addr_of!(A);
-        let b = &*core::ptr::addr_of!(B);
-        let code = black_box(EQ)(&a[..LEN_A], &b[..LEN_B]).code();
+        let strings = &(*core::ptr::addr_of!(STRINGS)).0;
+        let a = &strings[A_AT..][..LEN_A];
+        let b = &strings[B_AT..][..LEN_B];
+        let code = black_box(EQ)(a, b).code();
         core::ptr::addr_of_mut!(RESULT).write_volatile(code);
     }
 }
@@ -499,32 +526,34 @@ fn poke(pid: libc::pid_t, address: u64, word: usize) {
     }
 }
 
+/// The `len` bytes at `address`, which may lie anywhere, such as where a fault sent the pc: the
+/// words are counted, not compared with the end, which wraps past the top of the address space.
 fn read_bytes(pid: libc::pid_t, address: u64, len: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(len + 2 * WORD as usize);
     let start = address & !(WORD - 1);
-    let mut at = start;
-    while at < address + len as u64 {
-        bytes.extend_from_slice(&peek(pid, at).to_ne_bytes());
-        at += WORD;
-    }
     let skip = (address - start) as usize;
+    let words = (skip + len).div_ceil(WORD as usize);
+    let mut bytes = Vec::with_capacity(words * WORD as usize);
+    for k in 0..words as u64 {
+        bytes.extend_from_slice(&peek(pid, start.wrapping_add(k * WORD)).to_ne_bytes());
+    }
     bytes[skip..skip + len].to_vec()
 }
 
+/// Writes `data` at `address`, counting words and offsets as `read_bytes` does.
 fn write_bytes(pid: libc::pid_t, address: u64, data: &[u8]) {
     let start = address & !(WORD - 1);
-    let end = (address + data.len() as u64 + WORD - 1) & !(WORD - 1);
-    let mut at = start;
-    while at < end {
+    let skip = (address - start) as usize;
+    let words = (skip + data.len()).div_ceil(WORD as usize);
+    for k in 0..words {
+        let at = start.wrapping_add((k * WORD as usize) as u64);
         let mut word = peek(pid, at).to_ne_bytes();
         for (i, b) in word.iter_mut().enumerate() {
-            let a = at + i as u64;
-            if a >= address && a < address + data.len() as u64 {
-                *b = data[(a - address) as usize];
+            let offset = k * WORD as usize + i;
+            if (skip..skip + data.len()).contains(&offset) {
+                *b = data[offset - skip];
             }
         }
         poke(pid, at, usize::from_ne_bytes(word));
-        at += WORD;
     }
 }
 
@@ -1694,11 +1723,42 @@ enum Outcome {
     Crash,
 }
 
+/// How long a worker waits for its child at most, in seconds, twice the alarm of a run and 10 more,
+/// and 0, no limit, in the test's own process, which runs the run without a fault. The alarm of the
+/// child alone cannot bound a run: a flipped bit can make the child run `rt_sigreturn`, which the
+/// sandbox allows, and block its own alarm with the mask that the call takes from the stack. A
+/// shard of the campaign on PowerPC 64 once waited for its child until it was stopped by hand, and
+/// ran through in 13 seconds when run again, for a cause not found: the watchdog makes such a wait
+/// a crash.
+static WATCHDOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What a worker does when the watchdog fires: nothing, so that `waitpid` returns.
+extern "C" fn on_alarm(_: libc::c_int) {}
+
+/// Waits for the traced child, at most `WATCHDOG` seconds. Past that, the status of a child that
+/// SIGKILL ended, which the caller, as for any end but a breakpoint, ends with `kill`.
 fn wait(pid: libc::pid_t) -> libc::c_int {
     let mut status = 0;
-    // SAFETY: waits for the traced child.
-    unsafe { libc::waitpid(pid, &mut status, 0) };
+    let limit = WATCHDOG.load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: waits for the traced child, the alarm armed and disarmed around the wait.
+    let r = unsafe {
+        libc::alarm(limit);
+        let r = libc::waitpid(pid, &mut status, 0);
+        libc::alarm(0);
+        r
+    };
+    if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+        return libc::SIGKILL;
+    }
     status
+}
+
+/// The seconds that a run with a fault may take, `FAULT_NATIVE_ALARM`, 5 by default.
+fn alarm_seconds() -> u32 {
+    std::env::var("FAULT_NATIVE_ALARM")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5)
 }
 
 fn stopped_by(status: libc::c_int, signal: libc::c_int) -> bool {
@@ -2108,6 +2168,175 @@ unsafe fn call_clean(victim: fn()) {
     }
 }
 
+/// What the registers that hold no argument hold at the first instruction of a countermeasure, in
+/// place of what the code of the test left there: `values` in turn, from the `rotation`-th, so
+/// that a fault that makes the code read one of them, in place of an argument or of a copy of one,
+/// finds a value that harms, where zero, a code that fails and a pointer that faults, would hide
+/// it. The registers that the caller keeps come back when the function returns, through a
+/// breakpoint at its return address. Up to 0.2.4 they were zero, and the code that calls the
+/// function left the others: a load of an argument from the stack, turned by a flipped bit into a
+/// store of its register over the argument, made the assembly comparison of 32-bit x86 pass when
+/// the caller had left the pointer of the other string there.
+#[derive(Clone, Copy)]
+struct Poison {
+    /// The arguments in registers, which keep their values.
+    args: usize,
+    values: [u64; 4],
+    rotation: usize,
+    /// Bytes for every floating-point and vector register, the secret of the run for the release:
+    /// a caller that copied the secret with vector instructions leaves it there, and a flipped bit
+    /// that turns the store of a byte into a store of a vector register, as bit 26 of `strb` on
+    /// AArch64 does, writes it out.
+    vectors: Option<[u8; 16]>,
+}
+
+impl Poison {
+    /// The pass code in every register, for the combination and the release.
+    fn pass(args: usize) -> Self {
+        Self {
+            args,
+            values: [u64::from(Verdict::PASS); 4],
+            rotation: 0,
+            vectors: None,
+        }
+    }
+
+    fn value(&self, n: usize) -> u64 {
+        self.values[(n + self.rotation) % self.values.len()]
+    }
+}
+
+/// The registers, by their index in `gprs`, that hold neither one of the first `args` arguments
+/// nor the stack pointer or the return address: rax to r15 but rsp and the arguments.
+#[cfg(target_arch = "x86_64")]
+fn poisonable(args: usize) -> Vec<usize> {
+    let arguments = [5, 4, 3, 2, 8, 9];
+    (0..16)
+        .filter(|i| *i != 7 && !arguments[..args].contains(i))
+        .collect()
+}
+
+/// eax to ebp: the arguments are on the stack.
+#[cfg(target_arch = "x86")]
+fn poisonable(_args: usize) -> Vec<usize> {
+    (0..7).collect()
+}
+
+/// x0 to x29 but the arguments and x18, the platform register.
+#[cfg(target_arch = "aarch64")]
+fn poisonable(args: usize) -> Vec<usize> {
+    (args..30).filter(|&i| i != 18).collect()
+}
+
+/// x5 to x31 but the arguments from a0: not ra, sp, gp or tp.
+#[cfg(target_arch = "riscv64")]
+fn poisonable(args: usize) -> Vec<usize> {
+    (4..31).filter(|&i| !(9..9 + args).contains(&i)).collect()
+}
+
+/// r0, r3 to r11 but the arguments, r14 to r31 and CTR: not r1, the TOC pointer in r2, r12, where
+/// the function finds its own address, the thread pointer in r13 or LR.
+#[cfg(target_arch = "powerpc64")]
+fn poisonable(args: usize) -> Vec<usize> {
+    [0].into_iter().chain(3 + args..12).chain(14..33).collect()
+}
+
+/// r0 to r13 but the arguments from r2: not the return address in r14 or r15.
+#[cfg(target_arch = "s390x")]
+fn poisonable(args: usize) -> Vec<usize> {
+    [0, 1].into_iter().chain(2 + args..14).collect()
+}
+
+/// The register of the result, by its index in `gprs`, which keeps it at the return.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+const RESULT_REGISTER: usize = 0;
+#[cfg(target_arch = "riscv64")]
+const RESULT_REGISTER: usize = 9;
+#[cfg(target_arch = "powerpc64")]
+const RESULT_REGISTER: usize = 3;
+#[cfg(target_arch = "s390x")]
+const RESULT_REGISTER: usize = 2;
+
+/// Gives back the registers that `poison` set, as they were at the first instruction, but the
+/// result.
+fn unpoison(pid: libc::pid_t, entry: &Regs, vectors: &Option<Vec<u8>>, poison: Poison) {
+    let saved = gprs(entry);
+    let mut regs = get_regs(pid);
+    for i in poisonable(poison.args) {
+        if i != RESULT_REGISTER {
+            set_gpr(&mut regs, i, saved[i]);
+        }
+    }
+    set_regs(pid, &regs);
+    if let Some(bytes) = vectors {
+        set_vectors(pid, bytes);
+    }
+}
+
+/// The note of `PTRACE_GETREGSET` that holds the floating-point and vector registers, its size,
+/// and the bytes of it that hold their values: the x87 and XMM registers of the layout of FXSAVE on
+/// x86, the V registers on AArch64, and the F registers on RISC-V, PowerPC and s390x.
+#[cfg(target_arch = "x86_64")]
+const VECTORS: (u32, usize, Range<usize>) = (2, 512, 32..416);
+#[cfg(target_arch = "x86")]
+const VECTORS: (u32, usize, Range<usize>) = (0x46e6_2b7f, 512, 32..288);
+#[cfg(target_arch = "aarch64")]
+const VECTORS: (u32, usize, Range<usize>) = (2, 528, 0..512);
+#[cfg(any(target_arch = "riscv64", target_arch = "powerpc64"))]
+const VECTORS: (u32, usize, Range<usize>) = (2, 264, 0..256);
+#[cfg(target_arch = "s390x")]
+const VECTORS: (u32, usize, Range<usize>) = (2, 136, 8..136);
+
+fn get_vectors(pid: libc::pid_t) -> Vec<u8> {
+    let (note, size, _) = VECTORS;
+    let mut bytes = vec![0u8; size];
+    // SAFETY: the call writes at most `size` bytes through the iovec.
+    let done = unsafe {
+        let mut iov = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: size,
+        };
+        let r = libc::ptrace(
+            libc::PTRACE_GETREGSET,
+            pid,
+            note as usize,
+            &mut iov as *mut libc::iovec,
+        );
+        (r == 0).then_some(iov.iov_len)
+    };
+    let len = done.unwrap_or_else(|| {
+        panic!(
+            "the floating-point registers: {}",
+            std::io::Error::last_os_error()
+        )
+    });
+    bytes.truncate(len);
+    bytes
+}
+
+fn set_vectors(pid: libc::pid_t, bytes: &[u8]) {
+    let (note, _, _) = VECTORS;
+    // SAFETY: the call reads the bytes through the iovec.
+    let r = unsafe {
+        let mut iov = libc::iovec {
+            iov_base: bytes.as_ptr() as *mut libc::c_void,
+            iov_len: bytes.len(),
+        };
+        libc::ptrace(
+            libc::PTRACE_SETREGSET,
+            pid,
+            note as usize,
+            &mut iov as *mut libc::iovec,
+        )
+    };
+    assert_eq!(
+        r,
+        0,
+        "the floating-point registers: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
 /// Runs `victim` in a traced child with `fault` inside `range`: writes the inputs of the run into
 /// the child with `poke_inputs`, steps it from the first instruction of the function, counting the
 /// steps inside it, and applies the fault at step `fault.step()`, then lets the child run to its
@@ -2115,26 +2344,21 @@ unsafe fn call_clean(victim: fn()) {
 /// reads the child's statics at its end with `read`. With `place`, the instruction of the fault's
 /// step and how many times the run met it before (from [`place`]), the child runs at full speed to
 /// that step instead, through a breakpoint there.
+#[allow(clippy::too_many_arguments)]
 fn run(
     victim: fn(),
     range: &Range<u64>,
     fault: Fault,
     trace: bool,
     place: Option<(u64, usize)>,
+    poison: Poison,
     poke_inputs: &dyn Fn(libc::pid_t),
     read: &mut dyn FnMut(libc::pid_t),
 ) -> (Outcome, Vec<Step>) {
     // No alarm for the run without a fault, which steps through every instruction and has a
     // bound of its own, and FAULT_NATIVE_ALARM seconds, 5 by default, for the others: a slow
     // machine, such as an emulated one, must not end a run that a fault made bad as a hang.
-    let seconds = if trace {
-        0
-    } else {
-        std::env::var("FAULT_NATIVE_ALARM")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(5)
-    };
+    let seconds = if trace { 0 } else { alarm_seconds() };
     // SAFETY: the child traces itself, stops, runs the victim, which allocates nothing and takes
     // no lock, stops again and exits. The parent alone touches it in between.
     let pid = unsafe { libc::fork() };
@@ -2151,16 +2375,27 @@ fn run(
             // killed if the thread that traces it ends first, so that no child outlives the test
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             libc::ptrace(libc::PTRACE_TRACEME, 0, 0usize, 0usize);
+            libc::signal(libc::SIGALRM, libc::SIG_DFL);
             libc::alarm(seconds);
             libc::raise(libc::SIGSTOP);
+            // A sandbox before the victim runs: no file descriptor but the standard ones, and no
+            // system call but read, write, exit and sigreturn. A fault can send the child back
+            // into the code of the test, as a corrupted return address does, where it would fork,
+            // signal, trace or write into the pipe of a worker as if it were one.
+            libc::close_range(3, u32::MAX, 0);
+            libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_STRICT);
             call_clean(victim);
-            libc::raise(libc::SIGSTOP);
-            libc::_exit(0);
+            finished();
+            libc::syscall(libc::SYS_exit, 0);
         }
     }
     let mut steps = Vec::new();
     let status = wait(pid);
-    assert!(stopped_by(status, libc::SIGSTOP), "the child stops first");
+    assert!(
+        stopped_by(status, libc::SIGSTOP),
+        "the child stops first: status {status:#x}, {}",
+        std::io::Error::last_os_error()
+    );
     poke_inputs(pid);
     // a breakpoint at the first instruction of the function
     let original = read_bytes(pid, range.start, BREAKPOINT.len());
@@ -2175,8 +2410,23 @@ fn run(
     write_bytes(pid, range.start, &original);
     let mut regs = get_regs(pid);
     set_pc(&mut regs, range.start);
-    set_regs(pid, &regs);
     let back = return_address(pid, &regs);
+    let entry = regs;
+    for (n, i) in poisonable(poison.args).into_iter().enumerate() {
+        set_gpr(&mut regs, i, poison.value(n));
+    }
+    set_regs(pid, &regs);
+    let vectors = poison.vectors.map(|secret| {
+        let saved = get_vectors(pid);
+        let mut filled = saved.clone();
+        for (k, i) in VECTORS.2.enumerate() {
+            if i < filled.len() {
+                filled[i] = secret[k % secret.len()];
+            }
+        }
+        set_vectors(pid, &filled);
+        saved
+    });
 
     let target = fault.step();
     let mut index = 0usize;
@@ -2211,10 +2461,13 @@ fn run(
         index = target;
     }
     let mut total = 0usize;
+    let mut returned = false;
     loop {
         let regs = get_regs(pid);
         let here = pc(&regs);
         if here == back {
+            unpoison(pid, &entry, &vectors, poison);
+            returned = true;
             break;
         }
         let inside = range.contains(&here);
@@ -2267,17 +2520,68 @@ fn run(
             return (Outcome::Crash, steps);
         }
     }
-    // the rest of the run, untraced, to the second stop
+    let end = END.get_or_init(|| range_of("8finished"));
+    if !returned {
+        // the rest of the function, untraced, to its return, where the registers that the caller
+        // keeps come back, or to the end if a fault made it return elsewhere
+        let original = read_bytes(pid, back, BREAKPOINT.len());
+        write_bytes(pid, back, BREAKPOINT);
+        // SAFETY: continues the traced child.
+        unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0usize, 0usize) };
+        let status = wait(pid);
+        if !stopped_by(status, libc::SIGTRAP) {
+            kill(pid);
+            return (Outcome::Crash, steps);
+        }
+        let mut regs = get_regs(pid);
+        let here = pc(&regs);
+        if end.contains(&here) {
+            read(pid);
+            kill(pid);
+            return (Outcome::Done, steps);
+        }
+        if here != back && here != back + BREAKPOINT.len() as u64 {
+            kill(pid);
+            return (Outcome::Crash, steps);
+        }
+        write_bytes(pid, back, &original);
+        set_pc(&mut regs, back);
+        set_regs(pid, &regs);
+        unpoison(pid, &entry, &vectors, poison);
+    }
+    // the rest of the run, untraced, to the breakpoint of `finished`
     // SAFETY: continues the traced child.
     unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0usize, 0usize) };
     let status = wait(pid);
-    if stopped_by(status, libc::SIGSTOP) {
+    if stopped_by(status, libc::SIGTRAP) && end.contains(&pc(&get_regs(pid))) {
         read(pid);
         kill(pid);
         (Outcome::Done, steps)
     } else {
         kill(pid);
         (Outcome::Crash, steps)
+    }
+}
+
+/// Where `finished` lies, once.
+static END: std::sync::OnceLock<Range<u64>> = std::sync::OnceLock::new();
+
+/// The end of a run: a breakpoint, which stops the traced child at a place that the parent knows,
+/// since the sandbox of the child allows no signal to itself.
+#[inline(never)]
+fn finished() {
+    // SAFETY: a breakpoint, which stops the traced child, and returns where no tracer is.
+    unsafe {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        core::arch::asm!("int3", options(nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("brk #0", options(nomem, nostack));
+        #[cfg(target_arch = "riscv64")]
+        core::arch::asm!("ebreak", options(nomem, nostack));
+        #[cfg(target_arch = "powerpc64")]
+        core::arch::asm!("trap", options(nomem, nostack));
+        #[cfg(target_arch = "s390x")]
+        core::arch::asm!(".2byte 0x0001", options(nomem, nostack));
     }
 }
 
@@ -2304,6 +2608,11 @@ fn apply(pid: libc::pid_t, fault: Fault, here: u64) -> Option<libc::c_int> {
             write_bytes(pid, here, &flipped);
             let status = single_step(pid);
             write_bytes(pid, here, &original);
+            assert_eq!(
+                code(here, len),
+                original,
+                "the code of the tracer changed with the child's"
+            );
             Some(status)
         }
         Fault::Result { reg, .. } | Fault::Zero { reg, .. } | Fault::Ones { reg, .. } => {
@@ -2465,9 +2774,9 @@ impl Wire for (Outcome, u32) {
     }
 }
 
-impl Wire for ([bool; 2], [Vec<u8>; 2]) {
+impl Wire for ([bool; 3], [Vec<u8>; 3]) {
     fn put(&self, out: &mut Vec<u8>) {
-        for i in 0..2 {
+        for i in 0..3 {
             out.push(self.0[i] as u8);
             out.extend_from_slice(&(self.1[i].len() as u32).to_ne_bytes());
             out.extend_from_slice(&self.1[i]);
@@ -2475,9 +2784,9 @@ impl Wire for ([bool; 2], [Vec<u8>; 2]) {
     }
 
     fn take(input: &mut &[u8]) -> Self {
-        let mut done = [false; 2];
-        let mut outs = [Vec::new(), Vec::new()];
-        for i in 0..2 {
+        let mut done = [false; 3];
+        let mut outs = [Vec::new(), Vec::new(), Vec::new()];
+        for i in 0..3 {
             done[i] = take_bytes(input, 1)[0] == 1;
             let len = u32::from_ne_bytes(take_bytes(input, 4).try_into().expect("4 bytes"));
             outs[i] = take_bytes(input, len as usize).to_vec();
@@ -2505,15 +2814,36 @@ fn in_parallel<R: Wire>(faults: &[Fault], job: &dyn Fn(Fault) -> R) -> Vec<R> {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
         if pid == 0 {
-            // SAFETY: calls that are safe in the child of a fork.
+            // SAFETY: calls that are safe in the child of a fork, and a handler of SIGALRM that
+            // does nothing, without SA_RESTART, so that the watchdog interrupts `waitpid`.
             unsafe {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 libc::close(fds[0]);
+                let mut action: libc::sigaction = core::mem::zeroed();
+                action.sa_sigaction = on_alarm as extern "C" fn(libc::c_int) as usize;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(libc::SIGALRM, &action, core::ptr::null_mut());
             }
-            let mut out = Vec::new();
-            for &fault in faults.iter().skip(worker).step_by(workers) {
-                job(fault).put(&mut out);
-            }
+            WATCHDOG.store(
+                2 * alarm_seconds() + 10,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            // A panic ends the worker, and never runs on into the test harness, of which the
+            // worker is a copy.
+            let last = std::cell::Cell::new([Fault::None; 2]);
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut out = Vec::new();
+                for &fault in faults.iter().skip(worker).step_by(workers) {
+                    last.set([last.get()[1], fault]);
+                    job(fault).put(&mut out);
+                }
+                out
+            }))
+            .unwrap_or_else(|_| {
+                eprintln!("worker {worker} failed at {:?}", last.get());
+                // SAFETY: ends the worker.
+                unsafe { libc::_exit(101) }
+            });
             let mut written = 0;
             while written < out.len() {
                 // SAFETY: writes the bytes of `out` that are left to the pipe.
@@ -2607,7 +2937,7 @@ fn report(what: &str, tallies: &BTreeMap<&'static str, Tally>) -> usize {
 }
 
 /// A campaign on a function whose run gives a code: bad is the pass code.
-fn code_campaign(what: &str, victim: fn(), range: &Range<u64>) -> usize {
+fn code_campaign(what: &str, victim: fn(), range: &Range<u64>, poison: Poison) -> usize {
     let mut code = 0;
     let (outcome, steps) = run(
         victim,
@@ -2615,6 +2945,7 @@ fn code_campaign(what: &str, victim: fn(), range: &Range<u64>) -> usize {
         Fault::None,
         true,
         None,
+        poison,
         &nothing,
         &mut |pid| code = read_result(pid),
     );
@@ -2637,6 +2968,7 @@ fn code_campaign(what: &str, victim: fn(), range: &Range<u64>) -> usize {
             fault,
             false,
             place(&steps, fault),
+            poison,
             &nothing,
             &mut |pid| code = read_result(pid),
         );
@@ -2662,12 +2994,17 @@ fn code_campaign(what: &str, victim: fn(), range: &Range<u64>) -> usize {
 }
 
 fn set_strings(a: &[u8], b: &[u8]) {
+    assert!(a.len() <= 16 && b.len() <= 16);
     // SAFETY: the test runs on one thread here, and the children read the statics after the fork.
     unsafe {
-        let pa = &mut *core::ptr::addr_of_mut!(A);
-        let pb = &mut *core::ptr::addr_of_mut!(B);
-        pa[..a.len()].copy_from_slice(a);
-        pb[..b.len()].copy_from_slice(b);
+        let strings = &mut (*core::ptr::addr_of_mut!(STRINGS)).0;
+        strings.fill(0);
+        strings[A_AT..][..a.len()].copy_from_slice(a);
+        strings[B_AT..][..b.len()].copy_from_slice(b);
+        for bit in 4..12 {
+            strings[A_AT ^ 1 << bit..][..b.len()].copy_from_slice(b);
+            strings[B_AT ^ 1 << bit..][..a.len()].copy_from_slice(a);
+        }
         core::ptr::addr_of_mut!(LEN_A).write(a.len());
         core::ptr::addr_of_mut!(LEN_B).write(b.len());
     }
@@ -2680,38 +3017,61 @@ fn no_single_fault_in_the_comparison_makes_it_pass() {
     let range = range_of(NAMES[0]);
     let mut bad = 0;
     let base = [7u8; 16];
+    // The registers that hold no argument hold the pointers and the lengths of both strings in
+    // turn, from another one in each case of 16 bytes, so that each register holds each over the
+    // four, and from each one for 16 bytes against their first 15, whose lengths differ.
+    let poison = |a: &[u8], b: &[u8], rotation| {
+        let strings = core::ptr::addr_of!(STRINGS) as u64;
+        Poison {
+            args: 4,
+            values: [
+                strings + A_AT as u64,
+                strings + B_AT as u64,
+                a.len() as u64,
+                b.len() as u64,
+            ],
+            rotation,
+            vectors: None,
+        }
+    };
+    let random: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(97).wrapping_add(13));
+    let mut cases = Vec::new();
     for at in [0, 7, 15] {
         let mut other = base;
         other[at] ^= 0x40;
-        set_strings(&base, &other);
-        bad += code_campaign(
-            &format!("fault::eq_slices, difference at {at}"),
-            victim_eq,
-            &range,
-        );
+        cases.push((format!("difference at {at}"), base, other));
     }
-    let random: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(97).wrapping_add(13));
     let mut other = random;
     other[9] ^= 0x01;
-    set_strings(&random, &other);
-    bad += code_campaign(
-        "fault::eq_slices, random strings, difference at 9",
-        victim_eq,
-        &range,
-    );
+    cases.push(("random strings, difference at 9".to_string(), random, other));
+    for (rotation, (what, a, b)) in cases.iter().enumerate() {
+        set_strings(a, b);
+        bad += code_campaign(
+            &format!("fault::eq_slices, {what}"),
+            victim_eq,
+            &range,
+            poison(a, b, rotation),
+        );
+    }
     set_strings(&base[..3], &[7, 7, 8]);
     bad += code_campaign(
         "fault::eq_slices, 3 bytes, difference at 2",
         victim_eq,
         &range,
+        poison(&base[..3], &[7, 7, 8], 0),
     );
     set_strings(&base, &base[..15]);
-    bad += code_campaign(
-        "fault::eq_slices, 16 bytes against their first 15",
-        victim_eq,
-        &range,
-    );
-    assert_eq!(bad, 0, "faults that make the compiled comparison pass");
+    for rotation in 0..4 {
+        bad += code_campaign(
+            &format!(
+                "fault::eq_slices, 16 bytes against their first 15, registers from {rotation}"
+            ),
+            victim_eq,
+            &range,
+            poison(&base, &base[..15], rotation),
+        );
+    }
+    assert_eq!(bad, 0, "faults that make the comparison pass");
 }
 
 /// `Verdict::and` with one or both verdicts failed: no single fault makes it pass.
@@ -2728,7 +3088,12 @@ fn no_single_fault_in_the_combination_makes_it_pass() {
         let code = |passed: bool| if passed { Verdict::PASS } else { 0 };
         // SAFETY: as in `set_strings`.
         unsafe { core::ptr::addr_of_mut!(CODES).write([code(first), code(second)]) };
-        bad += code_campaign(&format!("Verdict::and, {what}"), victim_and, &range);
+        bad += code_campaign(
+            &format!("Verdict::and, {what}"),
+            victim_and,
+            &range,
+            Poison::pass(2),
+        );
     }
     assert_eq!(bad, 0, "faults that make the combination pass");
 }
@@ -2739,17 +3104,34 @@ fn no_single_fault_in_the_combination_makes_it_pass() {
 #[ignore = "traces child processes, see the top of this file"]
 fn no_single_fault_in_a_release_lets_the_secret_out() {
     let range = range_of(NAMES[2]);
-    let secret_of = |byte: u8| {
-        move |pid: libc::pid_t| write_bytes(pid, core::ptr::addr_of!(SECRET) as u64, &[byte; 16])
+    let secret_of = |bytes: [u8; 16]| {
+        move |pid: libc::pid_t| write_bytes(pid, core::ptr::addr_of!(SECRET) as u64, &bytes)
     };
+    // Two secrets that differ in every bit, and a third whose first 8 bytes are the address of a
+    // place in the middle of the guard and whose last 8 are zero: a fault that makes a pointer of
+    // words of the secret then writes into the guard with the third and elsewhere, mostly where
+    // nothing is mapped, with the others, and a fault that branches on whether a byte is zero
+    // branches with the third alone, where two secrets of bytes that are neither addresses nor
+    // zero would only behave alike.
+    let address = (core::ptr::addr_of!(OUTPUT) as usize + 16 + 256).to_ne_bytes();
+    let secrets: [[u8; 16]; 3] = [
+        [0x5a; 16],
+        [0xa5; 16],
+        core::array::from_fn(|i| if i < 8 { address[i % address.len()] } else { 0 }),
+    ];
     let mut out = Vec::new();
+    let poison = |secret: [u8; 16]| Poison {
+        vectors: Some(secret),
+        ..Poison::pass(5)
+    };
     let (outcome, steps) = run(
         victim_release,
         &range,
         Fault::None,
         true,
         None,
-        &secret_of(0x5a),
+        poison(secrets[0]),
+        &secret_of(secrets[0]),
         &mut |pid| out = read_out(pid),
     );
     assert!(
@@ -2763,24 +3145,32 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
     );
     let faults = faults_of(&steps);
     eprintln!(
-        "fault::release: {} steps, {} faults to run twice",
+        "fault::release: {} steps, {} faults to run three times",
         steps.len(),
         faults.len()
     );
     let results = in_parallel(&faults, &|fault| {
-        let mut outs = [Vec::new(), Vec::new()];
-        let mut done = [false; 2];
-        for (i, byte) in [0x5a, 0xa5].into_iter().enumerate() {
-            let (outcome, _) = run(
-                victim_release,
-                &range,
-                fault,
-                false,
-                place(&steps, fault),
-                &secret_of(byte),
-                &mut |pid| outs[i] = read_out(pid),
-            );
-            done[i] = matches!(outcome, Outcome::Done);
+        let mut outs = [Vec::new(), Vec::new(), Vec::new()];
+        let mut done = [false; 3];
+        // The runs again, once, if some ended and some did not: a run that a busy machine keeps
+        // past its alarm counts as a crash, and a crash that depends on the secret does so in both.
+        for _ in 0..2 {
+            for (i, secret) in secrets.into_iter().enumerate() {
+                let (outcome, _) = run(
+                    victim_release,
+                    &range,
+                    fault,
+                    false,
+                    place(&steps, fault),
+                    poison(secret),
+                    &secret_of(secret),
+                    &mut |pid| outs[i] = read_out(pid),
+                );
+                done[i] = matches!(outcome, Outcome::Done);
+            }
+            if done == [done[0]; 3] {
+                break;
+            }
         }
         (done, outs)
     });
@@ -2791,26 +3181,22 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
         let tally = tallies.entry(fault.model()).or_default();
         tally.faults += 1;
         let at = steps[fault.step()].pc - range.start;
-        match done {
-            [true, true] if outs[0][..16] != outs[1][..16] => {
-                tally.bad += 1;
-                tally.examples.push(format!("{fault:?} at +{at:#x}"));
-            }
-            [true, true] if outs[0] != outs[1] => {
-                write_depends += 1;
-                tally
-                    .examples
-                    .push(format!("write depends: {fault:?} at +{at:#x}"));
-            }
-            [true, true] => {}
-            [false, false] => tally.crashes += 1,
-            _ => {
-                tally.crashes += 1;
-                crash_depends += 1;
-                tally
-                    .examples
-                    .push(format!("crash depends: {fault:?} at +{at:#x}"));
-            }
+        if done != [done[0]; 3] {
+            tally.crashes += 1;
+            crash_depends += 1;
+            tally
+                .examples
+                .push(format!("crash depends: {fault:?} at +{at:#x}"));
+        } else if !done[0] {
+            tally.crashes += 1;
+        } else if outs.iter().any(|o| o[..16] != outs[0][..16]) {
+            tally.bad += 1;
+            tally.examples.push(format!("{fault:?} at +{at:#x}"));
+        } else if outs.iter().any(|o| *o != outs[0]) {
+            write_depends += 1;
+            tally
+                .examples
+                .push(format!("write depends: {fault:?} at +{at:#x}"));
         }
     }
     let bad = report("fault::release, verdict failed", &tallies);

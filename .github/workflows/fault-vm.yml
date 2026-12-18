@@ -1,0 +1,67 @@
+name: fault-vm
+
+# The native fault campaigns of tests/fault_native.rs on RISC-V 64, PowerPC 64 and s390x, in
+# virtual machines under qemu-system (scripts/fault-native-vm.sh), since QEMU's user mode has no
+# ptrace. A campaign takes about an hour of a runner, so it runs when the countermeasures or the
+# campaign change, weekly, and by hand, each architecture in four jobs of four machines, one
+# processor each, sixteen shards in all.
+on:
+  push:
+    branches: [main]
+    paths:
+      - src/fault.rs
+      - src/fault/**
+      - tests/fault_native.rs
+      - scripts/fault-native-vm.sh
+      - .github/workflows/fault-vm.yml
+  schedule:
+    - cron: "30 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  vm:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - riscv64gc-unknown-linux-gnu
+          - powerpc64le-unknown-linux-gnu
+          - s390x-unknown-linux-gnu
+        from: [0, 4, 8, 12]
+        include:
+          - target: riscv64gc-unknown-linux-gnu
+            packages: gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-system-misc
+          - target: powerpc64le-unknown-linux-gnu
+            packages: gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross qemu-system-ppc
+          - target: s390x-unknown-linux-gnu
+            packages: gcc-s390x-linux-gnu libc6-dev-s390x-cross qemu-system-misc
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 120
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends curl ca-certificates git gcc libc6-dev \
+            cpio ${{ matrix.packages }}
+      - uses: actions/checkout@v7
+      - run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+            --default-toolchain stable -t ${{ matrix.target }}
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: scripts/fault-native-vm.sh ${{ matrix.target }}
+        env:
+          SHARDS: 16
+          SHARD_FROM: ${{ matrix.from }}
+          SHARD_COUNT: 4
+          CPUS: 1
+          MEMORY: 2G

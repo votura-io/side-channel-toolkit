@@ -200,6 +200,27 @@ pub struct Program {
     regions: Vec<(u32, Vec<u8>, bool)>,
     symbols: HashMap<String, u32>,
     steps: usize,
+    poison: Option<Poison>,
+}
+
+/// What [`Program::set_poison`] sets.
+#[derive(Debug, Clone)]
+struct Poison {
+    entry: u32,
+    arguments: usize,
+    values: Vec<u32>,
+}
+
+/// The registers that hold none of the first `arguments` arguments, the stack pointer, the return
+/// address or a pointer that the code relies on: r0 to r12 on Arm, x5 to x31 on RISC-V, but the
+/// arguments.
+fn poisonable(config: Config, arguments: usize) -> Vec<u8> {
+    match config {
+        Config::Thumb(_) => (arguments.min(4) as u8..13).collect(),
+        Config::Rv32(_) => (5u8..32)
+            .filter(|&r| !(10..10 + arguments.min(8) as u8).contains(&r))
+            .collect(),
+    }
 }
 
 /// An argument of a call: a word, or bytes that the call gets a pointer to.
@@ -656,6 +677,7 @@ impl Program {
             regions,
             symbols,
             steps: STEPS,
+            poison: None,
         })
     }
 
@@ -669,6 +691,21 @@ impl Program {
     /// that a fault that makes a loop endless costs little.
     pub fn set_step_limit(&mut self, steps: usize) {
         self.steps = steps;
+    }
+
+    /// From now on, each call sets every register that holds none of the first `arguments`
+    /// arguments of the function at `entry`, the stack pointer, the return address or a pointer
+    /// that the code relies on (gp and tp on RISC-V) to `values` in turn when it reaches `entry`,
+    /// and gives them back, but the register of the result, when the function returns: what its
+    /// caller may have left there, such as the pass code of another check or a pointer to the
+    /// other operand, for a campaign of faults that make the function read one of them, which
+    /// the zeros of a fresh call hide. No `values` ends it.
+    pub fn set_poison(&mut self, entry: u32, arguments: usize, values: &[u32]) {
+        self.poison = (!values.is_empty()).then(|| Poison {
+            entry: entry & !1,
+            arguments,
+            values: values.to_vec(),
+        });
     }
 
     /// The address of a function, without the Thumb bit.
@@ -817,6 +854,14 @@ impl Program {
         let mut bus = Bus::new(memory);
         let mut k = 0usize;
         let mut written: Vec<u8> = Vec::new();
+        // The registers that the poison replaced and the return address, from its entry to its
+        // return, once.
+        let (link, result) = match self.config {
+            Config::Thumb(_) => (14u8, 0u8),
+            Config::Rv32(_) => (1, 10),
+        };
+        let mut saved: Option<(Vec<(u8, u32)>, u32)> = None;
+        let mut poisoned = false;
         while core.pc() != RETURN {
             if k >= self.steps {
                 return Err(Error::new(std::format!(
@@ -825,6 +870,26 @@ impl Program {
                 )));
             }
             let address = core.pc();
+            if let Some(poison) = &self.poison {
+                if !poisoned && address == poison.entry {
+                    poisoned = true;
+                    let regs = poisonable(self.config, poison.arguments);
+                    let kept = regs.iter().map(|&r| (r, *core.register(r))).collect();
+                    saved = Some((kept, *core.register(link) & !1));
+                    for (n, &r) in regs.iter().enumerate() {
+                        *core.register(r) = poison.values[n % poison.values.len()];
+                    }
+                } else if let Some((kept, back)) = &saved
+                    && address == *back
+                {
+                    for &(r, value) in kept {
+                        if r != result {
+                            *core.register(r) = value;
+                        }
+                    }
+                    saved = None;
+                }
+            }
             let size = core.size(&bus).map_err(|stop| stopped(function, stop))?;
             let (mut skip, mut load, mut store, mut corrupt) = (false, None, None, 0u32);
             let mut invert = false;

@@ -1,20 +1,26 @@
 #!/bin/sh
 # The native fault campaigns of tests/fault_native.rs on an architecture that QEMU emulates, in a
-# virtual machine, since QEMU's user mode has no ptrace: builds the test statically for TARGET,
-# puts it with busybox into an initramfs whose init runs it, boots Debian's kernel for the
-# architecture under qemu-system, prints what the test prints and exits with its exit code.
+# virtual machine, since QEMU's user mode has no ptrace: builds the test statically for TARGET, puts
+# it with busybox into an initramfs whose init runs it, boots Debian's kernel for the architecture
+# under qemu-system, prints what the test prints and exits with its exit code.
 #
 #   scripts/fault-native-vm.sh TARGET [--portable] [TEST ...]
 #
-# TARGET is riscv64gc-unknown-linux-gnu, powerpc64le-unknown-linux-gnu or s390x-unknown-linux-gnu.
+# TARGET is riscv64gc-unknown-linux-gnu, powerpc64le-unknown-linux-gnu, s390x-unknown-linux-gnu or
+# aarch64-unknown-linux-gnu, which CI runs natively, for a machine of another architecture.
 # --portable measures the compiled code (RUSTFLAGS="--cfg side_channel_toolkit_portable"), TEST
 # names select tests as the test harness does. Runs as root on Debian trixie, with the cross C
-# compiler of TARGET, qemu-system-misc (RISC-V and s390x) or qemu-system-ppc, cpio and gzip: it
-# adds the architecture to dpkg and downloads its kernel and busybox-static once, into WORK
-# (target/fault-vm). SHARDS (1) virtual machines run side by side, each with every SHARDS-th fault
-# (FAULT_NATIVE_SHARD), CPUS processors (all of the host's, shared) and MEMORY (2G): several small
-# machines use the host better than one large one, whose processors QEMU makes wait for each other
-# whenever the guest flushes the translations of all of them, at every fork and exit.
+# compiler of TARGET, qemu-system-misc (RISC-V and s390x), qemu-system-ppc or qemu-system-arm
+# (AArch64), cpio and gzip: it adds the architecture to dpkg and downloads its kernel and
+# busybox-static once, into WORK (target/fault-vm). The faults are shared out among SHARDS (1)
+# shards, each every SHARDS-th fault (FAULT_NATIVE_SHARD), and this run boots SHARD_COUNT (all)
+# virtual machines side by side for the shards from SHARD_FROM (0), so that several runs can share a
+# campaign, each with CPUS processors (1) and MEMORY (2G): several small machines use the host
+# better than one large one, whose processors QEMU makes wait for each other whenever the guest
+# flushes the translations of all of them, at every fork and exit. Machines of two processors lost
+# forked children to segmentation faults before they ran on s390x, and on RISC-V 64 and PowerPC 64
+# lost workers of the test to SIGKILL or waited for ever in some shards, for causes not found:
+# machines of one processor ran those shards through.
 set -eu
 
 target=$1
@@ -26,10 +32,16 @@ if [ "${1:-}" = --portable ]; then
 fi
 work=${WORK:-target/fault-vm}
 shards=${SHARDS:-1}
-cpus=${CPUS:-$(( ($(nproc) + shards - 1) / shards ))}
+from=${SHARD_FROM:-0}
+count=${SHARD_COUNT:-$shards}
+cpus=${CPUS:-1}
 memory=${MEMORY:-2G}
 
 case $target in
+aarch64-unknown-linux-gnu)
+    arch=arm64 flavor=arm64 gcc=aarch64-linux-gnu-gcc console=ttyAMA0
+    qemu="qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nic none"
+    ;;
 riscv64gc-unknown-linux-gnu)
     arch=riscv64 flavor=riscv64 gcc=riscv64-linux-gnu-gcc console=ttyS0
     qemu="qemu-system-riscv64 -machine virt -bios default"
@@ -53,7 +65,8 @@ tests=${*:+ $*}
 linker_var=CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_LINKER
 binary=$(env "$linker_var=$gcc" RUSTFLAGS="$rustflags" cargo test --locked --release \
     --target "$target" --features asmcheck,lock --test fault_native --no-run \
-    --message-format=json | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1)
+    --message-format=json | sed -n 's/.*"executable":"\([^"]*\/fault_native-[^"]*\)".*/\1/p' |
+    tail -n 1)
 test -n "$binary"
 
 # The kernel and busybox of the architecture, once.
@@ -101,20 +114,21 @@ boot() {
         -kernel "$kernel" -initrd "$work/$arch.initrd" \
         -append "console=$console rdinit=/init quiet loglevel=1$shard"
 }
-if [ "$shards" -eq 1 ]; then
-    boot 0 | tee "$work/$arch.0.log"
+last=$((from + count))
+if [ "$count" -eq 1 ]; then
+    boot "$from" | tee "$work/$arch.$from.log"
 else
-    k=0
-    while [ "$k" -lt "$shards" ]; do
+    k=$from
+    while [ "$k" -lt "$last" ]; do
         boot "$k" > "$work/$arch.$k.log" 2>&1 &
         k=$((k + 1))
     done
     wait
 fi
 status=0
-k=0
-while [ "$k" -lt "$shards" ]; do
-    if [ "$shards" -gt 1 ]; then
+k=$from
+while [ "$k" -lt "$last" ]; do
+    if [ "$count" -gt 1 ]; then
         echo "fault-native-vm: shard $k of $shards"
         cat "$work/$arch.$k.log"
     fi
