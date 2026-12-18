@@ -62,27 +62,32 @@
 //!   functions of the file, direct ones and those through the global offset table of a shared
 //!   library, where x86-64 Linux calls a function of another crate, to a depth of 16. On 32-bit
 //!   Arm and RISC-V it follows direct calls (`bl`, `blx`, `jal`, and the `auipc` and `jalr` of a
-//!   far call) but not those through a procedure linkage table.
-//! - It tracks the stack byte by byte through every register that holds an address on it, the
-//!   stack pointer, the frame pointer, an address computed from them or spilled and loaded back,
-//!   and memory elsewhere as secret as a whole: a function that loads a pointer to memory away from
-//!   the stack and follows it reads at a secret address in its eyes. An address on the stack plus
-//!   an index takes the places that the values of the index give, where the checker knows them:
-//!   it follows small sets of values of registers and spilled words, constants and the counters of
+//!   far call) but not those through a procedure linkage table. In an object file it follows a
+//!   call that a relocation names into a function of the file, as the linker would link it.
+//! - It tracks the stack byte by byte through every register that holds an address on it, the stack
+//!   pointer, the frame pointer, an address computed from them or spilled and loaded back, and
+//!   memory elsewhere as secret as a whole: a function that loads a pointer to memory away from the
+//!   stack and follows it reads at a secret address in its eyes. An address on the stack plus an
+//!   index takes the places that the values of the index give, where the checker knows them: it
+//!   follows small sets of values of registers and spilled words, constants and the counters of
 //!   loops with constant bounds, narrowed at the branches that test them, also after the register
 //!   compared changes, and in their copies made by `mov` (`mv` on RISC-V). It keeps the passes of a
 //!   loop apart, up to 1,024 states at the head of a block, by their exact addresses on the stack
 //!   and the values of their counters, then by their addresses alone, so that an address stepped
 //!   with a counter stays exact, and two exact addresses compare as their offsets do, so that a
-//!   loop that steps a pointer to the end of its array stops there. With more than 16,384 states
-//!   in a function, every head keeps one. An address plus an index of unknown value may point
-//!   anywhere on the stack: a secret stored there makes the whole stack secret, a cause of false
-//!   findings in loops over arrays on the stack that it cannot bound. A call that gets an address
-//!   on the stack may write from there up. A function that aligns its stack pointer down, as
-//!   `and rsp, -32` does on x86-64, `and sp, x9, #-32` on AArch64, `bfc`, `bic` or a shift right
-//!   and back left on 32-bit Arm and `andi sp, sp, -32` on RISC-V, keeps the words that it
-//!   addresses from it apart, and what the checker knew of the stack before may lie up to 31 bytes
-//!   higher.
+//!   loop that steps a pointer to the end of its array stops there. With more than 16,384 states in
+//!   a function, every head keeps one. An address plus an index of unknown value may point anywhere
+//!   on the stack: a secret stored there makes the whole stack secret, a cause of false findings in
+//!   loops over arrays on the stack that it cannot bound. A call that gets exact addresses on the
+//!   stack, the checker follows with those addresses moved to a region of their own, which holds
+//!   what the caller knows of its stack, and places again what the callee wrote there: the bytes
+//!   that it wrote, secret or not, and the addresses that it left. A call that it does not follow,
+//!   that gets an address not known exactly, or whose callee writes above its frame at a place not
+//!   known exactly, may write from the lowest address that it gets up and through the addresses
+//!   that the stack holds. A function that aligns its stack pointer down, as `and rsp, -32` does on
+//!   x86-64, `and sp, x9, #-32` on AArch64, `bfc`, `bic` or a shift right and back left on 32-bit
+//!   Arm and `andi sp, sp, -32` on RISC-V, keeps the words that it addresses from it apart, and
+//!   what the checker knew of the stack before may lie up to 31 bytes higher.
 //! - It assumes that a function writes no stack object out of its bounds: no store through a
 //!   computed address reaches the words where the function saved a register that it restores, its
 //!   return address among them, so that a return is no branch on a secret.
@@ -196,16 +201,40 @@ struct Callee<'a> {
     address: u64,
 }
 
-/// What a function reveals, with the functions that it calls, and whether it may return a secret.
+/// What a function reveals, with the functions that it calls, whether it may return a secret, and
+/// what it leaves on the stack above its frame.
 #[derive(Clone, Default)]
 struct Summary {
     /// The findings by address and kind, one of each however many states of the analysis reach
     /// the instruction and however many paths of calls lead to it: the first that it meets.
     findings: BTreeMap<(u64, Kind), Finding>,
     returns_secret: bool,
+    /// The stack at its returns, joined, which its callers place again
+    /// ([`stack::Stack::call_with`]).
+    exit: Option<stack::Stack>,
+    /// Whether it may leave by a way that the analysis does not follow, an indirect jump, so that
+    /// the stack at its returns does not say all that it wrote.
+    unplaced: bool,
 }
 
 impl Summary {
+    /// Joins the stack at a return.
+    fn exit(&mut self, stack: &stack::Stack) {
+        match &mut self.exit {
+            Some(s) => s.join(stack),
+            None => self.exit = Some(stack.clone()),
+        }
+    }
+
+    /// The stack at its returns, for a caller to place again, if it says all that it wrote.
+    fn effect(&self) -> Option<&stack::Stack> {
+        if self.unplaced {
+            None
+        } else {
+            self.exit.as_ref()
+        }
+    }
+
     /// Adds a finding of `kind` at `address`, with the instruction that `text` gives, unless the
     /// summary has one.
     fn add(&mut self, address: u64, kind: Kind, text: impl FnOnce() -> String) {
@@ -325,11 +354,32 @@ impl Helper {
     }
 }
 
+/// What the relocation of an object file at a call names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Site {
+    /// A helper of the compiler's runtime that the checker knows by name.
+    Helper(Helper),
+    /// A function of the file, at the address that the analysis gives it, Thumb code if the flag
+    /// says so (32-bit Arm).
+    Function(u64, bool),
+    /// A function that the file does not have.
+    Outside,
+}
+
+impl Site {
+    /// The helper that the site names, if one.
+    fn helper(self) -> Option<Helper> {
+        match self {
+            Site::Helper(h) => Some(h),
+            _ => None,
+        }
+    }
+}
+
 /// The relocation of an object file at a call at `pc` to `target`: at the call itself (Arm,
 /// AArch64), at the `auipc` that its target names (RISC-V), or at the field after the opcode
-/// (x86-64). `Some(Some(helper))` for a helper of the runtime, `Some(None)` for another function,
-/// `None` for a call without one.
-type Helpers<'a> = dyn Fn(u64, u64) -> Option<Option<Helper>> + 'a;
+/// (x86-64). `None` for a call without one.
+type Helpers<'a> = dyn Fn(u64, u64) -> Option<Site> + 'a;
 
 /// A file that the checker cannot read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,12 +463,14 @@ fn check_with<'a>(
 /// name `select` accepts, in the order of their symbols.
 ///
 /// A function is a symbol of code. ELF gives its size, and in Mach-O, which does not, a function
-/// ends where the next symbol of its section begins. In an executable or a library, the analysis
-/// follows a direct call or a tail call into another function of the file: it analyzes the callee
-/// with the argument registers that hold a secret at the call, adds the callee's findings to the
-/// caller's, and takes the callee's results as secret if it may return one. In an object file, whose
-/// calls wait for relocations, a call is a finding, as is a call that the analysis cannot follow:
-/// an indirect one, one out of the file, or one too deep or recursive.
+/// ends where the next symbol of its section begins. The analysis follows a direct call or a tail
+/// call into another function of the file, in an object file the one that the relocation of the
+/// call names: it analyzes the callee with the argument registers that hold a secret at the call
+/// and what the caller knows of the stack that it passes, adds the callee's findings to the
+/// caller's, takes the callee's results as secret if it may return one, and places what the
+/// callee wrote on the caller's stack (module docs). A call that the analysis cannot follow is a
+/// finding: an indirect one, one out of the file that is no helper of the runtime, or one too deep
+/// or recursive.
 pub fn check_object(
     data: &[u8],
     mut select: impl FnMut(&str) -> bool,
@@ -497,15 +549,18 @@ pub fn check_object(
         }
     }
 
-    // Calls are followed by address in a linked file, where addresses are unique.
+    // Calls are followed by address. In a linked file addresses are unique. In an object file
+    // each section starts at 0, so the analysis gives each section a base of its own, the index
+    // of the section above bit 32, and the address of a function there is its base plus its
+    // offset in the section.
     let linked = file.kind() != object::ObjectKind::Relocatable;
-    let by_address: BTreeMap<u64, (&str, &[u8])> = if linked {
-        code.iter()
-            .map(|(&(_, address), &(names, bytes))| (address, (names[0].as_str(), bytes)))
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
+    let base = |section: usize| if linked { 0 } else { (section as u64) << 32 };
+    let by_address: BTreeMap<u64, (&str, &[u8])> = code
+        .iter()
+        .map(|(&(section, address), &(names, bytes))| {
+            (base(section) + address, (names[0].as_str(), bytes))
+        })
+        .collect();
     let resolve = |target: u64| {
         by_address.get(&target).map(|&(name, code)| Callee {
             name,
@@ -544,25 +599,42 @@ pub fn check_object(
     }
     let pointer = |slot: u64| pointers.get(&slot).copied();
 
-    // The functions that an object file calls by relocation, by the section and offset of the
-    // relocation that names them, with the helper of the runtime that it is, if one.
-    let mut helper_sites: BTreeMap<(usize, u64), Option<Helper>> = BTreeMap::new();
+    // The functions that an object file calls by relocation, by the address of the relocation
+    // that names them in the analysis: a helper of the runtime, a function of the file, which
+    // the analysis follows there, or one out of the file.
+    let mut sites: BTreeMap<u64, Site> = BTreeMap::new();
     if !linked {
         for section in file.sections() {
             for (offset, relocation) in section.relocations() {
                 let object::RelocationTarget::Symbol(index) = relocation.target() else {
                     continue;
                 };
-                let Some(name) = file.symbol_by_index(index).ok().and_then(|s| s.name().ok())
-                else {
+                let Ok(symbol) = file.symbol_by_index(index) else {
                     continue;
                 };
+                let Ok(name) = symbol.name() else { continue };
                 let name = if macho {
                     name.strip_prefix('_').unwrap_or(name)
                 } else {
                     name
                 };
-                helper_sites.insert((section.index().0, offset), Helper::named(name));
+                let site = if let Some(helper) = Helper::named(name) {
+                    Site::Helper(helper)
+                } else {
+                    let address = if arm {
+                        symbol.address() & !1
+                    } else {
+                        symbol.address()
+                    };
+                    match symbol.section_index() {
+                        Some(s) if !symbol.is_undefined() && code.contains_key(&(s.0, address)) => {
+                            let thumb = thumb.get(&(s.0, address)).copied().unwrap_or(false);
+                            Site::Function(base(s.0) + address, thumb)
+                        }
+                        _ => Site::Outside,
+                    }
+                };
+                sites.insert(base(section.index().0) + offset, site);
             }
         }
     }
@@ -584,9 +656,22 @@ pub fn check_object(
         let helper = |pc: u64, target: u64| {
             [pc, pc + 1, target]
                 .iter()
-                .find_map(|&at| helper_sites.get(&(section, at)).copied())
+                .find_map(|&at| sites.get(&at).copied())
         };
-        let findings = check_with(arch, bytes, address, &resolve, &pointer, &helper);
+        let mut findings = check_with(
+            arch,
+            bytes,
+            base(section) + address,
+            &resolve,
+            &pointer,
+            &helper,
+        );
+        // In an object file, the addresses within the sections, as a disassembler gives them.
+        if !linked {
+            for f in &mut findings {
+                f.address &= u64::from(u32::MAX);
+            }
+        }
         for (name, demangled) in chosen {
             functions.push(Function {
                 name: name.clone(),

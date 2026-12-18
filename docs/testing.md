@@ -12,17 +12,24 @@ pass.
   report nothing for the 1661 clean cases and must report each of the 247 leaky twins, which are
   variable-time versions of the same operations. Each report is tied to its case through
   Memcheck's error count.
-- **Assembly checker.** `ct-asmcheck` reads every primitive on every integer type in release
-  builds on x86-64 and arm64 Linux and on macOS, with both back ends. Probes with a planted leak
-  of each kind must be reported. On Thumb-1, Thumb-2 (with and without NEON), A32, RV32 and RV64 it
-  reads the probes of `embedded/probes` as object files, on Rust 1.85 and stable with both back
-  ends: none of the 67 to 74 probes may have a finding, the masking, the masking modulo q and the
-  shuffle's drawing among them, and each of the 8 leaky twins (a branch, a loop, an early exit, a
-  secret index, a division, a remainder modulo q, a branch on a share, a shuffle that swaps at a
-  random index) must have one (`scripts/asmcheck-probes.sh`). Its decoding of RISC-V matched
-  llvm-objdump on 143 instructions of every kind it reads, and its tests run machine code that
-  LLVM assembled for each case: conditional execution in an `IT` block and in A32, the stack,
-  loops, table branches, and the vector unit.
+- **Assembly checker.** `ct-asmcheck` reads every primitive on every integer type in release builds
+  on x86-64 and arm64 Linux and on macOS, with both back ends. Probes with a planted leak of each
+  kind must be reported. On Thumb-1, Thumb-2 (with and without NEON), A32, RV32 and RV64 it reads
+  the probes of `embedded/probes` as object files, on Rust 1.95 and stable with both back ends: none
+  of the 68 to 70 probes may have a finding, the masking, the masking modulo q and the shuffle's
+  drawing among them, and each of the 9 leaky twins (a branch, a loop, an early exit, a secret
+  index, a division, a remainder modulo q, a branch on a share, a shuffle that swaps at a random
+  index, an index that a callee wrote) must have one (`scripts/asmcheck-probes.sh`). Since 0.2.5 it
+  follows a call that an object file names by a relocation and places what the callee writes on the
+  caller's stack: a callee out of line writes a secret into an array on the stack, the twin loads at
+  an index from that word and must be reported, and a probe that loads at an index from another word
+  of the array must not be, on every target of both sets. The checker of 0.2.4 flagged that probe,
+  since it took the stack above the array as written by the callee, and with the old rule for
+  followed calls put back it fails again on AArch64, Cortex-M0 and RISC-V 64, as do the probes of
+  the masking modulo q on 32-bit Arm, which run there now. Its decoding of RISC-V matched
+  llvm-objdump on 143 instructions of every kind it reads, and its tests run machine code that LLVM
+  assembled for each case: conditional execution in an `IT` block and in A32, the stack, loops,
+  table branches, and the vector unit.
 - **Microcontrollers.** A bare-metal test runs every primitive on every integer type against
   plain Rust under qemu-system on a Cortex-M0, M3, M4 and M33 and on RV32, with both back ends
   (`scripts/qemu-system-test.sh`). On RV32 it also counts the instructions each primitive retires
@@ -104,9 +111,10 @@ guarantees from Apple.
   refresh and both conversions of the Boolean and arithmetic masking with two and three shares of
   `u32` and `u64` in `embedded/probes`, the assembly of the Cortex-M0 among them, with a branch on a
   share as the twin, and the gadgets modulo q too: on 32-bit Arm, where the functions that build a
-  masking modulo q stay out of line, it reads those functions by their names, their assembly in
-  them, and the product and the conversion to Boolean shares, which are inlined, in probes that
-  get their maskings by reference.
+  masking modulo q stay out of line, it follows the calls into them, which an object file names by
+  relocations, and places what they write on the stack of the probe (0.2.5, before which it read
+  those functions by their names), and it also reads the product and the conversion to Boolean
+  shares of two shares, which are inlined, in probes that get their maskings by reference.
 
   Adding the Boolean probes found that the checker itself missed leaks, from 0.1.3 on: its model
   of the stack recorded a store only through the stack or the frame pointer, so a secret stored

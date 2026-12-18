@@ -178,6 +178,30 @@ pub extern "C" fn ct_leaky_in_callee(i: &u64, o: &mut u64) {
     *o = branch_through(i);
 }
 
+/// A function out of line that writes a secret into an array on its caller's stack.
+#[inline(never)]
+fn put_secret(slot: &mut [u64; 4], a: &u64) {
+    slot[1] = *a;
+}
+
+/// A load at an index that a callee wrote into an array on the stack: the checker places the
+/// writes of the callee through the address that it got.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_leaky_index_from_callee(table: &[u64; 16], a: &u64, o: &mut u64) {
+    let mut slot = [0u64; 4];
+    put_secret(&mut slot, a);
+    *o = table[(slot[1] & 15) as usize];
+}
+
+/// A load at an index in a word of the same array that the callee does not write: no finding,
+/// where the checker took the whole stack from the array up as written by the callee up to 0.2.4.
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_probe_index_beside_callee(table: &[u64; 16], a: &u64, o: &mut u64) {
+    let mut slot = [0u64; 4];
+    put_secret(&mut slot, a);
+    *o = table[(slot[2] & 15) as usize] ^ slot[1];
+}
+
 /// A branch on a secret.
 #[unsafe(no_mangle)]
 pub extern "C" fn ct_leaky_branch(i: &[u64; 3], o: &mut u64) {

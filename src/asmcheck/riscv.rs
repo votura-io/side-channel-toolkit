@@ -16,7 +16,7 @@ use std::vec::Vec;
 use super::blocks::{Analysis, Key, Next};
 use super::stack::{self, Place, Stack, join_places};
 use super::values::{self, Comparison, Cond, Moves, Values, join_value_maps, truncate};
-use super::{Callee, Finding, Helper, Helpers, Kind, Summary};
+use super::{Callee, Finding, Helper, Helpers, Kind, Site, Summary};
 
 /// Register ids: 0 to 31 the integer registers, `x0` always zero, and 32 to 63 the floating-point
 /// registers.
@@ -1637,8 +1637,23 @@ fn step(
     } else {
         Vec::new()
     };
+    // The exact addresses on the stack among them, by argument and from the lowest, which the
+    // callee's analysis gets in a region of their own, when every one is exact (stack::REGION).
+    let exact: Vec<(u8, i64)> = ARGUMENTS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &r)| match st.place(r) {
+            Some(Place::At(k)) => Some((i as u8, k)),
+            _ => None,
+        })
+        .collect();
+    let base = exact.iter().map(|&(_, k)| k).min().unwrap_or(0);
+    let all_exact = exact.len() == passed.len();
+    // What the callee leaves on the stack above its frame, where its analysis says all of it.
+    let mut effect: Option<Stack> = None;
     let mut returns_secret = true;
-    let helper = call.and_then(|target| (calls.helper)(pc, target)).flatten();
+    let site = call.and_then(|target| (calls.helper)(pc, target));
+    let helper = site.and_then(Site::helper);
     if let Some(h) = helper {
         found.extend(h.findings(&|i| st.secret(ARGUMENTS[i])));
     } else if let Some(target) = call {
@@ -1649,10 +1664,28 @@ fn step(
                 .filter(|&r| st.secret(r))
                 .collect(),
             incoming_secret: st.stack.any_secret(),
+            stack_args: if all_exact {
+                exact.iter().map(|&(i, k)| (i, k - base)).collect()
+            } else {
+                Vec::new()
+            },
+            seed: (all_exact && !exact.is_empty()).then(|| st.stack.seed(stack::REGION - base)),
+            escaped: st.stack.holds_addresses(),
         };
-        match calls.follow(target, entry) {
+        // A relocation names the function that an object file calls: one of the file, which the
+        // analysis follows at the address that it gives it, or one out of the file.
+        let followed = match site {
+            Some(Site::Function(t, _)) => calls.follow(t, entry),
+            Some(Site::Outside) => None,
+            _ => calls.follow(target, entry),
+        };
+        match followed {
             Some(summary) => {
                 returns_secret = summary.returns_secret;
+                if all_exact {
+                    effect = summary.effect().cloned();
+                }
+
                 // Only where the analysis reports: its passes to the fixed point follow the call
                 // again for every state, and would copy every finding of the callee each time.
                 if report {
@@ -1683,7 +1716,10 @@ fn step(
         if !passed.is_empty() {
             st.slot_values.clear();
         }
-        st.stack.call(&passed, word);
+        match &effect {
+            Some(exit) => st.stack.call_with(&passed, base, exit, word),
+            None => st.stack.call(&passed, word),
+        }
     }
     (found, inherited)
 }
@@ -1730,6 +1766,8 @@ pub(super) struct Calls<'r, 'a> {
     rv64: bool,
     done: BTreeMap<(u64, Entry), Summary>,
     active: Vec<u64>,
+    /// The seeds with which the analysis followed each callee ([`stack::MAX_SEEDS`]).
+    seeds: BTreeMap<u64, usize>,
 }
 
 /// What a function receives secret: its argument registers that hold one, and whether the stack
@@ -1738,6 +1776,14 @@ pub(super) struct Calls<'r, 'a> {
 pub(super) struct Entry {
     regs: BTreeSet<u16>,
     incoming_secret: bool,
+    /// The arguments that hold an exact address on the stack, by their index, with their offsets
+    /// from the lowest of them, which the analysis puts at `stack::REGION`.
+    stack_args: Vec<(u8, i64)>,
+    /// What the caller knows of its stack, moved to the region, for those arguments.
+    seed: Option<stack::Seed>,
+    /// Whether the caller's words hold an address on the stack, or one escaped, which a load of
+    /// the callee may then give.
+    escaped: bool,
 }
 
 impl<'r, 'a> Calls<'r, 'a> {
@@ -1752,12 +1798,22 @@ impl<'r, 'a> Calls<'r, 'a> {
             rv64,
             done: BTreeMap::new(),
             active: Vec::new(),
+            seeds: BTreeMap::new(),
         }
     }
 
     /// The summary of the function at `target` when it receives `entry`, if the file has a
     /// function there that this analysis is not already inside of.
-    fn follow(&mut self, target: u64, entry: Entry) -> Option<&Summary> {
+    fn follow(&mut self, target: u64, mut entry: Entry) -> Option<&Summary> {
+        // Past `MAX_SEEDS` seeds for one callee, the coarse one.
+        if entry.seed.is_some() && !self.done.contains_key(&(target, entry.clone())) {
+            let n = self.seeds.entry(target).or_insert(0);
+            if *n >= stack::MAX_SEEDS {
+                entry.seed = Some(stack::Seed::coarse(entry.incoming_secret));
+            } else {
+                *n += 1;
+            }
+        }
         let key = (target, entry);
         if !self.done.contains_key(&key) {
             if self.active.contains(&target) || self.active.len() >= 16 {
@@ -1803,6 +1859,15 @@ pub(super) fn analyze(
 
     let mut start = State::entry(entry.incoming_secret);
     start.regs.extend(entry.regs.iter().copied());
+    for &(i, k) in &entry.stack_args {
+        start.set_place(ARGUMENTS[i as usize], Some(Place::At(stack::REGION + k)));
+    }
+    if let Some(seed) = &entry.seed {
+        start.stack.plant(seed);
+    }
+    if entry.escaped {
+        start.stack.assume_escaped();
+    }
     let word = if rv64 { 8 } else { 4 };
     // Steps the instruction at `offset`, with what it finds there, and says what follows it: a
     // branch narrows the values that it compares, on each edge.
@@ -1871,20 +1936,31 @@ pub(super) fn analyze(
     let mut summary = Summary::default();
     analysis.replay(|offset, st| {
         let pc = address + offset;
+        let mut ends = false;
         let (inst, _) = decode_at(offset);
         if let Some(inst) = &inst {
             let flow = flow(inst, pc, st);
             if flow == Flow::Return {
                 summary.returns_secret |= RESULTS.iter().any(|&r| st.secret(r));
+                ends = true;
             }
             // A tail call returns what its callee returns: secret, to be safe.
             if let Flow::Jump(t, false) = flow
                 && !(bounds.0..bounds.1).contains(&t)
             {
                 summary.returns_secret = true;
+                ends = true;
             }
         }
         let (next, kinds, inherited) = advance(offset, st, true);
+        // The stack where the function leaves: at a return, or at a tail call, whose callee the
+        // step placed.
+        if ends {
+            summary.exit(&st.stack);
+        }
+        if kinds.contains(&Kind::IndirectJump) {
+            summary.unplaced = true;
+        }
         let instruction = inst.map(|i| i.text).unwrap_or_default();
         for kind in kinds {
             summary.add(pc, kind, || instruction.clone());

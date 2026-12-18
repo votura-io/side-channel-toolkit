@@ -79,12 +79,10 @@ pub extern "C" fn p_spec_index(i: &usize, len: &usize) -> usize {
     spec::index(*i, *len)
 }
 
-/// The gadgets of `mask` modulo `Q`, on shares and random words read through pointers. Not on
-/// 32-bit Arm, where the masking modulo `Q` keeps the functions that build a masking out of line
-/// (`from_shares` and the operations on each share): an object file leaves calls to the linker,
-/// and ct-asmcheck reports every call into code that it does not have. There `modular_users`
-/// below makes those functions, which ct-asmcheck reads by their names.
-#[cfg(not(target_arch = "arm"))]
+/// The gadgets of `mask` modulo `Q`, on shares and random words read through pointers. On 32-bit
+/// Arm the functions that build a masking (`from_shares` and the operations on each share) stay
+/// out of line, and ct-asmcheck follows the calls into them that an object file leaves to the
+/// linker, through their relocations, and places what they write on the stack of the probe.
 mod modular {
     use side_channel_toolkit::mask::{Boolean, Modular};
 
@@ -196,60 +194,14 @@ mask_probes! {
     mask_u64_3: u64, 3,
 }
 
-/// Users of the masking modulo `Q` on 32-bit Arm, which keeps the functions that build a masking
-/// out of line there: ct-asmcheck reads those functions themselves (scripts/asmcheck-probes.sh),
-/// the assembly of `mask::arm` in them, not these users, whose calls of them an object file leaves
-/// to the linker.
+/// Probes of the masking modulo `Q` on 32-bit Arm on maskings that they get by reference.
 #[cfg(target_arch = "arm")]
-mod modular_users {
-    use side_channel_toolkit::mask::{Boolean, Modular};
+mod modular_arm {
+    use side_channel_toolkit::mask::Modular;
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn u_mod_mul_2(a: &[u32; 2], b: &[u32; 2], seed: &u64, o: &mut [u32; 2]) {
-        let a = Modular::<3329, 2>::from_shares(*a);
-        let b = Modular::<3329, 2>::from_shares(*b);
-        *o = *a.mul(&b, &mut super::generator(seed)).shares();
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn u_mod_linear_2(
-        a: &[u32; 2],
-        b: &[u32; 2],
-        c: &u32,
-        seed: &u64,
-        o: &mut [u32; 2],
-    ) {
-        let a = Modular::<3329, 2>::from_shares(*a);
-        let b = Modular::<3329, 2>::from_shares(*b);
-        let x = a.add(&b).sub(&b).neg().add_public(*c).mul_public(*c);
-        *o = *x.refresh(&mut super::generator(seed)).shares();
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn u_mod_to_boolean_2(a: &[u32; 2], seed: &u64, o: &mut [u32; 2]) {
-        let a = Modular::<3329, 2>::from_shares(*a);
-        *o = *a.to_boolean(&mut super::generator(seed)).shares();
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn u_mod_from_boolean_2(a: &[u16; 2], seed: &u64, o: &mut [u32; 2]) {
-        let b = Boolean::<u16, 2>::from_shares(*a);
-        *o = *b.to_modular::<3329>(&mut super::generator(seed)).shares();
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn u_mod_mul_3(a: &[u32; 3], b: &[u32; 3], seed: &u64, o: &mut [u32; 3]) {
-        let a = Modular::<8380417, 3>::from_shares(*a);
-        let b = Modular::<8380417, 3>::from_shares(*b);
-        *o = *a.mul(&b, &mut super::generator(seed)).shares();
-    }
-
-    // The product and the conversion to Boolean shares of two shares are inlined: probes of
-    // their own, on maskings that they get by reference, so that they call nothing out of line.
-    // With three shares the product stays out of line, and the script reads it by its name.
-
-    // With the portable back end the product of two shares is Rust, out of line, and read by its
-    // name.
+    // The product and the conversion to Boolean shares of two shares, on maskings that the probe
+    // gets by reference, in the probe itself. With the portable back end the product is Rust, out
+    // of line, as the probes of `modular` call it.
     #[cfg(not(side_channel_toolkit_portable))]
     #[allow(improper_ctypes_definitions)]
     #[unsafe(no_mangle)]
@@ -339,6 +291,31 @@ pub extern "C" fn l_early_exit(a: &[u8; 64], b: &[u8; 64], o: &mut usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn l_index(table: &[u32; 16], index: &usize, o: &mut u32) {
     *o = table[*index & 15];
+}
+
+/// A function out of line that writes a secret into an array on its caller's stack.
+#[inline(never)]
+fn put_secret(slot: &mut [u32; 4], a: &u32) {
+    slot[1] = *a;
+}
+
+/// A load at an index that a callee wrote into an array on the stack: ct-asmcheck places the
+/// writes of the callee through the address that it got.
+#[unsafe(no_mangle)]
+pub extern "C" fn l_index_from_callee(table: &[u32; 16], a: &u32, o: &mut u32) {
+    let mut slot = [0u32; 4];
+    put_secret(&mut slot, a);
+    *o = table[(slot[1] & 15) as usize];
+}
+
+/// A load at an index in a word of the same array that the callee does not write: no finding,
+/// where ct-asmcheck took the whole stack from the array up as written by the callee up to 0.2.4.
+/// A probe of the checker (`c_`), which calls a function, not one of a primitive.
+#[unsafe(no_mangle)]
+pub extern "C" fn c_index_beside_callee(table: &[u32; 16], a: &u32, o: &mut u32) {
+    let mut slot = [0u32; 4];
+    put_secret(&mut slot, a);
+    *o = table[(slot[2] & 15) as usize] ^ slot[1];
 }
 
 /// A division by a secret: an instruction where the processor has one, a call where it does not.

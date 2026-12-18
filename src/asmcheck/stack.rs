@@ -15,6 +15,11 @@
 //! its start. The model assumes that the function does not write out of the bounds of an object
 //! on the stack: no store reaches the words where the function saved the registers that it
 //! restores on return. Rust code keeps to this, and so does the code that rustc emits for it.
+//!
+//! A callee that a call gets exact addresses on the stack, the analysis follows with those
+//! addresses moved by the same amount to a region of their own, from [`REGION`] up, far above
+//! the callee's frame and the arguments that it gets on the stack, so that the stores of the
+//! callee through them land at offsets that the caller can place again ([`Stack::call_with`]).
 
 use std::collections::BTreeMap;
 use std::vec;
@@ -24,6 +29,42 @@ use super::values::Values;
 
 /// The most exact places that a range of places keeps: with more it is known from below only.
 const MAX_PLACES: i64 = 64;
+
+/// Where a callee's analysis puts the lowest of the exact addresses on the stack that its caller
+/// passes it, the others above it at their distances from it (module docs). Half of it lies
+/// between the callee's own arguments on the stack and the region, which no frame reaches.
+pub(super) const REGION: i64 = 1 << 40;
+
+/// The most seeds with which an analysis follows one callee: past them, with the coarse one, so
+/// that a caller whose stack changes at each pass of its analysis does not multiply its callees'.
+pub(super) const MAX_SEEDS: usize = 16;
+
+/// Far enough above a region to stand for all of the stack above a place in it.
+const TOP_OF_REGION: i64 = REGION * 1024;
+
+/// What a caller knows of its stack, moved to a callee's region (module docs): the bytes that may
+/// hold a secret and the words that hold an address on the stack, with where they point, all as
+/// offsets in the region. Ordered, to key the summaries of a callee by it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Seed {
+    secret: Vec<(i64, i64)>,
+    pointers: Vec<(i64, Place)>,
+}
+
+impl Seed {
+    /// The region all secret or all public, as `secret` says, and no address known in it: for a
+    /// callee that its analysis has followed with many seeds already.
+    pub(super) fn coarse(secret: bool) -> Seed {
+        Seed {
+            secret: if secret {
+                vec![(REGION / 2, TOP_OF_REGION)]
+            } else {
+                Vec::new()
+            },
+            pointers: Vec::new(),
+        }
+    }
+}
 
 /// The bytes by which an AND with `mask` may move an address down, if `mask` is -2^k for k of 1
 /// or more, as a function aligns its stack pointer with: 2^k - 1.
@@ -43,7 +84,7 @@ fn gcd(a: i64, b: i64) -> i64 {
 }
 
 /// Where an address on the stack points, by its offset from the stack pointer at entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Place {
     /// Exactly there.
     At(i64),
@@ -359,6 +400,14 @@ pub(super) struct Stack {
     /// How far above 0 the stack pointer at entry may lie, once the function aligned its stack
     /// pointer: the frame ends between 0 and this.
     top: i64,
+    /// The bytes that a store reached, secret or not, which a callee's caller takes as changed.
+    written: Bytes,
+    /// Whether a store or a call may have written above the frame at a place not known exactly,
+    /// which a caller cannot place again.
+    wild: bool,
+    /// Whether an address on the stack went where the analysis does not follow it since the
+    /// entry, which `escaped` may say from the start in a callee.
+    leaked: bool,
 }
 
 impl Stack {
@@ -369,6 +418,54 @@ impl Stack {
             incoming_from,
             ..Stack::default()
         }
+    }
+
+    /// Takes an address on the stack as escaped from the start: a callee of a caller whose words
+    /// hold addresses on the stack, or one of which escaped, may load one from where it reads.
+    pub(super) fn assume_escaped(&mut self) {
+        self.escaped = true;
+    }
+
+    /// What this stack knows, moved by `shift` to a callee's region: its secret bytes, the frame
+    /// up to its top where a secret may lie that the analysis does not place, all of the stack
+    /// above it if the caller's part counts as secret, and the words that hold an address on the
+    /// stack.
+    pub(super) fn seed(&self, shift: i64) -> Seed {
+        let mut secret = Bytes::default();
+        for (&lo, &hi) in &self.secret.0 {
+            secret.insert(lo + shift, hi + shift);
+        }
+        if let Some(f) = self.secret_from {
+            secret.insert(f + shift, self.top + shift);
+        }
+        if self.incoming_secret {
+            secret.insert(self.incoming_from + shift, TOP_OF_REGION);
+        }
+        if self.secret_all {
+            secret.insert(REGION / 2, TOP_OF_REGION);
+        }
+        Seed {
+            secret: secret.0.into_iter().collect(),
+            pointers: self
+                .pointers
+                .iter()
+                .map(|(&slot, &p)| (slot + shift, p.offset(shift)))
+                .collect(),
+        }
+    }
+
+    /// Puts what a caller knows into this callee's region.
+    pub(super) fn plant(&mut self, seed: &Seed) {
+        for &(lo, hi) in &seed.secret {
+            self.secret.insert(lo, hi);
+        }
+        self.pointers.extend(seed.pointers.iter().copied());
+    }
+
+    /// Whether a word of the stack holds an address on the stack, or one escaped: a callee may
+    /// then load such an address and write through it.
+    pub(super) fn holds_addresses(&self) -> bool {
+        self.escaped || !self.pointers.is_empty()
     }
 
     /// The words that hold an address on the stack at an exact place, for the partition of the
@@ -392,7 +489,9 @@ impl Stack {
     /// Whether some of the `size` bytes at offset `s` may hold a secret.
     pub(super) fn secret_at(&self, s: i64, size: i64) -> bool {
         let (lo, hi) = (s, s + size);
-        if self.secret.intersects(lo, hi) || (self.incoming_secret && hi > self.incoming_from) {
+        if self.secret.intersects(lo, hi)
+            || (self.incoming_secret && hi > self.incoming_from && lo < REGION / 2)
+        {
             return true;
         }
         // The bytes that a store at a place not known exactly may have reached, apart from saved
@@ -413,7 +512,7 @@ impl Stack {
         self.secret_all
             || self.secret.intersects(k, top)
             || (k < 0 && self.secret_from.is_some())
-            || (self.incoming_secret && top == i64::MAX)
+            || (self.incoming_secret && top == i64::MAX && k < REGION / 2)
     }
 
     /// A load of `size` bytes at `place`: whether the value may be secret, and where it points
@@ -469,6 +568,7 @@ impl Stack {
     ) {
         match place {
             Some(Place::At(s)) => {
+                self.written.insert(s, s + size);
                 if secret {
                     self.secret.insert(s, s + size);
                 } else if !conditional {
@@ -495,7 +595,7 @@ impl Stack {
                     Some(p) if size == word => {
                         self.pointers.insert(s, p.join_with(old));
                     }
-                    Some(_) => self.escaped = true,
+                    Some(_) => self.leak(),
                     None => {}
                 }
             }
@@ -503,6 +603,7 @@ impl Stack {
             // registers, which a store through an address with an index does not reach.
             Some(p @ Place::Range { .. }) => {
                 for o in p.offsets().unwrap_or_default() {
+                    self.written.insert(o, o + size);
                     if secret {
                         let saved = self.saved.clone();
                         self.secret.insert_except(o, o + size, &saved);
@@ -516,7 +617,7 @@ impl Stack {
                         Some(q) if size == word => {
                             self.pointers.insert(o, q.join_with(old));
                         }
-                        Some(_) => self.escaped = true,
+                        Some(_) => self.leak(),
                         None => {}
                     }
                 }
@@ -525,31 +626,42 @@ impl Stack {
                 if secret {
                     self.taint(k);
                 }
+                // From the caller's words up, a place that a caller cannot name.
+                if k >= 0 {
+                    self.wild = true;
+                }
                 for p in self.pointers.range_mut(k - word + 1..).map(|(_, p)| p) {
                     *p = Place::Anywhere;
                 }
                 if pointer.is_some() {
-                    self.escaped = true;
+                    self.leak();
                 }
             }
             Some(Place::Anywhere) => {
                 if secret {
                     self.secret_all = true;
                 }
+                self.wild = true;
                 for p in self.pointers.values_mut() {
                     *p = Place::Anywhere;
                 }
                 if pointer.is_some() {
-                    self.escaped = true;
+                    self.leak();
                 }
             }
             None => {
                 if pointer.is_some() {
-                    self.escaped = true;
+                    self.leak();
                 }
             }
         }
         self.forget_implied();
+    }
+
+    /// An address on the stack goes where the analysis does not follow it.
+    fn leak(&mut self) {
+        self.escaped = true;
+        self.leaked = true;
     }
 
     /// The words that hold an address on the stack and share a byte with the `size` bytes at `s`.
@@ -619,6 +731,10 @@ impl Stack {
                 Some(k) => self.taint(k),
                 None => self.secret_all = true,
             }
+            // A write from the caller's words up, or anywhere, that a caller cannot place.
+            if k.is_none_or(|k| k >= 0) {
+                self.wild = true;
+            }
         }
         // The words that a write through one of the places reaches, all at once: from the lowest
         // up, or every word if one place may be anywhere.
@@ -631,7 +747,53 @@ impl Stack {
             *q = Place::Anywhere;
         }
         // The callee may leave an address that it got where the caller loads it from later.
-        self.escaped = true;
+        self.leak();
+        self.forget_implied();
+    }
+
+    /// A call into a callee that the analysis followed, which got the exact addresses on the stack
+    /// at `passed`, the lowest at `base`, and whose analysis moved them by `REGION - base` (module
+    /// docs): `exit` is its stack at its returns. What it wrote from `REGION / 2` up lands here,
+    /// moved back, the bytes that may hold a secret, the words that it changed and the addresses
+    /// that it left in them. Anything else that it may have written above its own frame, through
+    /// an address not known exactly, or into the arguments that it got on the stack, leaves the
+    /// call as one that the analysis did not follow ([`Stack::call`]).
+    pub(super) fn call_with(&mut self, passed: &[Place], base: i64, exit: &Stack, word: i64) {
+        let half = REGION / 2;
+        if exit.wild
+            || exit.secret_all
+            || exit.written.intersects(0, half)
+            || exit.secret.intersects(0, half)
+            || exit.pointers.range(0..half).next().is_some()
+        {
+            self.call(passed, word);
+            return;
+        }
+        let shift = base - REGION;
+        // The words that it changed: what this frame knew of them is gone. Their old secrets stay
+        // possible, since a path of the callee may have left them.
+        for (&lo, &hi) in exit.written.0.range(half..) {
+            let (lo, hi) = (lo + shift, hi + shift);
+            let reached: Vec<i64> = self.overlapping(lo, hi - lo, word).collect();
+            for k in reached {
+                self.pointers.remove(&k);
+            }
+        }
+        for (&lo, &hi) in exit.secret.0.range(half..) {
+            self.secret.insert(lo + shift, hi + shift);
+        }
+        // The addresses that it left there: in this frame if they point into the region, and
+        // anywhere if they point into its own frame, which is gone, or are not known.
+        for (&slot, &p) in exit.pointers.range(half..) {
+            let q = match p.lowest() {
+                Some(k) if k >= half => p.offset(shift),
+                _ => Place::Anywhere,
+            };
+            self.pointers.insert(slot + shift, q);
+        }
+        if exit.leaked {
+            self.leak();
+        }
         self.forget_implied();
     }
 
@@ -662,6 +824,9 @@ impl Stack {
         self.escaped |= other.escaped;
         self.incoming_secret |= other.incoming_secret;
         self.top = self.top.max(other.top);
+        self.written.union(&other.written);
+        self.wild |= other.wild;
+        self.leaked |= other.leaked;
         self.forget_implied();
     }
 
@@ -677,6 +842,11 @@ impl Stack {
             secret.insert(lo, hi + by);
         }
         self.secret = secret;
+        let mut written = Bytes::default();
+        for (&lo, &hi) in &self.written.0 {
+            written.insert(lo, hi + by);
+        }
+        self.written = written;
         let mut saved = Bytes::default();
         for (&lo, &hi) in &self.saved.0 {
             saved.insert(lo + by, hi);
@@ -684,7 +854,7 @@ impl Stack {
         self.saved = saved;
         if !self.pointers.is_empty() {
             self.pointers.clear();
-            self.escaped = true;
+            self.leak();
         }
         self.top += by;
     }
@@ -881,6 +1051,143 @@ mod tests {
         }
         st.call(&[Place::At(16)], 8);
         assert!(st.secret_at(-56, 8));
+    }
+
+    #[test]
+    fn a_followed_call_writes_only_where_its_callee_did() {
+        // The caller passes the address -32 (the base) and keeps an address at -40 and one at -8,
+        // the second inside what it passed.
+        let mut caller = Stack::entry(false, 0);
+        caller.store(
+            Some(Place::At(-40)),
+            8,
+            false,
+            Some(Place::At(-64)),
+            8,
+            false,
+            false,
+        );
+        caller.store(
+            Some(Place::At(-8)),
+            8,
+            false,
+            Some(Place::At(-64)),
+            8,
+            false,
+            false,
+        );
+        // The callee's analysis: the address at REGION, a secret written 8 bytes above it, and a
+        // public word over the address that the caller kept at -8.
+        let mut exit = Stack::entry(false, 0);
+        exit.store(Some(Place::At(REGION + 8)), 8, true, None, 8, false, false);
+        exit.store(
+            Some(Place::At(REGION + 24)),
+            8,
+            false,
+            None,
+            8,
+            false,
+            false,
+        );
+        let mut after = caller.clone();
+        after.call_with(&[Place::At(-32)], -32, &exit, 8);
+        assert!(
+            after.secret_at(-24, 8),
+            "the word that the callee wrote with a secret"
+        );
+        assert!(
+            !after.secret_at(-32, 8) && !after.secret_at(-16, 8),
+            "words it did not write"
+        );
+        assert!(!after.secret_at(-40, 8), "below what it got");
+        assert_eq!(
+            after.load(Some(Place::At(-40)), 8, 8, false).1,
+            Some(Place::At(-64))
+        );
+        assert_eq!(
+            after.load(Some(Place::At(-8)), 8, 8, false).1,
+            None,
+            "overwritten"
+        );
+        // A store that the callee did not place exactly, or into the arguments that it got on
+        // the stack, leaves the call as one not followed: from -32 up.
+        for wild in [Place::From(REGION), Place::Anywhere, Place::At(16)] {
+            let mut exit = Stack::entry(false, 0);
+            exit.store(Some(wild), 8, true, None, 8, false, false);
+            let mut after = caller.clone();
+            after.call_with(&[Place::At(-32)], -32, &exit, 8);
+            assert!(after.secret_at(-16, 8), "{wild:?}");
+        }
+        // An address that it left: into what it got, placed again, into its own frame, anywhere.
+        let mut exit = Stack::entry(false, 0);
+        exit.store(
+            Some(Place::At(REGION)),
+            8,
+            false,
+            Some(Place::At(REGION + 16)),
+            8,
+            false,
+            false,
+        );
+        exit.store(
+            Some(Place::At(REGION + 8)),
+            8,
+            false,
+            Some(Place::At(-16)),
+            8,
+            false,
+            false,
+        );
+        let mut after = caller.clone();
+        after.call_with(&[Place::At(-32)], -32, &exit, 8);
+        assert_eq!(
+            after.load(Some(Place::At(-32)), 8, 8, false).1,
+            Some(Place::At(-16))
+        );
+        assert_eq!(
+            after.load(Some(Place::At(-24)), 8, 8, false).1,
+            Some(Place::Anywhere)
+        );
+        // An address that it let escape escapes in the caller too.
+        let mut exit = Stack::entry(false, 0);
+        exit.store(None, 8, false, Some(Place::At(REGION)), 8, false, false);
+        let mut after = caller.clone();
+        after.call_with(&[Place::At(-32)], -32, &exit, 8);
+        assert!(after.holds_addresses() && after.escaped);
+    }
+
+    #[test]
+    fn a_seed_gives_the_callee_what_the_caller_knows() {
+        let mut caller = Stack::entry(false, 0);
+        caller.store(Some(Place::At(-24)), 8, true, None, 8, false, false);
+        caller.store(
+            Some(Place::At(-16)),
+            8,
+            false,
+            Some(Place::At(-48)),
+            8,
+            false,
+            false,
+        );
+        let shift = REGION + 32;
+        let mut callee = Stack::entry(true, 0);
+        callee.plant(&caller.seed(shift));
+        // The region holds the caller's secret and its address, moved, and its other bytes are
+        // public, though the caller's part of the stack counts as secret below the region.
+        assert!(callee.secret_at(REGION + 8, 8));
+        assert!(!callee.secret_at(REGION + 16, 8) && !callee.secret_at(REGION, 8));
+        assert!(callee.secret_at(16, 8), "the arguments on the stack");
+        assert_eq!(
+            callee.load(Some(Place::At(REGION + 16)), 8, 8, false).1,
+            Some(Place::At(REGION - 16))
+        );
+        // A caller whose frame holds a secret from -40 up, or above it, seeds that much.
+        let mut caller = Stack::entry(true, 0);
+        caller.taint(-40);
+        let mut callee = Stack::entry(false, 0);
+        callee.plant(&caller.seed(shift));
+        assert!(callee.secret_at(REGION - 8, 8) && callee.secret_at(REGION + 64, 8));
+        assert!(!callee.secret_at(REGION - 16, 8));
     }
 
     #[test]

@@ -17,7 +17,9 @@ PowerPC 64, s390x and 32-bit x86 too, and the combination and the release on RV3
 gives a `Secret` of a byte array the fast wipe, and `wipe` is inlined. `wipe_stack` makes no call
 while it writes the stack, so that no frame of its own stays below the bytes that it overwrote: in
 0.2.3 and 0.2.4 it left 32 bytes of saved registers there on AArch64, which failed voleith's check
-of its stack on macOS. The minimum supported Rust version is 1.95.
+of its stack on macOS. `asmcheck` follows the calls of an object file and places what a callee
+writes on its caller's stack, which removes false findings after calls. The minimum supported Rust
+version is 1.95.
 
 ### Added
 
@@ -124,6 +126,21 @@ of its stack on macOS. The minimum supported Rust version is 1.95.
   calls on 16 targets in CI's job `probes`, and voleith's check passes with this on the M4. A wipe
   of 24 KiB of stack takes 0.33 µs on an Apple M4 and 0.31 µs on an AMD EPYC Milan, where 0.2.4's
   took 0.31 and 0.27 µs with `memset`. `stack_depth` paints with the same function.
+- `asmcheck` reported false findings after a call that got an address on the stack: it took the
+  stack from that address up as written by the callee with a secret, and after one such call every
+  later call as one that writes anywhere, so that an address spilled across the calls loaded back
+  as secret and every access through it was a finding. It now follows the callee with the exact
+  addresses on the stack that the caller passes moved to a region of their own, which holds what
+  the caller knows of its stack, and places again what the callee wrote there, the bytes, secret or
+  not, and the addresses that it left. A call that it does not follow, one that gets an address
+  not known exactly, and one whose callee writes above its frame at a place not known exactly keep
+  the old rule. In an object file it reported every call into a function of the same file as one
+  that it does not follow, which kept the probes of the masking modulo q, whose functions stay out
+  of line there, off 32-bit Arm: it follows the call that the relocation names, and the probes run
+  on 32-bit Arm. Both sets of probes have a callee that writes a secret into an array on the
+  caller's stack, a twin that loads at an index from that word, which must be reported, and a
+  probe that loads at an index from another word of the array, which 0.2.4 reported and which must
+  not be.
 - On 32-bit Arm, `release` let the secret out under one flipped bit when the caller left the pass
   code of another verdict in r8: the compiler moved the code into the register of the block with
   `mov r3, r0`, which the bit made `mov r3, r8`, and all four masks opened, in the simulation of
