@@ -136,9 +136,9 @@ default, makes the drops and `wipe_stack_after` wipe by themselves (`ENABLED`). 
   assembly that takes the address, where the crate has inline assembly, and by volatile writes
   elsewhere and in builds for Miri or MemorySanitizer. `SecretVec` also wipes the allocation it
   leaves when it grows and the values it drops when it shrinks. `wipe_stack` overwrites the stack
-  below its caller to a depth that `stack_depth` measures, by volatile writes in a frame of its own
-  with no call, so that no frame of its own stays below the bytes it overwrote, and `find_on_stack`
-  lets a test look for a secret left there. `Locked` keeps its pages out of swap, on Linux out of
+  below its caller to a depth that `stack_depth` measures, by stores in a frame of its own with no
+  call, so that no frame of its own stays below the bytes it overwrote, and `find_on_stack` lets a
+  test look for a secret left there. `Locked` keeps its pages out of swap, on Linux out of
   core dumps and, if asked, out of forked children, and on Windows out of the reports of Windows
   Error Reporting, and fails rather than hand out memory that is not locked or left out.
 - **Assumes.** The operating system honors the calls: `mlock`, `MADV_DONTDUMP`, `MADV_WIPEONFORK`

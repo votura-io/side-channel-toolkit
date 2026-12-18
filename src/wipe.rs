@@ -23,10 +23,11 @@
 //! [`wipe_stack`] overwrites the stack below its caller's frame, where the frames of the functions
 //! that the caller called kept their locals: copies of secrets that no type owns, such as the key
 //! schedule of a cipher or a hash state moved between frames (libsodium's `sodium_stackzero` does
-//! the same). It writes by volatile writes in its own frame, not by `memset`, since a call would
-//! leave its own frame below the bytes that the wipe overwrites. [`stack_depth`] measures how deep
-//! a computation writes, by painting the stack, so that a test can hold the wipe to a measured
-//! depth, and [`find_on_stack`] looks for a secret that a computation left there.
+//! the same). It writes with stores of its own, not with `memset`, since a call would leave a frame
+//! below the bytes that the wipe overwrites: one `rep stosb` on x86 and x86-64, pairs of words on
+//! AArch64 and volatile writes elsewhere. [`stack_depth`] measures how deep a computation writes,
+//! by painting the stack, so that a test can hold the wipe to a measured depth, and
+//! [`find_on_stack`] looks for a secret that a computation left there.
 //!
 //! The functions wipe whenever they are called. What wipes by itself, the drops of [`Scratch`],
 //! [`SecretVec`], [`Secret`] and [`Locked`], what a [`SecretVec`] leaves when it grows or shrinks,
@@ -118,7 +119,7 @@ unsafe fn fill_raw(ptr: *mut u8, len: usize, byte: u8) {
 /// Writes `byte` into `len` bytes from `ptr` by volatile writes, of `word`, which holds `byte` in
 /// each of its bytes, where the bytes are aligned to its size, and of single bytes at their ends,
 /// followed by a compiler fence. Inlined always: optimized code makes no call here, so that
-/// [`stack_area`] leaves no frame below its area.
+/// [`stack_area`], which uses it where it has no assembly, leaves no frame below its area.
 ///
 /// # Safety
 /// `ptr` is valid for writes of `len` bytes.
@@ -585,23 +586,235 @@ pub fn wipe_stack<const N: usize>() {
     stack_area::<N>(const { word_of(0) });
 }
 
+/// The area of [`stack_area`]: `N` bytes, and on x86 and x86-64 as many more as make it a whole
+/// number of 16, at the bottom of a frame that is never a single word there. The compiler makes a
+/// frame of one word with a push of a register, which would leave bytes of the caller's register
+/// beside an area of fewer bytes than a word: up to 7 of `rax` on Windows x86-64, and 3 of `eax`
+/// on x86 (the unit test below).
+#[cfg_attr(any(target_arch = "x86", target_arch = "x86_64"), repr(C, align(16)))]
+#[cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), repr(C))]
+struct Area<const N: usize>([u8; N]);
+
 /// Writes `word`, a byte in each of its bytes ([`word_of`]), into an area of `N` bytes of the stack
 /// right below the caller's frame, and returns the address of the area: one function for
 /// [`wipe_stack`] and [`stack_depth`], so that the bytes that a wipe overwrites are the ones that
 /// the measurement painted.
 ///
-/// By volatile writes in its own frame, not `memset`: optimized code makes no call here, so that
-/// no frame lands below the area. A call there leaves a return address and saved registers below
-/// it, which hold what the caller kept in its registers: 32 bytes on AArch64 in 0.2.3 and 0.2.4,
-/// where this function called the fill out of line and the fill called `memset`, and 16 bytes on
-/// x86-64 macOS under Rosetta with the fill inlined and `memset` called from here (the unit test
-/// below).
+/// By stores of its own, not `memset`: it makes no call, so that no frame lands below the area. A
+/// call there leaves a return address and saved registers below it, which hold what the caller
+/// kept in its registers: 32 bytes on AArch64 in 0.2.3 and 0.2.4, where this function called the
+/// fill out of line and the fill called `memset`, and 16 bytes on x86-64 macOS under Rosetta with
+/// the fill inlined and `memset` called from here (the unit test below). On the architectures
+/// where [`stack_depth`] runs, the fill is a block of assembly here: one `rep stosb` on x86 and
+/// x86-64, two pairs of words a pass on AArch64, and on 32-bit Arm, RISC-V and s390x single bytes
+/// up to an aligned address, words, then single bytes. Elsewhere, and in builds for Miri or
+/// MemorySanitizer, [`fill_volatile`]. The blocks are written here, not in a function inlined
+/// always, whose arguments would be locals of this frame in unoptimized code, between the
+/// caller's frame and the area, which would then lie lower than a measurement expects.
 #[inline(never)]
 fn stack_area<const N: usize>(word: usize) -> usize {
-    let mut area = MaybeUninit::<[u8; N]>::uninit();
+    let mut area = MaybeUninit::<Area<N>>::uninit();
     let ptr = area.as_mut_ptr().cast::<u8>();
-    // SAFETY: the area is `N` bytes, valid for writes.
-    unsafe { fill_volatile(ptr, N, word as u8, word) };
+    // The whole area, with the bytes that make it a whole number of 16 on x86 and x86-64.
+    let len = size_of::<Area<N>>();
+    // SAFETY: the instruction stores the `len` bytes of the area, counting up, since Rust clears
+    // the direction flag before a block of inline assembly, and sets no flag.
+    #[cfg(all(target_arch = "x86_64", not(any(miri, side_channel_toolkit_msan))))]
+    unsafe {
+        core::arch::asm!(
+            "rep stosb",
+            inout("rdi") ptr => _,
+            inout("rcx") len => _,
+            in("al") word as u8,
+            options(nostack, preserves_flags),
+        );
+    }
+    // SAFETY: as on x86-64.
+    #[cfg(all(target_arch = "x86", not(any(miri, side_channel_toolkit_msan))))]
+    unsafe {
+        core::arch::asm!(
+            "rep stosb",
+            inout("edi") ptr => _,
+            inout("ecx") len => _,
+            in("al") word as u8,
+            options(nostack, preserves_flags),
+        );
+    }
+    // SAFETY: the stores stay in the `len` bytes of the area: two pairs of words while 32 bytes or
+    // more are left, then single bytes. General registers only, which every AArch64 target has.
+    #[cfg(all(target_arch = "aarch64", not(any(miri, side_channel_toolkit_msan))))]
+    unsafe {
+        core::arch::asm!(
+            "cmp {n}, #32",
+            "b.lo 2f",
+            "1:",
+            "stp {w}, {w}, [{p}]",
+            "stp {w}, {w}, [{p}, #16]",
+            "add {p}, {p}, #32",
+            "sub {n}, {n}, #32",
+            "cmp {n}, #32",
+            "b.hs 1b",
+            "2:",
+            "cbz {n}, 4f",
+            "3:",
+            "strb {w:w}, [{p}], #1",
+            "subs {n}, {n}, #1",
+            "b.ne 3b",
+            "4:",
+            p = inout(reg) ptr => _,
+            n = inout(reg) len => _,
+            w = in(reg) word,
+            options(nostack),
+        );
+    }
+    // SAFETY: the stores stay in the `len` bytes of the area: single bytes up to an address aligned
+    // to 4, words while 4 bytes or more are left, then single bytes, since Cortex-M0 faults on a
+    // word at an address not aligned. Instructions that A32, Thumb-2 and Thumb-1 all have, on low
+    // registers in Thumb-1, where the compiler gives no other.
+    #[cfg(all(target_arch = "arm", not(any(miri, side_channel_toolkit_msan))))]
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "cmp {n}, #0",
+            "beq 4f",
+            "lsls {t}, {p}, #30",
+            "beq 2f",
+            "strb {w}, [{p}]",
+            "adds {p}, #1",
+            "subs {n}, #1",
+            "b 1b",
+            "2:",
+            "cmp {n}, #4",
+            "blo 3f",
+            "str {w}, [{p}]",
+            "adds {p}, #4",
+            "subs {n}, #4",
+            "b 2b",
+            "3:",
+            "cmp {n}, #0",
+            "beq 4f",
+            "strb {w}, [{p}]",
+            "adds {p}, #1",
+            "subs {n}, #1",
+            "b 3b",
+            "4:",
+            p = inout(reg) ptr => _,
+            n = inout(reg) len => _,
+            w = in(reg) word,
+            t = out(reg) _,
+            options(nostack),
+        );
+    }
+    // SAFETY: as on 32-bit Arm, with words of 4 bytes, aligned, since a core may trap on a word
+    // that is not.
+    #[cfg(all(target_arch = "riscv32", not(any(miri, side_channel_toolkit_msan))))]
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "beqz {n}, 4f",
+            "andi {t}, {p}, 3",
+            "beqz {t}, 2f",
+            "sb {w}, 0({p})",
+            "addi {p}, {p}, 1",
+            "addi {n}, {n}, -1",
+            "j 1b",
+            "2:",
+            "li {t}, 4",
+            "bltu {n}, {t}, 3f",
+            "sw {w}, 0({p})",
+            "addi {p}, {p}, 4",
+            "addi {n}, {n}, -4",
+            "j 2b",
+            "3:",
+            "beqz {n}, 4f",
+            "sb {w}, 0({p})",
+            "addi {p}, {p}, 1",
+            "addi {n}, {n}, -1",
+            "j 3b",
+            "4:",
+            p = inout(reg) ptr => _,
+            n = inout(reg) len => _,
+            w = in(reg) word,
+            t = out(reg) _,
+            options(nostack, preserves_flags),
+        );
+    }
+    // SAFETY: as on RV32, with words of 8 bytes.
+    #[cfg(all(target_arch = "riscv64", not(any(miri, side_channel_toolkit_msan))))]
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "beqz {n}, 4f",
+            "andi {t}, {p}, 7",
+            "beqz {t}, 2f",
+            "sb {w}, 0({p})",
+            "addi {p}, {p}, 1",
+            "addi {n}, {n}, -1",
+            "j 1b",
+            "2:",
+            "li {t}, 8",
+            "bltu {n}, {t}, 3f",
+            "sd {w}, 0({p})",
+            "addi {p}, {p}, 8",
+            "addi {n}, {n}, -8",
+            "j 2b",
+            "3:",
+            "beqz {n}, 4f",
+            "sb {w}, 0({p})",
+            "addi {p}, {p}, 1",
+            "addi {n}, {n}, -1",
+            "j 3b",
+            "4:",
+            p = inout(reg) ptr => _,
+            n = inout(reg) len => _,
+            w = in(reg) word,
+            t = out(reg) _,
+            options(nostack, preserves_flags),
+        );
+    }
+    // SAFETY: the stores stay in the `len` bytes of the area: words of 8 bytes while 8 or more are
+    // left, then single bytes. s390x stores a word at any address. `reg_addr`: register 0 as a
+    // base would mean address 0.
+    #[cfg(all(target_arch = "s390x", not(any(miri, side_channel_toolkit_msan))))]
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "clgfi {n}, 8",
+            "jl 2f",
+            "stg {w}, 0({p})",
+            "aghi {p}, 8",
+            "aghi {n}, -8",
+            "j 1b",
+            "2:",
+            "ltgr {n}, {n}",
+            "je 3f",
+            "stc {w}, 0({p})",
+            "aghi {p}, 1",
+            "aghi {n}, -1",
+            "j 2b",
+            "3:",
+            p = inout(reg_addr) ptr => _,
+            n = inout(reg) len => _,
+            w = in(reg) word,
+            options(nostack),
+        );
+    }
+    // SAFETY: the area is `len` bytes, valid for writes.
+    #[cfg(not(all(
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x"
+        ),
+        not(any(miri, side_channel_toolkit_msan))
+    )))]
+    unsafe {
+        fill_volatile(ptr, len, word as u8, word)
+    };
     ptr as usize
 }
 
@@ -831,32 +1044,56 @@ mod tests {
     /// The bytes painted below the frame of [`written_below`].
     const PAINT: usize = 65536;
 
-    /// How far below the top of the painted area the area of `stack_area::<N>` starts, and how
-    /// many bytes below that area it wrote, called from the frame that painted the stack below it.
+    /// Called from the frame that painted the stack below it with 0xa5, `stack_area::<N>` with
+    /// 0x3c: how far below the top of the painted area its area ends, a little above it for a
+    /// small frame that saves fewer registers than the one that painted, how many painted bytes
+    /// below its area it wrote, and how many bytes of its area do not hold 0x3c.
     #[inline(never)]
-    fn written_below<const N: usize>() -> (usize, usize) {
+    fn written_below<const N: usize>() -> (isize, usize, usize) {
         let painted = stack_area::<PAINT>(word_of(0xa5));
-        let area = stack_area::<N>(word_of(0));
+        let area = stack_area::<N>(word_of(0x3c));
         // No call from here on, whose frame would write below this one.
-        let mut written = 0;
+        let (mut below, mut missed) = (0, 0);
         let mut p = painted;
-        while p < area {
-            written += usize::from(read_byte(p) != 0xa5);
+        while p < area.min(painted + PAINT) {
+            below += usize::from(read_byte(p) != 0xa5);
             p += 1;
         }
-        ((painted + PAINT).wrapping_sub(area + N), written)
+        let mut p = area;
+        while p < area + N {
+            missed += usize::from(read_byte(p) != 0x3c);
+            p += 1;
+        }
+        let offset = (painted + PAINT) as isize - (area + N) as isize;
+        (offset, below, missed)
     }
 
-    /// The stack wipe writes nothing of its own below the area that it overwrites, such as the
+    /// The stack wipe writes every byte of its area and nothing of its own below it, such as the
     /// registers that a function it calls saves there (0.2.3 and 0.2.4 left 32 bytes there on
-    /// AArch64). Optimized builds only: unoptimized code calls functions to make volatile writes,
-    /// and lays out its locals where it likes.
+    /// AArch64), for lengths around those where its stores change width. Optimized builds only:
+    /// unoptimized code calls functions to make volatile writes, and lays out its locals where it
+    /// likes.
     #[test]
-    fn the_stack_wipe_writes_nothing_below_its_area() {
-        for (offset, written) in [written_below::<4096>(), written_below::<24576>()] {
+    fn the_stack_wipe_writes_its_area_and_nothing_below() {
+        for (n, (offset, below, missed)) in [
+            (1, written_below::<1>()),
+            (15, written_below::<15>()),
+            (16, written_below::<16>()),
+            (31, written_below::<31>()),
+            (32, written_below::<32>()),
+            (33, written_below::<33>()),
+            (100, written_below::<100>()),
+            (4095, written_below::<4095>()),
+            (4096, written_below::<4096>()),
+            (24576, written_below::<24576>()),
+        ] {
             // The area lies near the top of the painted one, so the bytes checked are those below.
-            assert!(offset < 256, "{offset}");
-            assert_eq!(written, 0, "{written} bytes written below the area");
+            assert!(offset.abs() < 256, "{n} bytes: offset {offset}");
+            assert_eq!(below, 0, "{n} bytes: {below} bytes written below the area");
+            assert_eq!(
+                missed, 0,
+                "{n} bytes: {missed} bytes of the area not written"
+            );
         }
     }
 }

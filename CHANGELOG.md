@@ -110,15 +110,20 @@ of its stack on macOS. The minimum supported Rust version is 1.95.
   `memset`, saved x19, x20, a frame pointer and its return address in the 32 bytes below the area
   on AArch64, the first two holding what the code that called `wipe_stack` kept in them. voleith's
   check of its stack, which wants the bytes below the frames of a proof clean after its wipe, found
-  8 of them inside its window and failed on macOS (134 cases on an Apple M4). The area is written by
-  volatile writes in that function's own frame again, of a word that its callers pass as a
-  constant, so that optimized code makes no call there. With `memset` called from the function
-  itself, x86-64 left 16 bytes (macOS under Rosetta), and on Cortex-M0 a word made from the byte
-  called `__aeabi_lmul`.
-  A unit test counts the bytes below the area that change, `scripts/stack-wipe-calls.sh` checks the
-  assembly for calls on 13 targets and CI's job `probes` on nine of them, and voleith's check passes
-  with this on the M4. A wipe of 24 KiB of stack takes 0.78 µs on an Apple M4, where 0.2.4's took
-  0.29 µs with `memset`. `stack_depth` paints with the same function.
+  8 of them inside its window and failed on macOS (134 cases on an Apple M4). The function writes
+  the area with a block of assembly of its own now and makes no call: one `rep stosb` on x86 and
+  x86-64, pairs of words on AArch64, and on 32-bit Arm, RISC-V and s390x single bytes up to an
+  aligned address, words, then single bytes, and volatile writes elsewhere, of a word that its
+  callers pass as a constant, since a word made from the byte is a multiplication, which Cortex-M0
+  makes a call of `__aeabi_lmul`. With `memset` called from the function itself, x86-64 left 16
+  bytes (macOS under Rosetta). On x86 and x86-64 the area is a whole number of 16 bytes: the
+  compiler made the frame of a smaller area with a push of a register, which left bytes of the
+  caller's `rax` beside an area of up to 7 bytes on Windows and of `eax` beside one of up to 3 on
+  x86. A unit test checks that every byte of the area holds the fill and that nothing below it
+  changed, for 10 lengths from 1 to 24,576 bytes, `scripts/stack-wipe-calls.sh` checks the code for
+  calls on 16 targets in CI's job `probes`, and voleith's check passes with this on the M4. A wipe
+  of 24 KiB of stack takes 0.33 µs on an Apple M4 and 0.31 µs on an AMD EPYC Milan, where 0.2.4's
+  took 0.31 and 0.27 µs with `memset`. `stack_depth` paints with the same function.
 - On 32-bit Arm, `release` let the secret out under one flipped bit when the caller left the pass
   code of another verdict in r8: the compiler moved the code into the register of the block with
   `mov r3, r0`, which the bit made `mov r3, r8`, and all four masks opened, in the simulation of

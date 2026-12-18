@@ -396,6 +396,10 @@ jobs:
         thumbv6m-none-eabi thumbv7m-none-eabi thumbv7em-none-eabihf thumbv8m.main-none-eabihf
         thumbv7neon-unknown-linux-gnueabihf armv7-unknown-linux-gnueabihf
         riscv32imc-unknown-none-elf riscv64gc-unknown-linux-gnu
+      WIPE_TARGETS: >-
+        i686-unknown-linux-gnu aarch64-unknown-linux-gnu s390x-unknown-linux-gnu
+        powerpc64le-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin
+        x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -411,9 +415,10 @@ jobs:
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
       # No call while `wipe_stack` writes the stack, called from a crate of its own, so that no
-      # frame of its own stays below the bytes it overwrote. The unit test checks the bytes on the
-      # hosts.
-      - run: scripts/stack-wipe-calls.sh $TARGETS x86_64-unknown-linux-gnu
+      # frame of its own stays below the bytes it overwrote, on these targets and seven more. The
+      # unit test checks the bytes on the hosts.
+      - run: rustup target add $WIPE_TARGETS
+      - run: scripts/stack-wipe-calls.sh $TARGETS x86_64-unknown-linux-gnu $WIPE_TARGETS
 
   # The self-test under MemorySanitizer, on nightly (scripts/msan-selftest.sh), on x86-64 and arm64
   # Linux. On arm64 the script links libgcc whole, for want of a fix of rust-lang/rust#166163.
