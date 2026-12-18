@@ -777,6 +777,21 @@ QEMU models neither the DWT nor the register that turns it on.
 - A secret that a function left on the stack must be found there, must still be there after a
   wipe too shallow, and must be gone after one deep enough. This runs on macOS, Linux and Windows,
   on x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x, and on the five microcontrollers.
+- **Nothing of the wipe's own below the stack it overwrites.** A unit test paints 64 KiB of stack
+  below a frame, calls the function that writes the area of `wipe_stack` from that frame, and
+  counts the bytes below the area that are no longer paint: none, in optimized builds, which CI
+  runs on Linux, macOS and Windows. In 0.2.3 and 0.2.4 that function called the fill out of line,
+  and the fill, which calls `memset`, saved x19, x20, a frame pointer and its return address
+  there: the test counts 32 bytes that way on an Apple M4, and 16 on x86-64 under Rosetta with
+  `memset` called from the function itself. Eight of those 32 bytes fell inside the window that
+  voleith's check of its stack wants clean after a proof, which failed on macOS with 0.2.3 and
+  0.2.4 (134 cases) and passes with the fix, on an Apple M4 (rustc 1.100.1, 18 December 2026).
+  `scripts/stack-wipe-calls.sh` compiles a crate of its own that calls `wipe_stack`, as a
+  dependent does, and checks that the code that writes the area holds no call. It passes for 13
+  targets, x86, x86-64 under Linux, macOS and Windows, 32-bit Arm, Cortex-M0 and M4, AArch64 under
+  Linux and macOS, RV32, RISC-V 64, s390x and PowerPC 64 (rustc 1.100.1), and CI runs it on nine
+  of them with Rust 1.95 and stable. It fails when the function calls `memset` again. Windows
+  probes the stack with `__chkstk` before the frame exists, which the script allows.
 - On Linux, `/proc/self/smaps` must show the pages of `Locked` as locked and left out of core
   dumps, and those of a vector as neither. Under `ulimit -l 0`, `Locked` must report the refusal.
   After `wipe_on_fork`, a forked child must read zeros where the parent keeps its bytes, and

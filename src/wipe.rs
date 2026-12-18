@@ -15,17 +15,18 @@
 //! dropped, and [`SecretVec`] is a vector of plain values that also wipes the allocation it moves
 //! out of when it grows and the values it drops when it shrinks. [`Secret`] wraps any value that
 //! `zeroize` can wipe and wipes it when it is dropped, and a [`Bytes`] in it is wiped as [`wipe`]
-//! does, not one byte at a time as `zeroize` wipes an array. With the feature `lock`, [`Locked`] is a
-//! byte buffer in pages of its own that the operating system keeps out of swap, on Linux out of
+//! does, not one byte at a time as `zeroize` wipes an array. With the feature `lock`, [`Locked`] is
+//! a byte buffer in pages of its own that the operating system keeps out of swap, on Linux out of
 //! core dumps and, if asked, out of forked children, and on Windows out of the reports of Windows
 //! Error Reporting.
 //!
 //! [`wipe_stack`] overwrites the stack below its caller's frame, where the frames of the functions
 //! that the caller called kept their locals: copies of secrets that no type owns, such as the key
 //! schedule of a cipher or a hash state moved between frames (libsodium's `sodium_stackzero` does
-//! the same). [`stack_depth`] measures how deep a computation writes, by painting the stack, so
-//! that a test can hold the wipe to a measured depth, and [`find_on_stack`] looks for a secret
-//! that a computation left there.
+//! the same). It writes by volatile writes in its own frame, not by `memset`, since a call would
+//! leave its own frame below the bytes that the wipe overwrites. [`stack_depth`] measures how deep
+//! a computation writes, by painting the stack, so that a test can hold the wipe to a measured
+//! depth, and [`find_on_stack`] looks for a secret that a computation left there.
 //!
 //! The functions wipe whenever they are called. What wipes by itself, the drops of [`Scratch`],
 //! [`SecretVec`], [`Secret`] and [`Locked`], what a [`SecretVec`] leaves when it grows or shrinks,
@@ -93,8 +94,8 @@ unsafe fn wipe_raw(ptr: *mut u8, len: usize) {
 
 /// Writes `byte` into `len` bytes from `ptr`, followed by a compiler fence (module docs). Where
 /// the crate has inline assembly, by `write_bytes`, which the compiler makes a call of `memset` or
-/// a few stores of a known small length, followed by [`barrier::written`]. Elsewhere by volatile
-/// writes, of eight bytes where the bytes are aligned and of single bytes at their ends.
+/// a few stores of a known small length, followed by [`barrier::written`]. Elsewhere by
+/// [`fill_volatile`].
 ///
 /// Inlined, so that a wipe of a length that the caller knows, such as of a key in an array, can
 /// become a few stores in the caller: the block that follows the writes keeps them there too.
@@ -107,26 +108,48 @@ unsafe fn fill_raw(ptr: *mut u8, len: usize, byte: u8) {
         // SAFETY: the `len` bytes from `ptr` are valid for writes (the caller's promise).
         unsafe { ptr.write_bytes(byte, len) };
         barrier::written(ptr);
+        compiler_fence(Ordering::SeqCst);
     } else {
-        let head = ptr.align_offset(8).min(len);
-        let words = (len - head) / 8;
-        let word = u64::from_ne_bytes([byte; 8]);
-        // SAFETY: every write stays in the `len` bytes from `ptr` (the caller's promise), and the
-        // words are aligned, from `head` on.
-        unsafe {
-            for i in 0..head {
-                ptr.add(i).write_volatile(byte);
-            }
-            let middle = ptr.add(head).cast::<u64>();
-            for i in 0..words {
-                middle.add(i).write_volatile(word);
-            }
-            for i in head + 8 * words..len {
-                ptr.add(i).write_volatile(byte);
-            }
+        // SAFETY: the caller's promise, passed on.
+        unsafe { fill_volatile(ptr, len, byte, u64::from_ne_bytes([byte; 8])) };
+    }
+}
+
+/// Writes `byte` into `len` bytes from `ptr` by volatile writes, of `word`, which holds `byte` in
+/// each of its bytes, where the bytes are aligned to its size, and of single bytes at their ends,
+/// followed by a compiler fence. Inlined always: optimized code makes no call here, so that
+/// [`stack_area`] leaves no frame below its area.
+///
+/// # Safety
+/// `ptr` is valid for writes of `len` bytes.
+#[inline(always)]
+unsafe fn fill_volatile<W: Copy>(ptr: *mut u8, len: usize, byte: u8, word: W) {
+    let size = size_of::<W>();
+    let head = ptr.align_offset(size).min(len);
+    let words = (len - head) / size;
+    // SAFETY: every write stays in the `len` bytes from `ptr` (the caller's promise), and the
+    // words are aligned to their size, from `head` on, which is at least their alignment.
+    unsafe {
+        for i in 0..head {
+            ptr.add(i).write_volatile(byte);
+        }
+        let middle = ptr.add(head).cast::<W>();
+        for i in 0..words {
+            middle.add(i).write_volatile(word);
+        }
+        for i in head + size * words..len {
+            ptr.add(i).write_volatile(byte);
         }
     }
     compiler_fence(Ordering::SeqCst);
+}
+
+/// `byte` in each byte of a word, a constant for the constant bytes of [`wipe_stack`] and
+/// [`stack_depth`], so that [`stack_area`] multiplies nothing, which a target without a
+/// multiplication of its size does by a call: a `u64` from a byte that it was passed made
+/// Cortex-M0 call `__aeabi_lmul`.
+const fn word_of(byte: u8) -> usize {
+    usize::from_ne_bytes([byte; size_of::<usize>()])
 }
 
 /// Overwrites `bytes` with zeros (module docs).
@@ -555,21 +578,30 @@ pub fn wipe_stack_after<const N: usize>() {
 /// Overwrites `N` bytes of the stack below the caller's frame with zeros (module docs). It runs
 /// after the computation whose frames it overwrites, from a caller that sits above them, and `N`
 /// is at most what the stack has room for. [`stack_depth`] measures the `N` that a computation
-/// needs.
+/// needs. In optimized code it makes no call while it writes them, so that neither a return
+/// address nor what the caller kept in its registers lands below them.
 #[inline(always)]
 pub fn wipe_stack<const N: usize>() {
-    stack_area::<N>(0);
+    stack_area::<N>(const { word_of(0) });
 }
 
-/// Writes `byte` into an area of `N` bytes of the stack right below the caller's frame, and
-/// returns the address of the area: one function for [`wipe_stack`] and [`stack_depth`], so that
-/// the bytes that a wipe overwrites are the ones that the measurement painted.
+/// Writes `word`, a byte in each of its bytes ([`word_of`]), into an area of `N` bytes of the stack
+/// right below the caller's frame, and returns the address of the area: one function for
+/// [`wipe_stack`] and [`stack_depth`], so that the bytes that a wipe overwrites are the ones that
+/// the measurement painted.
+///
+/// By volatile writes in its own frame, not `memset`: optimized code makes no call here, so that
+/// no frame lands below the area. A call there leaves a return address and saved registers below
+/// it, which hold what the caller kept in its registers: 32 bytes on AArch64 in 0.2.3 and 0.2.4,
+/// where this function called the fill out of line and the fill called `memset`, and 16 bytes on
+/// x86-64 macOS under Rosetta with the fill inlined and `memset` called from here (the unit test
+/// below).
 #[inline(never)]
-fn stack_area<const N: usize>(byte: u8) -> usize {
+fn stack_area<const N: usize>(word: usize) -> usize {
     let mut area = MaybeUninit::<[u8; N]>::uninit();
     let ptr = area.as_mut_ptr().cast::<u8>();
     // SAFETY: the area is `N` bytes, valid for writes.
-    unsafe { fill_raw(ptr, N, byte) };
+    unsafe { fill_volatile(ptr, N, word as u8, word) };
     ptr as usize
 }
 
@@ -620,7 +652,7 @@ fn stack_area<const N: usize>(byte: u8) -> usize {
 pub fn stack_depth<const N: usize>(mut f: impl FnMut()) -> usize {
     let mut depth = 0;
     for paint in [0xa5, 0x5a] {
-        let area = stack_area::<N>(paint);
+        let area = stack_area::<N>(word_of(paint));
         call(&mut f);
         // No call from here on, whose frame would overwrite the area. `f` is done, so whatever
         // differs from the paint is what it wrote.
@@ -778,4 +810,53 @@ fn stack_pointer() -> usize {
         core::arch::asm!("lgr {}, %r15", out(reg) sp, options(nomem, nostack, preserves_flags));
     }
     sp
+}
+
+#[cfg(all(
+    test,
+    not(debug_assertions),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x"
+    )
+))]
+mod tests {
+    use super::{read_byte, stack_area, word_of};
+
+    /// The bytes painted below the frame of [`written_below`].
+    const PAINT: usize = 65536;
+
+    /// How far below the top of the painted area the area of `stack_area::<N>` starts, and how
+    /// many bytes below that area it wrote, called from the frame that painted the stack below it.
+    #[inline(never)]
+    fn written_below<const N: usize>() -> (usize, usize) {
+        let painted = stack_area::<PAINT>(word_of(0xa5));
+        let area = stack_area::<N>(word_of(0));
+        // No call from here on, whose frame would write below this one.
+        let mut written = 0;
+        let mut p = painted;
+        while p < area {
+            written += usize::from(read_byte(p) != 0xa5);
+            p += 1;
+        }
+        ((painted + PAINT).wrapping_sub(area + N), written)
+    }
+
+    /// The stack wipe writes nothing of its own below the area that it overwrites, such as the
+    /// registers that a function it calls saves there (0.2.3 and 0.2.4 left 32 bytes there on
+    /// AArch64). Optimized builds only: unoptimized code calls functions to make volatile writes,
+    /// and lays out its locals where it likes.
+    #[test]
+    fn the_stack_wipe_writes_nothing_below_its_area() {
+        for (offset, written) in [written_below::<4096>(), written_below::<24576>()] {
+            // The area lies near the top of the painted one, so the bytes checked are those below.
+            assert!(offset < 256, "{offset}");
+            assert_eq!(written, 0, "{written} bytes written below the area");
+        }
+    }
 }

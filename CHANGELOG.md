@@ -14,8 +14,10 @@ vector registers. They found single faults that let the secret out or make a che
 assembly of 0.2.4 on 32-bit Arm, x86-64 and AArch64, all fixed here (below), and in the compiled
 comparison of x86-64, which is assembly now. All three countermeasures are assembly on RISC-V 64,
 PowerPC 64, s390x and 32-bit x86 too, and the combination and the release on RV32. `wipe::Bytes`
-gives a `Secret` of a byte array the fast wipe, and `wipe` is inlined. The minimum supported Rust
-version is 1.95.
+gives a `Secret` of a byte array the fast wipe, and `wipe` is inlined. `wipe_stack` makes no call
+while it writes the stack, so that no frame of its own stays below the bytes that it overwrote: in
+0.2.3 and 0.2.4 it left 32 bytes of saved registers there on AArch64, which failed voleith's check
+of its stack on macOS. The minimum supported Rust version is 1.95.
 
 ### Added
 
@@ -103,6 +105,20 @@ version is 1.95.
 
 ### Fixed
 
+- `wipe::wipe_stack` left a frame of its own below the stack that it overwrote, in 0.2.3 and
+  0.2.4: the function that writes the area called the fill out of line, and the fill, which calls
+  `memset`, saved x19, x20, a frame pointer and its return address in the 32 bytes below the area
+  on AArch64, the first two holding what the code that called `wipe_stack` kept in them. voleith's
+  check of its stack, which wants the bytes below the frames of a proof clean after its wipe, found
+  8 of them inside its window and failed on macOS (134 cases on an Apple M4). The area is written by
+  volatile writes in that function's own frame again, of a word that its callers pass as a
+  constant, so that optimized code makes no call there. With `memset` called from the function
+  itself, x86-64 left 16 bytes (macOS under Rosetta), and on Cortex-M0 a word made from the byte
+  called `__aeabi_lmul`.
+  A unit test counts the bytes below the area that change, `scripts/stack-wipe-calls.sh` checks the
+  assembly for calls on 13 targets and CI's job `probes` on nine of them, and voleith's check passes
+  with this on the M4. A wipe of 24 KiB of stack takes 0.78 µs on an Apple M4, where 0.2.4's took
+  0.29 µs with `memset`. `stack_depth` paints with the same function.
 - On 32-bit Arm, `release` let the secret out under one flipped bit when the caller left the pass
   code of another verdict in r8: the compiler moved the code into the register of the block with
   `mov r3, r0`, which the bit made `mov r3, r8`, and all four masks opened, in the simulation of
