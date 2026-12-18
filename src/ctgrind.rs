@@ -9,11 +9,10 @@
 //!
 //! With the feature `ctgrind`, on x86-64, AArch64, x86, RISC-V 64, s390x, PowerPC 64 and 32-bit
 //! Arm Linux, the hooks are Valgrind's client requests, a few instructions that do nothing outside
-//! Valgrind. PowerPC needs Rust 1.95, the first with stable inline assembly there. With `--cfg
-//! side_channel_toolkit_msan` in `RUSTFLAGS`, on a nightly compiler with MemorySanitizer, they
-//! poison and unpoison memory for it instead ([MemorySanitizer](#memorysanitizer)). In every other
-//! build they compile to nothing, so code can call them unconditionally. [`ENABLED`] tells which
-//! build this is.
+//! Valgrind. With `--cfg side_channel_toolkit_msan` in `RUSTFLAGS`, on a nightly compiler with
+//! MemorySanitizer, they poison and unpoison memory for it instead
+//! ([MemorySanitizer](#memorysanitizer)). In every other build they compile to nothing, so code can
+//! call them unconditionally. [`ENABLED`] tells which build this is.
 //!
 //! # Running a check
 //!
@@ -409,8 +408,7 @@ mod imp {
     }
 
     /// `VALGRIND_DO_CLIENT_REQUEST_EXPR` of `valgrind.h` on ppc64le-linux and ppc64be-linux:
-    /// `default` outside Valgrind, the result of the request under it. Stable inline assembly on
-    /// PowerPC needs Rust 1.95.
+    /// `default` outside Valgrind, the result of the request under it.
     #[cfg(target_arch = "powerpc64")]
     #[inline(always)]
     fn client_request(default: usize, request: usize, arg1: usize, arg2: usize) -> usize {

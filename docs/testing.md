@@ -371,19 +371,25 @@ architectures run the gadgets in Rust, which no simulation checks.
   test checks that no XOR of some of the parts, with any checks failed, comes within 10 bits of
   the pass code, against a fault that drops a term.
 - **`Verdict::and`.** Two verdicts of comparisons of 16 bytes, one or both failed: 3,992 faults
-  inside on the Cortex-M0, 4,045 on Thumb-2, 4,122 on RV32 and 4,138 for the Hazard3, none a
+  inside on the Cortex-M0, 4,045 on Thumb-2 and 4,763 on RV32, plain and for the Hazard3, none a
   condition since it has none. No fault of any model makes it pass. Up to 0.2.2 one flip of an
   instruction bit did on Thumb-2, when the first verdict passed: it turned the store of the second
   code to the stack into a load from the slot, which still held a pass code from the first
   comparison, into the register of the copy. On 32-bit Arm it is assembly since 0.2.3: its first
   instruction copies both codes to memory, each code is compared once from its register and once
   from its copy, and the code builds up in the register of the first verdict from the first part
-  on, so that a skipped instruction cannot return that verdict as it came. On RV32 it is compiled
-  code.
+  on, so that a skipped instruction cannot return that verdict as it came. On RV32 it is assembly
+  since 0.2.5, made the same way, with the first code copied twice, into one register for its
+  comparison from a register and into another for its copy in memory, and a failure left in the
+  register of the result by the third instruction. A first version copied it once, and a flipped
+  bit made that move read the second code, so that all four comparisons saw it, and a flipped bit
+  that turned an instruction of the last part into a branch back to the start ran the block again
+  with the second code in the register of the first: no register that the start reads is written
+  again before the end.
 - **`release`.** On a failed verdict, each fault runs with two secrets that differ in every bit, and
   the outputs must be the same, and so must the 512 bytes after the output, a guard that is not
-  zero: 36,271 faults inside on the Cortex-M0, 36,337 to 36,340 on Thumb-2, 39,428 on RV32 and
-  39,681 for the Hazard3. No fault of any model makes the output depend on the secret, or what the
+  zero: 36,271 faults inside on the Cortex-M0, 36,337 to 36,340 on Thumb-2, 11,417 on RV32 and
+  10,857 for the Hazard3. No fault of any model makes the output depend on the secret, or what the
   release writes past it, or whether the run crashes. Up to 0.2.2 one flip of an instruction bit
   made the output depend on it on plain RV32: it turned a `lui` into a compressed branch that jumped
   over all four masks into the copy. Since 0.2.3 the masks are made again for each byte, from the
@@ -406,7 +412,12 @@ architectures run the gadgets in Rust, which no simulation checks.
   a byte, `ldrb r3, [r0, r2]`, made it r2, the index, and the next store wrote a zero past the
   output at a place that depends on the byte. Now the pointers move and the loop ends at the end of
   the secret, in r8, so that no register one bit from r3 holds an index or a count. On RV32 the
-  compiled release keeps its count of none, the guard included. The first version, with two masks
+  release is assembly since 0.2.5, made as on x86-64: four copies of the code in registers and four
+  masks made in place from them, each with constants of its own, before the first byte, which is
+  in a4 only, whose neighbours by one bit hold masks or a value that the loop does not read. A first
+  version that compared four copies on the stack with the pass code in one register let the secret
+  out under 15 faults on each build: a flipped bit of the destination of the load of a copy loaded
+  it over the pass code, and all four masks opened. The first version, with two masks
   made by selections, leaked under 69 faults on the Cortex-M0: the compiler shared the constants of
   the two selections between the masks, and an AND of the copy turned into another instruction could
   drop one mask and overwrite the register of the other. A version with three masks lost to the skip

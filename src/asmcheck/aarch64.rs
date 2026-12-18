@@ -589,12 +589,10 @@ fn step(
                     for (at, w, regs) in &parts {
                         if let (Some(Place::At(o)), [r]) =
                             (place.map(|p| p.offset(*at)), regs.as_slice())
+                            && let Some((size, v)) = st.slot_values.get(&o)
+                            && size == w
                         {
-                            if let Some((size, v)) = st.slot_values.get(&o) {
-                                if size == w {
-                                    loaded_values.push((*r, v.clone(), o));
-                                }
-                            }
+                            loaded_values.push((*r, v.clone(), o));
                         }
                     }
                 }
@@ -605,11 +603,10 @@ fn step(
                     for (at, w, regs) in &parts {
                         if let (Some(Place::At(o)), [r]) =
                             (place.map(|p| p.offset(*at)), regs.as_slice())
+                            && let Some(v) = st.values.get(r)
                         {
-                            if let Some(v) = st.values.get(r) {
-                                st.slot_values.insert(o, (*w, v.clone()));
-                                st.copies.insert(*r, o);
-                            }
+                            st.slot_values.insert(o, (*w, v.clone()));
+                            st.copies.insert(*r, o);
                         }
                     }
                 }
@@ -1074,10 +1071,10 @@ fn refine(st: &State, inst: &Instruction, taken: bool) -> Option<State> {
     out.values.insert(cmp.loc, kept);
     // The registers that copy it or that it copies, and the words that they were loaded from.
     for r in values::narrow_moves(&mut out.values, &out.moves, cmp.loc)? {
-        if let (Some(&o), Some(v)) = (out.copies.get(&r), out.values.get(&r)) {
-            if let Some(entry) = out.slot_values.get_mut(&o) {
-                entry.1 = v.clone();
-            }
+        if let (Some(&o), Some(v)) = (out.copies.get(&r), out.values.get(&r))
+            && let Some(entry) = out.slot_values.get_mut(&o)
+        {
+            entry.1 = v.clone();
         }
     }
     Some(out)

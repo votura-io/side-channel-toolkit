@@ -262,10 +262,10 @@ impl<S: Clone> Analysis<S> {
             };
             for (s, edge) in edges {
                 // A new head where blocks went through: they run again, to stop there.
-                if heads.insert(s) {
-                    if let Some(blocks) = through.remove(&s) {
-                        work.extend(blocks);
-                    }
+                if heads.insert(s)
+                    && let Some(blocks) = through.remove(&s)
+                {
+                    work.extend(blocks);
                 }
                 let k = key(&edge);
                 work.extend(partitions.add(s, k, edge, &join));

@@ -287,7 +287,7 @@ impl Thumb {
     }
 
     fn load(&self, bus: &mut Bus, address: u32, width: u32, aligned: bool) -> Result<u32, Stop> {
-        if (aligned || !self.arch.thumb2) && address % width != 0 {
+        if (aligned || !self.arch.thumb2) && !address.is_multiple_of(width) {
             return Err(Stop::Alignment(address));
         }
         bus.load(address, width)
@@ -301,7 +301,7 @@ impl Thumb {
         value: u32,
         aligned: bool,
     ) -> Result<(), Stop> {
-        if (aligned || !self.arch.thumb2) && address % width != 0 {
+        if (aligned || !self.arch.thumb2) && !address.is_multiple_of(width) {
             return Err(Stop::Alignment(address));
         }
         bus.store(address, width, value)
@@ -1606,7 +1606,7 @@ impl Thumb {
         if bad(t) || bad(d) || d == t {
             return Err(Stop::Undefined(self.r[PC], 0));
         }
-        if address % width != 0 {
+        if !address.is_multiple_of(width) {
             return Err(Stop::Alignment(address));
         }
         let status = if self.exclusive {

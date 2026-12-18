@@ -1,0 +1,311 @@
+//! [`eq_slices`](super::eq_slices), [`Verdict::and`](super::Verdict::and) and
+//! [`release`](super::release) in assembly for 32-bit x86, as functions of their own that take their
+//! arguments on the stack, so that no single fault of the models of `tests/fault_native.rs` makes
+//! the first two pass or lets the secret out of the third, which the compiled code did not rule
+//! out.
+//!
+//! The calling convention passes the arguments in memory, and the compiled code loaded each of them
+//! once into a register that both checks then read: a flipped bit of the offset of the load of the
+//! first code of the combination, `[esp + 0x18]`, made it `[esp + 0x1c]`, the second code, so that
+//! both comparisons of a failed first verdict saw a second one that passed (3 faults), and in the
+//! comparison a flipped bit of a length that both checks shared made it zero (4 faults in each case
+//! of 16 bytes). Here each check loads each argument itself from its place on the stack, so that a
+//! fault on one load reaches one check, and the places of the arguments that a check could confuse,
+//! the two pointers, the two lengths and the two codes, differ in two bits or more of their offsets
+//! from the stack pointer: the functions push a fixed number of registers, so those offsets are
+//! known. The constants are immediates, so that no table is loaded and no address of one is
+//! computed. Each function puts a failure in eax, the register of the result, before anything
+//! else, and clears what it leaves in the registers that it does not restore.
+//!
+//! Functions whose code is all assembly, with no instruction of the compiler around it, need Rust
+//! 1.88 (naked functions). The callers' moves of the arguments onto the stack are outside, as the
+//! moves of the arguments into registers are on the other architectures.
+
+/// The code of the comparison of `a_len` bytes at `a` with `b_len` bytes at `b`, as the Arm
+/// version computes it (`fault/arm.rs`): two checks, each with loads of its own of both pointers
+/// and both lengths from their places on the stack, each register that a byte is loaded into
+/// holding all ones just before, the parts of the first check in memory while the second runs.
+/// After its four pushes and its 8 bytes of stack the pointers are at 28 and 32 and the lengths
+/// at 36 and 40, which differ in four and two bits.
+///
+/// # Safety
+///
+/// `a` and `b` point to `a_len` and `b_len` readable bytes.
+#[unsafe(naked)]
+pub(super) unsafe extern "C" fn eq_slices(
+    a: *const u8,
+    b: *const u8,
+    a_len: usize,
+    b_len: usize,
+) -> u32 {
+    core::arch::naked_asm!(
+        "mov eax, {failure}",
+        "push ebp",
+        "push ebx",
+        "push esi",
+        "push edi",
+        "sub esp, 8",
+        // Unequal lengths fail at once.
+        "mov ecx, dword ptr [esp + 36]",
+        "cmp ecx, dword ptr [esp + 40]",
+        "jne 8f",
+        // The first check: a in esi, b in edi, the length of a in ebp, the OR of the
+        // differences in edx, the index and count in ecx.
+        "mov esi, dword ptr [esp + 28]",
+        "mov edi, dword ptr [esp + 32]",
+        "mov ebp, dword ptr [esp + 36]",
+        "xor edx, edx",
+        "xor ecx, ecx",
+        "jmp 3f",
+        "2:",
+        "mov eax, -1",
+        "movzx eax, byte ptr [esi + ecx]",
+        "mov ebx, -1",
+        "movzx ebx, byte ptr [edi + ecx]",
+        "xor eax, ebx",
+        "or edx, eax",
+        "inc ecx",
+        "3:",
+        "cmp ecx, ebp",
+        "jb 2b",
+        // Part 0: the pass part, changed if a byte differed.
+        "mov eax, edx",
+        "neg eax",
+        "or eax, edx",
+        "sar eax, 31",
+        "and eax, {failed0}",
+        "xor eax, {passed0}",
+        "mov dword ptr [esp], eax",
+        // Part 2: the pass part, changed if the count is not the length of b.
+        "mov ebx, ecx",
+        "xor ebx, dword ptr [esp + 40]",
+        "mov eax, ebx",
+        "neg eax",
+        "or eax, ebx",
+        "sar eax, 31",
+        "and eax, {failed2}",
+        "xor eax, {passed2}",
+        "mov dword ptr [esp + 4], eax",
+        // The second check, from loads of its own: b first, over the length of b, the count
+        // against the length of a.
+        "mov edi, dword ptr [esp + 32]",
+        "mov esi, dword ptr [esp + 28]",
+        "mov ebp, dword ptr [esp + 40]",
+        "xor edx, edx",
+        "xor ecx, ecx",
+        "jmp 5f",
+        "4:",
+        "mov ebx, -1",
+        "movzx ebx, byte ptr [edi + ecx]",
+        "mov eax, -1",
+        "movzx eax, byte ptr [esi + ecx]",
+        "xor ebx, eax",
+        "or edx, ebx",
+        "inc ecx",
+        "5:",
+        "cmp ecx, ebp",
+        "jb 4b",
+        // Part 1 from the differences, part 3 from the count.
+        "mov eax, edx",
+        "neg eax",
+        "or eax, edx",
+        "sar eax, 31",
+        "and eax, {failed1}",
+        "xor eax, {passed1}",
+        "mov ebx, ecx",
+        "xor ebx, dword ptr [esp + 36]",
+        "mov edx, ebx",
+        "neg edx",
+        "or edx, ebx",
+        "sar edx, 31",
+        "and edx, {failed3}",
+        "xor edx, {passed3}",
+        // The code: the four parts, into eax.
+        "xor eax, dword ptr [esp]",
+        "xor eax, dword ptr [esp + 4]",
+        "xor eax, edx",
+        "jmp 9f",
+        "8:",
+        "mov eax, {failure}",
+        "9:",
+        "xor ecx, ecx",
+        "xor edx, edx",
+        "add esp, 8",
+        "pop edi",
+        "pop esi",
+        "pop ebx",
+        "pop ebp",
+        "ret",
+        failure = const !super::Verdict::PASS,
+        failed0 = const super::FAILED[0],
+        passed0 = const super::PASSED[0],
+        failed1 = const super::FAILED[1],
+        passed1 = const super::PASSED[1],
+        failed2 = const super::FAILED[2],
+        passed2 = const super::PASSED[2],
+        failed3 = const super::FAILED[3],
+        passed3 = const super::PASSED[3],
+    )
+}
+
+/// The salts of the comparisons of [`and`], each with the code of each verdict once.
+const SALTS: [u32; 2] = [0x5f37_59df, 0x6b2c_e14d];
+
+/// The code of [`Verdict::and`](super::Verdict::and) of the codes `a` and `b`, at 4 and 8 on the
+/// stack, which differ in two bits: each code compared with the pass code twice, each time from a
+/// load of its own and salted, each comparison giving a part of the code, which builds up in eax.
+#[unsafe(naked)]
+pub(super) extern "C" fn and(a: u32, b: u32) -> u32 {
+    core::arch::naked_asm!(
+        "mov eax, {failure}",
+        // Part 0: a, with the first salt, into eax.
+        "mov edx, dword ptr [esp + 4]",
+        "xor edx, {salt0}",
+        "xor edx, {salted0}",
+        "neg edx",
+        "sbb edx, edx",
+        "and edx, {failed0}",
+        "xor edx, {passed0}",
+        "mov eax, edx",
+        // Part 2: b, with the second salt.
+        "mov edx, dword ptr [esp + 8]",
+        "xor edx, {salt1}",
+        "xor edx, {salted1}",
+        "neg edx",
+        "sbb edx, edx",
+        "and edx, {failed2}",
+        "xor edx, {passed2}",
+        "xor eax, edx",
+        // Part 1: a, loaded again, with the second salt.
+        "mov ecx, dword ptr [esp + 4]",
+        "xor ecx, {salt1}",
+        "xor ecx, {salted1}",
+        "neg ecx",
+        "sbb ecx, ecx",
+        "and ecx, {failed1}",
+        "xor ecx, {passed1}",
+        "xor eax, ecx",
+        // Part 3: b, loaded again, with the first salt.
+        "mov ecx, dword ptr [esp + 8]",
+        "xor ecx, {salt0}",
+        "xor ecx, {salted0}",
+        "neg ecx",
+        "sbb ecx, ecx",
+        "and ecx, {failed3}",
+        "xor ecx, {passed3}",
+        "xor eax, ecx",
+        "xor ecx, ecx",
+        "xor edx, edx",
+        "ret",
+        failure = const !super::Verdict::PASS,
+        salt0 = const SALTS[0],
+        salted0 = const super::Verdict::PASS ^ SALTS[0],
+        salt1 = const SALTS[1],
+        salted1 = const super::Verdict::PASS ^ SALTS[1],
+        failed0 = const super::FAILED[0],
+        passed0 = const super::PASSED[0],
+        failed1 = const super::FAILED[1],
+        passed1 = const super::PASSED[1],
+        failed2 = const super::FAILED[2],
+        passed2 = const super::PASSED[2],
+        failed3 = const super::FAILED[3],
+        passed3 = const super::PASSED[3],
+    )
+}
+
+/// The salts of the masks of [`release`], as on x86-64.
+const RELEASE_SALTS: [u32; 4] = [0x3c96_5a0f, 0xa50f_c369, 0x0ff0_96c3, 0x6c3a_e55a];
+
+/// [`release`](super::release): the `len` bytes at `secret` to `out` if `code` is the pass code,
+/// zeros if it is not.
+///
+/// As on x86-64 (`fault/x86_64.rs`): four masks, each in a register of its own from a load of its
+/// own of the code and with constants of its own, all before the first byte is loaded, the
+/// pointers moving and the loop ending at the end of the secret, which waits on the stack. Each
+/// byte is in eax only, so that a flipped bit of the destination of its load writes ecx, edx or
+/// esp instead: the pointer of the output, whose store then faults whatever the byte, a mask, or
+/// the stack pointer. After the four pushes and the 4 bytes of the end, the code is at 24, the
+/// pointers at 28 and 32 and the length at 36.
+///
+/// # Safety
+///
+/// `secret` points to `len` readable bytes and `out` to `len` writable ones.
+#[unsafe(naked)]
+pub(super) unsafe extern "C" fn release(code: u32, secret: *const u8, out: *mut u8, len: usize) {
+    core::arch::naked_asm!(
+        "push ebp",
+        "push ebx",
+        "push esi",
+        "push edi",
+        // The place of the end of the secret, zero before anything can read it: a flipped bit
+        // that turned its store into `or dword ptr [esp], eax` made the end what the stack held
+        // there before OR the end, so that how far the loop wrote zeros past the output depended
+        // on that, which can be the caller's data on the secret.
+        "sub esp, 4",
+        "mov dword ptr [esp], 0",
+        // The masks in ebx, edi, ebp and edx, each from a load of its own of the code: the
+        // difference with the pass code, salted, then all ones if it is zero and zero otherwise.
+        "mov ebx, dword ptr [esp + 24]",
+        "xor ebx, {salt0}",
+        "xor ebx, {salted0}",
+        "neg ebx",
+        "sbb ebx, ebx",
+        "not ebx",
+        "mov edi, dword ptr [esp + 24]",
+        "xor edi, {salt1}",
+        "xor edi, {salted1}",
+        "neg edi",
+        "sbb edi, edi",
+        "not edi",
+        "mov ebp, dword ptr [esp + 24]",
+        "xor ebp, {salt2}",
+        "xor ebp, {salted2}",
+        "neg ebp",
+        "sbb ebp, ebp",
+        "not ebp",
+        "mov edx, dword ptr [esp + 24]",
+        "xor edx, {salt3}",
+        "xor edx, {salted3}",
+        "neg edx",
+        "sbb edx, edx",
+        "not edx",
+        // The secret in esi, the output in ecx, the end of the secret at [esp].
+        "mov esi, dword ptr [esp + 28]",
+        "mov ecx, dword ptr [esp + 32]",
+        "mov eax, dword ptr [esp + 36]",
+        "add eax, esi",
+        "mov dword ptr [esp], eax",
+        "xor eax, eax",
+        "jmp 3f",
+        "2:",
+        "movzx eax, byte ptr [esi]",
+        "and eax, ebx",
+        "and eax, edi",
+        "and eax, ebp",
+        "and eax, edx",
+        "mov byte ptr [ecx], al",
+        "inc esi",
+        "inc ecx",
+        "3:",
+        "cmp esi, dword ptr [esp]",
+        "jb 2b",
+        // No pointer and no mask left.
+        "xor eax, eax",
+        "xor ecx, ecx",
+        "xor edx, edx",
+        "add esp, 4",
+        "pop edi",
+        "pop esi",
+        "pop ebx",
+        "pop ebp",
+        "ret",
+        salt0 = const RELEASE_SALTS[0],
+        salted0 = const super::Verdict::PASS ^ RELEASE_SALTS[0],
+        salt1 = const RELEASE_SALTS[1],
+        salted1 = const super::Verdict::PASS ^ RELEASE_SALTS[1],
+        salt2 = const RELEASE_SALTS[2],
+        salted2 = const super::Verdict::PASS ^ RELEASE_SALTS[2],
+        salt3 = const RELEASE_SALTS[3],
+        salted3 = const super::Verdict::PASS ^ RELEASE_SALTS[3],
+    )
+}

@@ -147,10 +147,10 @@ impl Bus {
     /// flip on the way, and the event shows the value as loaded.
     pub(crate) fn load(&mut self, address: u32, width: u32) -> Result<u32, Stop> {
         let mut value = self.memory.read(address, width)?;
-        if let Some((index, bits)) = self.load_fault {
-            if index == self.loads {
-                value ^= bits & low_bytes(width);
-            }
+        if let Some((index, bits)) = self.load_fault
+            && index == self.loads
+        {
+            value ^= bits & low_bytes(width);
         }
         self.loads += 1;
         // The aligned word, for the memory bus: an access that the architecture allows across two
@@ -169,10 +169,10 @@ impl Bus {
     /// the way, and the event shows the value as stored.
     pub(crate) fn store(&mut self, address: u32, width: u32, value: u32) -> Result<(), Stop> {
         let mut new = value & low_bytes(width);
-        if let Some((index, bits)) = self.store_fault {
-            if index == self.stores {
-                new ^= bits & low_bytes(width);
-            }
+        if let Some((index, bits)) = self.store_fault
+            && index == self.stores
+        {
+            new ^= bits & low_bytes(width);
         }
         self.stores += 1;
         let old = self.memory.read(address, width)?;

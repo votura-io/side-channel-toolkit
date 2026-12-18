@@ -3,7 +3,7 @@
 [![crates.io](https://img.shields.io/crates/v/side-channel-toolkit.svg)](https://crates.io/crates/side-channel-toolkit)
 [![docs.rs](https://docs.rs/side-channel-toolkit/badge.svg)](https://docs.rs/side-channel-toolkit)
 [![CI](https://github.com/votura-io/side-channel-toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/votura-io/side-channel-toolkit/actions/workflows/ci.yml)
-![MSRV 1.85](https://img.shields.io/badge/rustc-1.85+-blue.svg)
+![MSRV 1.95](https://img.shields.io/badge/rustc-1.95+-blue.svg)
 ![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 
 Defences and checks against timing side channels in cryptographic Rust code.
@@ -134,7 +134,7 @@ Each module's documentation says what its check finds and what it cannot see.
 |---|---|
 | `ct` in inline assembly | x86-64, AArch64, 32-bit Arm (Cortex-M included), RISC-V 32 and 64 |
 | DIT | AArch64 processors that have it. A guard does nothing elsewhere |
-| Valgrind hooks | Linux on x86-64, AArch64, x86, 32-bit Arm, RISC-V 64, s390x and PowerPC 64 (Rust 1.95) |
+| Valgrind hooks | Linux on x86-64, AArch64, x86, 32-bit Arm, RISC-V 64, s390x and PowerPC 64 |
 | `wipe::stack_depth` | x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x |
 | `wipe::Locked` | Unix and Windows |
 | `ct-asmcheck` reads | x86-64 and AArch64 in ELF and Mach-O, 32-bit Arm (A32, Thumb) and RISC-V in ELF |
@@ -173,7 +173,7 @@ bytes below a known length in `fault`, each with a comment that says why it is s
 ## Status
 
 Version 0.2, not audited. The API may change between minor versions before 1.0. The minimum
-supported Rust version is 1.85, and raising it is a minor change. Changes are listed in the
+supported Rust version is 1.95, and a patch release may raise it, as 0.2.5 did. Changes are listed in the
 [changelog](https://github.com/votura-io/side-channel-toolkit/blob/main/CHANGELOG.md). Report
 vulnerabilities as
 [`SECURITY.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/SECURITY.md)

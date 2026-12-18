@@ -1228,7 +1228,7 @@ mod tests {
                 &mut timer,
                 &mut |class, _| {
                     // a block prepares two batches: the timed one and the opening one
-                    if prepared.get() % (2 * BATCH) == 0 {
+                    if prepared.get().is_multiple_of(2 * BATCH) {
                         time.set((time.get() / 42 + 1) * 42);
                     }
                     prepared.set(prepared.get() + 1);

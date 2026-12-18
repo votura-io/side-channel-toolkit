@@ -1057,14 +1057,14 @@ fn refine(st: &State, instr: &Instruction, taken: bool) -> Option<State> {
             // The register compared keeps the values that pass, its full register those whose
             // low part does.
             let full = r.full_register();
-            if r != full {
-                if let Some(v) = out.values.get(&full).cloned() {
-                    let passing: Values = v
-                        .into_iter()
-                        .filter(|&x| kept.contains(&truncate(x, r.size())))
-                        .collect();
-                    out.values.insert(full, passing);
-                }
+            if r != full
+                && let Some(v) = out.values.get(&full).cloned()
+            {
+                let passing: Values = v
+                    .into_iter()
+                    .filter(|&x| kept.contains(&truncate(x, r.size())))
+                    .collect();
+                out.values.insert(full, passing);
             }
             out.values.insert(r, kept);
             // The registers that copy it or that it copies.

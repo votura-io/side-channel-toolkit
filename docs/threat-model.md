@@ -255,7 +255,7 @@ No feature.
 ## `ctgrind`
 
 The module is always built. With `ctgrind`, the hooks are Valgrind's client requests on x86-64,
-AArch64, x86, RISC-V 64, s390x, PowerPC 64 (Rust 1.95) and 32-bit Arm Linux. With `--cfg
+AArch64, x86, RISC-V 64, s390x, PowerPC 64 and 32-bit Arm Linux. With `--cfg
 side_channel_toolkit_msan` on a nightly compiler they drive MemorySanitizer. In every other build
 they compile to nothing.
 

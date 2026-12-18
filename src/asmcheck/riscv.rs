@@ -1352,10 +1352,10 @@ fn compute_values(
 /// takes.
 fn refine(st: &State, rs1: u16, rs2: u16, cond: Cond, taken: bool, word: usize) -> Option<State> {
     // Two exact addresses on the stack compare as their offsets do.
-    if let (Some(Place::At(x)), Some(Place::At(y))) = (st.place(rs1), st.place(rs2)) {
-        if let Some(holds) = values::addresses_hold(cond, x, y) {
-            return (holds == taken).then(|| st.clone());
-        }
+    if let (Some(Place::At(x)), Some(Place::At(y))) = (st.place(rs1), st.place(rs2))
+        && let Some(holds) = values::addresses_hold(cond, x, y)
+    {
+        return (holds == taken).then(|| st.clone());
     }
     let mut out = st.clone();
     let single = |v: &Option<Values>| {
@@ -1546,16 +1546,18 @@ fn step(
                 st.realign(rd, offset, by);
             }
             // `mv rd, rs`, an addition of 0, copies the whole register.
-            if let ([source], Some(0), None) = (srcs.as_slice(), add, place) {
-                if rd != ZERO && *source != ZERO && *source != rd {
-                    st.moves.insert(rd, (*source, 8));
-                }
+            if let ([source], Some(0), None) = (srcs.as_slice(), add, place)
+                && rd != ZERO
+                && *source != ZERO
+                && *source != rd
+            {
+                st.moves.insert(rd, (*source, 8));
             }
             // Additions of an immediate to an address of constant data.
-            if let (Some(i), Some(v), None) = (add, known, place) {
-                if rd != ZERO {
-                    st.constant.insert(rd, v.map(|v| v.wrapping_add(i as u64)));
-                }
+            if let (Some(i), Some(v), None) = (add, known, place)
+                && rd != ZERO
+            {
+                st.constant.insert(rd, v.map(|v| v.wrapping_add(i as u64)));
             }
         }
         Op::Sum {
@@ -1876,10 +1878,10 @@ pub(super) fn analyze(
                 summary.returns_secret |= RESULTS.iter().any(|&r| st.secret(r));
             }
             // A tail call returns what its callee returns: secret, to be safe.
-            if let Flow::Jump(t, false) = flow {
-                if !(bounds.0..bounds.1).contains(&t) {
-                    summary.returns_secret = true;
-                }
+            if let Flow::Jump(t, false) = flow
+                && !(bounds.0..bounds.1).contains(&t)
+            {
+                summary.returns_secret = true;
             }
         }
         let (next, kinds, inherited) = advance(offset, st, true);

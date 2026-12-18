@@ -244,14 +244,14 @@ impl Rv32 {
     }
 
     fn load(&self, bus: &mut Bus, address: u32, width: u32) -> Result<u32, Stop> {
-        if address % width != 0 {
+        if !address.is_multiple_of(width) {
             return Err(Stop::Alignment(address));
         }
         bus.load(address, width)
     }
 
     fn store(&self, bus: &mut Bus, address: u32, width: u32, value: u32) -> Result<(), Stop> {
-        if address % width != 0 {
+        if !address.is_multiple_of(width) {
             return Err(Stop::Alignment(address));
         }
         bus.store(address, width, value)
@@ -261,7 +261,7 @@ impl Rv32 {
     /// and 4 without.
     fn jump(&self, target: u32) -> Result<u32, Stop> {
         let align = if self.ext.c { 2 } else { 4 };
-        if target % align != 0 {
+        if !target.is_multiple_of(align) {
             return Err(Stop::State(target));
         }
         Ok(target)

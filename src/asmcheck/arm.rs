@@ -806,11 +806,11 @@ fn step(
                         };
                         if size >= 4 {
                             for (k, &(r, ..)) in parts.iter().enumerate() {
-                                if let Some(Place::At(o)) = place.map(|p| p.offset(4 * k as i64)) {
-                                    if let Some(v) = st.slot_values.get(&o) {
-                                        loaded_values.push((r, v.clone()));
-                                        loaded_copies.push((r, o));
-                                    }
+                                if let Some(Place::At(o)) = place.map(|p| p.offset(4 * k as i64))
+                                    && let Some(v) = st.slot_values.get(&o)
+                                {
+                                    loaded_values.push((r, v.clone()));
+                                    loaded_copies.push((r, o));
                                 }
                             }
                         }
@@ -828,11 +828,10 @@ fn step(
                         for &(r, at) in &words {
                             if let (Some(Place::At(o)), Some(v), 4) =
                                 (place.map(|p| p.offset(at)), st.values.get(&r), width)
+                                && !conditional
                             {
-                                if !conditional {
-                                    st.slot_values.insert(o, v.clone());
-                                    st.copies.insert(r, o);
-                                }
+                                st.slot_values.insert(o, v.clone());
+                                st.copies.insert(r, o);
                             }
                         }
                         for (r, at) in words {
@@ -902,11 +901,11 @@ fn step(
                     .map(|(k, &r)| {
                         let at = start.map(|p| p.offset(4 * k as i64));
                         let (value, pointer) = st.stack.load(at, 4, 4, constant_base);
-                        if let Some(Place::At(o)) = at {
-                            if let Some(v) = st.slot_values.get(&o) {
-                                loaded_values.push((r, v.clone()));
-                                loaded_copies.push((r, o));
-                            }
+                        if let Some(Place::At(o)) = at
+                            && let Some(v) = st.slot_values.get(&o)
+                        {
+                            loaded_values.push((r, v.clone()));
+                            loaded_copies.push((r, o));
                         }
                         (r, value, pointer)
                     })
@@ -921,10 +920,9 @@ fn step(
                 for (k, &r) in list.iter().enumerate() {
                     if let (Some(Place::At(o)), Some(v)) =
                         (start.map(|p| p.offset(4 * k as i64)), st.values.get(&r))
+                        && !conditional
                     {
-                        if !conditional {
-                            st.slot_values.insert(o, v.clone());
-                        }
+                        st.slot_values.insert(o, v.clone());
                     }
                 }
                 for (k, &r) in list.iter().enumerate() {
@@ -1052,16 +1050,18 @@ fn step(
         keep_compared(st, r);
         st.set_values(r, values, conditional);
         st.forget_copies(r);
-        if let Some(&(_, o)) = loaded_copies.iter().find(|(reg, _)| *reg == r) {
-            if !conditional {
-                st.copies.insert(r, o);
-            }
+        if let Some(&(_, o)) = loaded_copies.iter().find(|(reg, _)| *reg == r)
+            && !conditional
+        {
+            st.copies.insert(r, o);
         }
         // A move of a whole register, which runs, leaves a copy of it.
-        if let Some(source) = moved_from(name, &ops).filter(|_| !conditional) {
-            if ![r, SP, PC].contains(&source) && r != SP && r != PC {
-                st.moves.insert(r, (source, 8));
-            }
+        if let Some(source) = moved_from(name, &ops).filter(|_| !conditional)
+            && ![r, SP, PC].contains(&source)
+            && r != SP
+            && r != PC
+        {
+            st.moves.insert(r, (source, 8));
         }
         if r == SP || r == PC {
             continue;
@@ -2109,12 +2109,11 @@ pub(super) fn analyze(
                             .is_some_and(|t| !(bounds.0..bounds.1).contains(&t));
                     let (kinds, inherited) =
                         step(inst, pc, len, st, calls, bounds, thumb, report.is_some());
-                    if let Flow::Jump(t) = flow {
-                        if (conditional && st.it == 0 && name == "B")
-                            || matches!(name.as_str(), "CBZ" | "CBNZ")
-                        {
-                            narrowing = Some((*inst, name.clone(), t.wrapping_sub(address)));
-                        }
+                    if let Flow::Jump(t) = flow
+                        && ((conditional && st.it == 0 && name == "B")
+                            || matches!(name.as_str(), "CBZ" | "CBNZ"))
+                    {
+                        narrowing = Some((*inst, name.clone(), t.wrapping_sub(address)));
                     }
                     match flow {
                         Flow::Next => successors.extend(next),

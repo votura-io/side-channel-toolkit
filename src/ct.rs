@@ -383,7 +383,7 @@ pub fn lookup_into<T: Word>(table: &[T], index: usize, out: &mut [T]) {
         return;
     }
     assert!(
-        table.len() % width == 0,
+        table.len().is_multiple_of(width),
         "lookup_into: the table does not hold whole rows of `out.len()` entries"
     );
     out.fill(T::ZERO);
@@ -627,7 +627,7 @@ mod tests {
         ];
         match EDGES.get(i) {
             Some(&e) => e,
-            None if i % 3 == 0 => !rng.wide(),
+            None if i.is_multiple_of(3) => !rng.wide(),
             None if i % 3 == 1 => rng.wide() >> (rng.next() % 128),
             None => rng.wide(),
         }

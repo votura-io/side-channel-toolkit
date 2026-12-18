@@ -45,10 +45,10 @@
 //! Cortex-M0. A flipped bit of an instruction can turn it into a branch, which skips any part of a
 //! function, into a store that rewrites an input, or into two instructions that write two
 //! registers, and compiled code cannot rule that out: up to 0.2.2 one or two such faults made
-//! [`eq_slices`] pass on Thumb-2. So on 32-bit Arm and RV32 the comparison is assembly, and on
-//! 32-bit Arm the combination and the release too, written so that none does. The compiled code of
-//! the combination and the release on RV32 passes the same campaigns in the builds simulated, which
-//! another compiler may change. No fault of any model makes whether a run of [`release`] crashes
+//! [`eq_slices`] pass on Thumb-2. So on 32-bit Arm and RV32 all three are assembly, written so that
+//! none does, the combination and the release on RV32 since 0.2.5: their compiled code passed the
+//! same campaigns in the builds simulated, which another compiler could change. No fault of any
+//! model makes whether a run of [`release`] crashes
 //! depend on the secret either, on any of the six, nor what it writes past its output. Up to 0.2.3
 //! an instruction that a flipped bit turned into a load or a store through the register of a byte
 //! of the secret did the first, 55 times on the Cortex-M0, whose loads and stores of a word or a
@@ -83,18 +83,24 @@ mod arm;
 ))]
 mod riscv;
 #[cfg(all(
+    target_arch = "x86",
+    not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+))]
+mod x86;
+#[cfg(all(
     target_arch = "x86_64",
     not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
 ))]
 mod x86_64;
 
 /// Items that the compiled versions of [`eq_slices`] and [`Verdict::and`] share, where either is
-/// compiled: everywhere but 32-bit Arm, which runs both in assembly (`fault/arm.rs`), outside Miri,
-/// MemorySanitizer and the portable build.
+/// compiled: everywhere but 32-bit Arm, RV32 and 32-bit x86, which run both in assembly
+/// (`fault/arm.rs`, `fault/riscv.rs`, `fault/x86.rs`), outside Miri, MemorySanitizer and the
+/// portable build.
 macro_rules! compiled {
     ($($item:item)*) => {$(
         #[cfg(not(all(
-            target_arch = "arm",
+            any(target_arch = "arm", target_arch = "riscv32", target_arch = "x86"),
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         )))]
         $item
@@ -102,12 +108,18 @@ macro_rules! compiled {
 }
 
 /// Items of the compiled versions of [`Verdict::and`] and [`release`], where they are not assembly:
-/// 32-bit Arm, x86-64 and AArch64 run both in assembly (`fault/arm.rs`, `fault/x86_64.rs`,
-/// `fault/aarch64.rs`).
+/// 32-bit Arm, RV32, 32-bit x86, x86-64 and AArch64 run both in assembly (`fault/arm.rs`,
+/// `fault/riscv.rs`, `fault/x86.rs`, `fault/x86_64.rs`, `fault/aarch64.rs`).
 macro_rules! compiled_and_release {
     ($($item:item)*) => {$(
         #[cfg(not(all(
-            any(target_arch = "arm", target_arch = "x86_64", target_arch = "aarch64"),
+            any(
+                target_arch = "arm",
+                target_arch = "riscv32",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "aarch64"
+            ),
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         )))]
         $item
@@ -118,7 +130,7 @@ macro_rules! compiled_and_release {
 macro_rules! compiled_comparison {
     ($($item:item)*) => {$(
         #[cfg(not(all(
-            any(target_arch = "arm", target_arch = "riscv32"),
+            any(target_arch = "arm", target_arch = "riscv32", target_arch = "x86"),
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         )))]
         $item
@@ -229,10 +241,22 @@ impl Verdict {
     #[must_use]
     #[cfg_attr(
         all(
-            any(target_arch = "arm", target_arch = "x86_64", target_arch = "aarch64"),
+            any(
+                target_arch = "arm",
+                target_arch = "riscv32",
+                target_arch = "x86_64",
+                target_arch = "aarch64"
+            ),
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         ),
         inline(never)
+    )]
+    #[cfg_attr(
+        all(
+            target_arch = "x86",
+            not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+        ),
+        inline(always)
     )]
     pub fn and(self, other: Verdict) -> Verdict {
         #[cfg(all(
@@ -250,8 +274,24 @@ impl Verdict {
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         ))]
         return Verdict(aarch64::and(self.0, other.0));
+        #[cfg(all(
+            target_arch = "riscv32",
+            not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+        ))]
+        return Verdict(riscv::and(self.0, other.0));
+        #[cfg(all(
+            target_arch = "x86",
+            not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+        ))]
+        return Verdict(x86::and(self.0, other.0));
         #[cfg(not(all(
-            any(target_arch = "arm", target_arch = "x86_64", target_arch = "aarch64"),
+            any(
+                target_arch = "arm",
+                target_arch = "riscv32",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "aarch64"
+            ),
             not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
         )))]
         self.and_compiled(other)
@@ -259,7 +299,13 @@ impl Verdict {
 
     /// [`Verdict::and`] in Rust, where it is not assembly.
     #[cfg(not(all(
-        any(target_arch = "arm", target_arch = "x86_64", target_arch = "aarch64"),
+        any(
+            target_arch = "arm",
+            target_arch = "riscv32",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "aarch64"
+        ),
         not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
     )))]
     #[inline(always)]
@@ -351,6 +397,13 @@ compiled_and_release! {
     ),
     inline(never)
 )]
+#[cfg_attr(
+    all(
+        target_arch = "x86",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    ),
+    inline(always)
+)]
 pub fn release(verdict: Verdict, secret: &[u8], out: &mut [u8]) {
     assert_eq!(
         secret.len(),
@@ -372,8 +425,27 @@ pub fn release(verdict: Verdict, secret: &[u8], out: &mut [u8]) {
         not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
     ))]
     aarch64::release(verdict.0, secret, out);
+    #[cfg(all(
+        target_arch = "riscv32",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    ))]
+    riscv::release(verdict.0, secret, out);
+    #[cfg(all(
+        target_arch = "x86",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    ))]
+    // SAFETY: both point to `secret.len()` bytes, `out` writable, as checked above.
+    unsafe {
+        x86::release(verdict.0, secret.as_ptr(), out.as_mut_ptr(), secret.len())
+    };
     #[cfg(not(all(
-        any(target_arch = "arm", target_arch = "x86_64", target_arch = "aarch64"),
+        any(
+            target_arch = "arm",
+            target_arch = "riscv32",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "aarch64"
+        ),
         not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
     )))]
     compiled_release(verdict.0, secret, out);
@@ -427,13 +499,21 @@ compiled_comparison! {
 /// Whether `a` and `b` are equal, as a [`Verdict`] that a single fault cannot turn into a pass. The
 /// lengths are public, and unequal lengths fail at once.
 ///
-/// On 32-bit Arm and RV32 the comparison is assembly (module docs), elsewhere compiled code.
+/// On 32-bit Arm, RV32 and 32-bit x86 the comparison is assembly (module docs), elsewhere compiled
+/// code.
 #[cfg_attr(
     all(
         any(target_arch = "arm", target_arch = "riscv32"),
         not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
     ),
     inline(never)
+)]
+#[cfg_attr(
+    all(
+        target_arch = "x86",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    ),
+    inline(always)
 )]
 pub fn eq_slices(a: &[u8], b: &[u8]) -> Verdict {
     #[cfg(all(
@@ -446,8 +526,14 @@ pub fn eq_slices(a: &[u8], b: &[u8]) -> Verdict {
         not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
     ))]
     return Verdict(riscv::eq_slices(a, b));
+    #[cfg(all(
+        target_arch = "x86",
+        not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
+    ))]
+    // SAFETY: the pointers and lengths are those of the two slices.
+    return Verdict(unsafe { x86::eq_slices(a.as_ptr(), b.as_ptr(), a.len(), b.len()) });
     #[cfg(not(all(
-        any(target_arch = "arm", target_arch = "riscv32"),
+        any(target_arch = "arm", target_arch = "riscv32", target_arch = "x86"),
         not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
     )))]
     eq_slices_compiled(a, b)
@@ -455,7 +541,7 @@ pub fn eq_slices(a: &[u8], b: &[u8]) -> Verdict {
 
 /// [`eq_slices`] in Rust, where it is not assembly.
 #[cfg(not(all(
-    any(target_arch = "arm", target_arch = "riscv32"),
+    any(target_arch = "arm", target_arch = "riscv32", target_arch = "x86"),
     not(any(miri, side_channel_toolkit_msan, side_channel_toolkit_portable))
 )))]
 #[inline(always)]

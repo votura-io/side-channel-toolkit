@@ -241,7 +241,7 @@ pub(crate) fn isa_loops(x: &[u32; 8]) -> [u32; 8] {
     let mut collatz = (x[1] & 0x3ff) | 1;
     let mut length = 0u32;
     while collatz != 1 && length < 200 {
-        collatz = if collatz % 2 == 0 {
+        collatz = if collatz.is_multiple_of(2) {
             collatz / 2
         } else {
             3 * collatz + 1
