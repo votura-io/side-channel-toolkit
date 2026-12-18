@@ -19,11 +19,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::vec;
 use std::vec::Vec;
 
-/// The most states that the analysis keeps apart at one head of a block.
-const MAX_STATES: usize = 1024;
+/// The most states that the analysis keeps apart at one head of a block: enough for the drawing
+/// of a shuffled order of 64 on Cortex-M0, whose nested loops run pass by pass (1,024 up to 0.2.4,
+/// enough for 32).
+const MAX_STATES: usize = 4096;
 
 /// The most states that the analysis keeps apart in a whole function.
-const MAX_TOTAL_STATES: usize = 16384;
+const MAX_TOTAL_STATES: usize = 65536;
 
 /// The most instructions in one block, a bound that no function of a compiler reaches.
 const MAX_BLOCK: usize = 1 << 16;

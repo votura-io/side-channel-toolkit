@@ -579,6 +579,7 @@ fn step(
     bounds: (u64, u64),
     thumb: bool,
     report: bool,
+    code: &[u8],
 ) -> (Vec<Kind>, Vec<Finding>) {
     let ops: Vec<&Operand> = inst
         .operands
@@ -811,6 +812,24 @@ fn step(
                                 {
                                     loaded_values.push((r, v.clone()));
                                     loaded_copies.push((r, o));
+                                }
+                            }
+                            // A word of a literal pool in the function's code, which no relocation
+                            // of an object file names: its value, sign-extended. Thumb-1 makes a
+                            // frame larger than 508 bytes by adding such a word to `sp`.
+                            if m.base == PC && m.index.is_empty() && m.pre && dsts.len() == 1 {
+                                let from = if thumb { (pc + 4) & !3 } else { pc + 8 };
+                                let at = from.wrapping_add(m.offset as u64);
+                                let word = at
+                                    .checked_sub(bounds.0)
+                                    .and_then(|o| usize::try_from(o).ok())
+                                    .and_then(|o| code.get(o..o.checked_add(4)?))
+                                    .and_then(|w| <[u8; 4]>::try_from(w).ok());
+                                if let Some(w) = word
+                                    && (calls.helper)(at, at).is_none()
+                                {
+                                    let v = i64::from(i32::from_le_bytes(w));
+                                    loaded_values.push((dsts[0], Values::from([v])));
                                 }
                             }
                         }
@@ -2174,8 +2193,17 @@ pub(super) fn analyze(
                     let tail = name == "B"
                         && branch_target(inst, pc, len, thumb)
                             .is_some_and(|t| !(bounds.0..bounds.1).contains(&t));
-                    let (kinds, inherited) =
-                        step(inst, pc, len, st, calls, bounds, thumb, report.is_some());
+                    let (kinds, inherited) = step(
+                        inst,
+                        pc,
+                        len,
+                        st,
+                        calls,
+                        bounds,
+                        thumb,
+                        report.is_some(),
+                        code,
+                    );
                     if let Flow::Jump(t) = flow
                         && ((conditional && st.it == 0 && name == "B")
                             || matches!(name.as_str(), "CBZ" | "CBNZ"))

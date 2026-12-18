@@ -232,6 +232,17 @@ pub extern "C" fn p_shuffle_random_16(seed: &u64, o: &mut [usize; 16]) {
     }
 }
 
+/// The same drawing of an order of 64. Its frame is larger than Thumb-1's `sub sp` can make with
+/// an immediate, so the code adds a word of a literal pool to `sp`, whose value ct-asmcheck reads,
+/// and its passes take more states than ct-asmcheck kept up to 0.2.4.
+#[unsafe(no_mangle)]
+pub extern "C" fn p_shuffle_random_64(seed: &u64, o: &mut [usize; 64]) {
+    let order = side_channel_toolkit::shuffle::Permutation::<64>::random(&mut generator(seed));
+    for (out, i) in o.iter_mut().zip(order.iter()) {
+        *out = i;
+    }
+}
+
 /// A loop as long as the low bits of one share of a Boolean masking: a branch on it, which no
 /// compiler makes a selection.
 #[unsafe(no_mangle)]

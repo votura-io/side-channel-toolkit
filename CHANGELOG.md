@@ -153,6 +153,14 @@ version is 1.95.
   caller's stack, a twin that loads at an index from that word, which must be reported, and a
   probe that loads at an index from another word of the array, which 0.2.4 reported and which must
   not be.
+- On 32-bit Arm `asmcheck` lost the stack pointer in a function whose frame is larger than Thumb-1's
+  `sub sp` can make, which adds a word of a literal pool to `sp`: it read only that the word was
+  constant data, not its value, so that every place on the stack became unknown and a store of a
+  secret made the whole stack secret. It reads the value of a word of a literal pool in the
+  function's code that no relocation names. With that, and with 4 times the states that it keeps
+  apart (4,096 at a head of a block and 65,536 in a function), the drawing of a shuffled order of
+  64 has no finding on any of the object targets, a probe now, where up to 0.2.4 it had none for
+  32. The checker of the probes of the Cortex-M0 takes 2.8 s on an Apple M4.
 - On 32-bit Arm, `release` let the secret out under one flipped bit when the caller left the pass
   code of another verdict in r8: the compiler moved the code into the register of the block with
   `mov r3, r0`, which the bit made `mov r3, r8`, and all four masks opened, in the simulation of
