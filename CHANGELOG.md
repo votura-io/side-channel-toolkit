@@ -4,6 +4,54 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
+## [Unreleased]
+
+### Added
+
+- `wipe::Bytes<N>`, a byte array whose `Zeroize` is `wipe`, so that a `Secret<Bytes<N>>` is wiped
+  with `memset` and the block that keeps the writes, where `zeroize` writes a `[u8; N]` one byte at
+  a time.
+- `tests/fault_native.rs` flips a flag before any instruction, which reaches the conditions of
+  `cmov`, `setcc`, `csel`, `cset`, `isel`, `adc` and `sbb`, and a bit of a value that an
+  instruction loads or stores, from its decoded memory operands. The registers that an instruction
+  writes come from its operands too, as a failed release stores zeros over zeros. The campaign
+  runs on 32-bit x86, natively, and on RISC-V 64, PowerPC 64 and s390x in virtual machines under
+  QEMU (`scripts/fault-native-vm.sh`), whose user mode has no `ptrace`: Debian's kernel and
+  busybox in an initramfs, several machines side by side, each with a share of the faults
+  (`FAULT_NATIVE_SHARD`).
+- The campaign runs each fault to its instruction at full speed, through a breakpoint there, and
+  runs its faults in processes rather than threads: the forks of the threads of one process waited
+  for each other on its memory map, which held a campaign to two or three processors. On a 64-core
+  EPYC the combination, the release and the comparison now take 1, 3 and 13 seconds, where they
+  took 24, 88 and 463.
+
+### Changed
+
+- The minimum supported Rust version is 1.95, the first with stable inline assembly on PowerPC.
+  The countermeasures of `fault` on 32-bit x86 are naked functions, which need 1.88.
+- `eq_slices`, `Verdict::and` and `release` are assembly on 32-bit x86 (`src/fault/x86.rs`):
+  functions of their own that take their arguments on the stack and load each of them once for
+  each check, from offsets that differ in two bits or more. Their compiled code lost to the native
+  campaign: a flipped bit of the offset of the load of the first code of the combination made it
+  load the second (3 faults), and the comparison shared one load of a length between its checks (4
+  faults in each case of 16 bytes).
+- `Verdict::and` and `release` are assembly on RV32 (`src/fault/riscv.rs`), as on 32-bit Arm:
+  their compiled code passed the simulation, which another compiler could change.
+- `wipe` is inlined into its caller, so that a wipe of a length that the caller knows, such as of a
+  key in an array, becomes a few stores: 2.3 ns for 32 bytes on an Apple M4, where the call took
+  2.75 ns. The test that the compiler keeps the writes of `wipe` now runs on such a wipe without
+  LTO too, and still fails if neither the block nor the fence follows the writes.
+
+### Fixed
+
+- `tests/fault_native.rs` checks that `fork` succeeded and never signals a pid of zero or below,
+  and each traced child has a process group of its own. A fault that sent a child back into the
+  code of the test after the fork, where its pid is zero, could kill the whole process group of
+  the test, and a failed fork every process that the user may signal: a campaign on 32-bit x86 was
+  killed partway twice, and completes with these checks. The run without a fault has no alarm,
+  and the others wait `FAULT_NATIVE_ALARM` seconds, 5 by default, so that a slow machine does not
+  end a run that a fault made bad as a hang.
+
 ## [0.2.4] - 2026-12-18
 
 `fault` has a campaign of every single fault on x86-64 and AArch64, run on the processor itself,

@@ -14,7 +14,7 @@ use std::{
     },
 };
 
-use side_channel_toolkit::wipe::{self, ENABLED, Scratch, Secret, SecretVec};
+use side_channel_toolkit::wipe::{self, Bytes, ENABLED, Scratch, Secret, SecretVec};
 
 /// The system allocator, which notes whether the block at [`WATCH`] is all zeros when it is
 /// freed.
@@ -216,6 +216,22 @@ fn wipe_speed() {
             median(each)
         );
     }
+    // Wipes of a size that the caller knows, as of a key in an array, which the compiler can
+    // turn into a few stores where the wipe is inlined into its caller.
+    let mut keys = [[0xa5u8; 32]; 64];
+    let mut each = Vec::new();
+    for round in 0..31 {
+        let start = std::time::Instant::now();
+        for _ in 0..20_000 {
+            for key in keys.iter_mut() {
+                wipe::wipe(std::hint::black_box(key));
+            }
+        }
+        if round > 0 {
+            each.push(start.elapsed().as_nanos() as f64 / (20_000.0 * 64.0));
+        }
+    }
+    println!("wipe of a [u8; 32]: {:.2} ns", median(each));
 }
 
 /// A wiped vector is empty, and its allocation, spare capacity included, is zero.
@@ -253,6 +269,28 @@ fn secret_is_wiped_on_drop_with_the_feature() {
     );
     let block = v.as_ptr();
     assert_eq!(zero_when_freed(Secret::new(v), block), ENABLED);
+}
+
+/// So does a `Bytes` inside a `Secret`, which `wipe` wipes and not `zeroize` one byte at a time.
+#[test]
+fn secret_bytes_are_wiped_on_drop_with_the_feature() {
+    let secret = Box::new(Secret::new(Bytes([0xa5u8; 64])));
+    let block = (&**secret as *const Bytes<64>).cast::<u8>();
+    assert_eq!(zero_when_freed(secret, block), ENABLED);
+}
+
+/// A `Bytes` derefs to its array, starts as zeros and does not print its value.
+#[test]
+fn bytes_deref_and_hide_their_value() {
+    let mut key = Secret::new(Bytes::from([7u8; 4]));
+    key[0] = 1;
+    assert_eq!(**key, [1, 7, 7, 7]);
+    assert_eq!(format!("{:?}", *key), "Bytes<4>(<redacted>)");
+    let mut bytes = Bytes::<4>::default();
+    assert_eq!(*bytes, [0; 4]);
+    bytes[2] = 9;
+    zeroize::Zeroize::zeroize(&mut bytes);
+    assert_eq!(*bytes, [0; 4]);
 }
 
 /// A `SecretVec` wipes the allocations that it moves out of, the places of the values that it

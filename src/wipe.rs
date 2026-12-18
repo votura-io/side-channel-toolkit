@@ -14,7 +14,8 @@
 //! plain values, spare capacity included, [`Scratch`] is a byte buffer wiped this way when it is
 //! dropped, and [`SecretVec`] is a vector of plain values that also wipes the allocation it moves
 //! out of when it grows and the values it drops when it shrinks. [`Secret`] wraps any value that
-//! `zeroize` can wipe and wipes it when it is dropped. With the feature `lock`, [`Locked`] is a
+//! `zeroize` can wipe and wipes it when it is dropped, and a [`Bytes`] in it is wiped as [`wipe`]
+//! does, not one byte at a time as `zeroize` wipes an array. With the feature `lock`, [`Locked`] is a
 //! byte buffer in pages of its own that the operating system keeps out of swap, on Linux out of
 //! core dumps and, if asked, out of forked children, and on Windows out of the reports of Windows
 //! Error Reporting.
@@ -95,8 +96,12 @@ unsafe fn wipe_raw(ptr: *mut u8, len: usize) {
 /// a few stores of a known small length, followed by [`barrier::written`]. Elsewhere by volatile
 /// writes, of eight bytes where the bytes are aligned and of single bytes at their ends.
 ///
+/// Inlined, so that a wipe of a length that the caller knows, such as of a key in an array, can
+/// become a few stores in the caller: the block that follows the writes keeps them there too.
+///
 /// # Safety
 /// `ptr` is valid for writes of `len` bytes.
+#[inline]
 unsafe fn fill_raw(ptr: *mut u8, len: usize, byte: u8) {
     if barrier::KEEPS_WRITES {
         // SAFETY: the `len` bytes from `ptr` are valid for writes (the caller's promise).
@@ -426,8 +431,8 @@ impl<T: Copy> core::fmt::Debug for SecretVec<T> {
 /// time, each a volatile write, where [`wipe`] writes with `memset`. On an Apple M4, 164 KB took
 /// 42 µs that way and 1.1 to 1.2 µs with [`wipe`] (the ignored test `wipe_speed`). So a large
 /// buffer of plain values is better kept in a [`SecretVec`] or a [`Scratch`], whose drops wipe as
-/// [`wipe`] does, and a type of one's own wipes as fast in a `Secret` when its `Zeroize` calls
-/// [`wipe`] on its bytes:
+/// [`wipe`] does, a byte array in a [`Bytes`], whose `Zeroize` is [`wipe`], and a type of one's own
+/// wipes as fast in a `Secret` when its `Zeroize` calls [`wipe`] on its bytes:
 ///
 /// ```
 /// use side_channel_toolkit::wipe::{self, Secret};
@@ -445,6 +450,61 @@ impl<T: Copy> core::fmt::Debug for SecretVec<T> {
 /// // The drop wipes the 4096 bytes with `memset`, not one at a time.
 /// ```
 pub struct Secret<T: Zeroize>(T);
+
+/// A byte array whose `Zeroize` is [`wipe`], for a [`Secret`]: `Secret<Bytes<N>>` wipes its `N`
+/// bytes with `memset` and the block that keeps the writes, where `zeroize` writes a `[u8; N]` one
+/// byte at a time (see [`Secret`]).
+///
+/// ```
+/// use side_channel_toolkit::wipe::{Bytes, Secret};
+///
+/// let mut key = Secret::new(Bytes([0u8; 32]));
+/// key[..4].copy_from_slice(&[1, 2, 3, 4]);
+/// assert_eq!(key[3], 4);
+/// // The drop wipes the 32 bytes as `wipe` does.
+/// ```
+pub struct Bytes<const N: usize>(pub [u8; N]);
+
+impl<const N: usize> Zeroize for Bytes<N> {
+    #[inline]
+    fn zeroize(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+impl<const N: usize> Deref for Bytes<N> {
+    type Target = [u8; N];
+
+    #[inline]
+    fn deref(&self) -> &[u8; N] {
+        &self.0
+    }
+}
+
+impl<const N: usize> DerefMut for Bytes<N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8; N] {
+        &mut self.0
+    }
+}
+
+impl<const N: usize> From<[u8; N]> for Bytes<N> {
+    fn from(bytes: [u8; N]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl<const N: usize> Default for Bytes<N> {
+    fn default() -> Self {
+        Self([0; N])
+    }
+}
+
+impl<const N: usize> core::fmt::Debug for Bytes<N> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Bytes<{N}>(<redacted>)")
+    }
+}
 
 impl<T: Zeroize> Secret<T> {
     /// Wraps `value`.
