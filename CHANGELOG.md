@@ -4,7 +4,7 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
-## [0.2.5] - 2026-12-19
+## [0.2.5] - 2026-12-18
 
 `fault`'s campaigns now test what a caller leaves in its registers: both the simulation and the
 campaign on the processor, which runs on six Linux architectures, four of them in virtual machines
