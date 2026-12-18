@@ -83,7 +83,11 @@ version is 1.95.
   the caller left there (16 faults, one for each byte, with the secret in it). The compiled
   combinations passed under 1 and 1 faults on RISC-V 64, 7, 8 and 2 on PowerPC 64, and 2, 3 and 1 on
   s390x, and the compiled releases let the secret out under 68 faults on RISC-V 64 and 109 on
-  PowerPC 64.
+  PowerPC 64. The comparison on PowerPC 64 fills the places of its copies with odd numbers first:
+  each `std` of an argument is one bit from `lmw`, which loaded what the stack held into that
+  register and every one after it, the stores after it copied that into the other places, and both
+  checks compared the same, which passed when the stack made two equal lengths (one fault in each
+  case, in the first run of the workflow).
 - `Verdict::and` and `release` are assembly on RV32 (`src/fault/riscv.rs`), as on 32-bit Arm:
   their compiled code passed the simulation, which another compiler could change. The loop of the
   release has no compressed instructions, since `c.and` is one bit from `c.beqz`, a branch on

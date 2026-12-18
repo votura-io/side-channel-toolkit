@@ -39,8 +39,30 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
     unsafe {
         core::arch::asm!(
             // A frame of 80 bytes, then the copies of the second check, stored first: a, the length
-            // of a, b, the length of b.
+            // of a, b, the length of b. Before them, the odd numbers 1 to 15 in the words from 32 to
+            // 60: each `std` of a copy is one bit from `lmw`, which loads its register and every one
+            // after it from memory, and the stores after it then copied what it loaded into the
+            // other places, so that both checks compared what the stack held there, which passed
+            // when it made two equal lengths (one fault in every case on PowerPC 64 in CI). From
+            // these words an `lmw` loads lengths that differ and pointers that fault. `stw` is two
+            // bits from `lmw`, and `li` one bit from an `lmw` from page 0, which faults.
             "stdu 1, -80(1)",
+            "li 7, 1",
+            "stw 7, 32(1)",
+            "li 7, 3",
+            "stw 7, 36(1)",
+            "li 7, 5",
+            "stw 7, 40(1)",
+            "li 7, 7",
+            "stw 7, 44(1)",
+            "li 7, 9",
+            "stw 7, 48(1)",
+            "li 7, 11",
+            "stw 7, 52(1)",
+            "li 7, 13",
+            "stw 7, 56(1)",
+            "li 7, 15",
+            "stw 7, 60(1)",
             "std 3, 32(1)",
             "std 4, 40(1)",
             "std 5, 48(1)",

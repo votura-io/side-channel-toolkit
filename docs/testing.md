@@ -477,7 +477,7 @@ architectures run the gadgets in Rust, which no simulation checks.
   | AArch64, compiled comparison | 41,326 | 15,651 | 394 | 5,537 | 18,596 |
   | x86 | 22,802 | 8,450 | 1,775 | 2,994 | 12,252 |
   | RISC-V 64 | 35,050 | 11,312 | 876 | 7,193 | 18,906 |
-  | PowerPC 64 | 44,451 | 15,617 | 1,691 | 9,318 | 28,234 |
+  | PowerPC 64 | 46,355 | 17,521 | 3,595 | 9,318 | 28,234 |
   | s390x | 34,589 | 12,437 | 2,576 | 5,902 | 18,024 |
 
   The compiled code, which the portable build measures, did not withstand the campaign. On x86-64
@@ -506,28 +506,34 @@ architectures run the gadgets in Rust, which no simulation checks.
   0.2.4, with the pass code in r8 and r9), and on 32-bit x86, whose arguments are on the stack and
   read by both checks, a flipped bit turns a load of an argument into a store of its register over
   it, which made the comparison compare the first string with itself when the caller had left its
-  pointer in edi. A skip of the two moves that copy the first code of the combination left what the
-  caller had in both registers on RISC-V 64, PowerPC 64 and s390x (2 or 3 skips). The compiled
-  comparison of x86-64 turned its copies around the same way (3 faults in 0.2.4, with the pointers
-  in the caller's registers), and it is assembly since 0.2.5, which pushes the four arguments, the
-  copies of its second check, before anything else. Its first version cleared all the registers of
-  the arguments at its end, and a flipped bit of the return address, as `ret` loads it, sent control
-  back before the caller's call, which compared two empty strings and passed: it leaves two lengths
-  that differ there. The release keeps each byte in a register none of whose neighbours by one bit
-  holds an index or a count, and loads it with an instruction that no flipped bit turns into a load
-  of a segment register or into a branch on the byte: on x86-64 an index in r8 and the length in rdx
-  made 32 faults write past the output at places that depend on the byte, and `movzx`, which 0.2.4
-  used, is one bit from `lfs` and `lss`, which load a segment register from the secret (4 faults
-  that made a crash depend on it, with the third secret), and on RISC-V `c.and` is one bit from
-  `c.beqz`. Its pointers move by an addition of a register that holds 1, since `la` on s390x and
-  `addi` on PowerPC and RISC-V are one bit from a load into the pointer (15 faults on s390x). A
-  store of a byte that a flipped bit turns into a store of a vector or floating-point register
-  writes what the caller left there: bit 26 of `strb` on AArch64 makes it `str b0`, which let the
-  secret out in 0.2.4 with the secret in v0, and `stb` on PowerPC is one bit from `stfd` (16 faults,
-  one for each byte, before f8 was zero), so the release zeroes v0 and f8 first. The child of each
-  run starts with the registers that a call preserves set to zero before the poison: they carried
-  the state of the parent into the run, and a run with the same secret twice found 19 crashes that
-  differed.
+  pointer in edi. On PowerPC every store of an argument to the stack, `std 3, 32(1)` among them, is
+  one bit from `lmw`, which loads its register and every one after it from memory: the first copy of
+  the comparison turned into it loaded what the stack held into all four arguments, the stores after
+  it copied that into the other places, and both checks compared the same, which passed under one
+  fault of each case in the first run of the fault-vm workflow, where the stack made two equal
+  lengths, and under none on the server, where it did not. The places of the copies hold odd numbers
+  first now, from which the lengths differ and the pointers fault. A skip of the two moves that copy
+  the first code of the combination left what the caller had in both registers on RISC-V 64, PowerPC
+  64 and s390x (2 or 3 skips). The compiled comparison of x86-64 turned its copies around the same
+  way (3 faults in 0.2.4, with the pointers in the caller's registers), and it is assembly since
+  0.2.5, which pushes the four arguments, the copies of its second check, before anything else. Its
+  first version cleared all the registers of the arguments at its end, and a flipped bit of the
+  return address, as `ret` loads it, sent control back before the caller's call, which compared two
+  empty strings and passed: it leaves two lengths that differ there. The release keeps each byte in
+  a register none of whose neighbours by one bit holds an index or a count, and loads it with an
+  instruction that no flipped bit turns into a load of a segment register or into a branch on the
+  byte: on x86-64 an index in r8 and the length in rdx made 32 faults write past the output at
+  places that depend on the byte, and `movzx`, which 0.2.4 used, is one bit from `lfs` and `lss`,
+  which load a segment register from the secret (4 faults that made a crash depend on it, with the
+  third secret), and on RISC-V `c.and` is one bit from `c.beqz`. Its pointers move by an addition of
+  a register that holds 1, since `la` on s390x and `addi` on PowerPC and RISC-V are one bit from a
+  load into the pointer (15 faults on s390x). A store of a byte that a flipped bit turns into a
+  store of a vector or floating-point register writes what the caller left there: bit 26 of `strb`
+  on AArch64 makes it `str b0`, which let the secret out in 0.2.4 with the secret in v0, and `stb`
+  on PowerPC is one bit from `stfd` (16 faults, one for each byte, before f8 was zero), so the
+  release zeroes v0 and f8 first. The child of each run starts with the registers that a call
+  preserves set to zero before the poison: they carried the state of the parent into the run, and a
+  run with the same secret twice found 19 crashes that differed.
 - **The code.** Unit tests check that the parts of the verdict give the pass code, that every set
   of failed checks changes it by at least 12 bits, and the verdicts of equal and unequal strings: at
   every length up to 40 and at 255, equal strings pass, and a flipped bit of any byte on either
