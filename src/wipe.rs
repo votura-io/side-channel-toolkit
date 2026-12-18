@@ -799,7 +799,6 @@ fn stack_area<const N: usize>(word: usize) -> usize {
             options(nostack),
         );
     }
-    // SAFETY: the area is `len` bytes, valid for writes.
     #[cfg(not(all(
         any(
             target_arch = "x86",
@@ -812,6 +811,7 @@ fn stack_area<const N: usize>(word: usize) -> usize {
         ),
         not(any(miri, side_channel_toolkit_msan))
     )))]
+    // SAFETY: the area is `len` bytes, valid for writes.
     unsafe {
         fill_volatile(ptr, len, word as u8, word)
     };
@@ -1047,7 +1047,10 @@ mod tests {
     /// Called from the frame that painted the stack below it with 0xa5, `stack_area::<N>` with
     /// 0x3c: how far below the top of the painted area its area ends, a little above it for a
     /// small frame that saves fewer registers than the one that painted, how many painted bytes
-    /// below its area it wrote, and how many bytes of its area do not hold 0x3c.
+    /// below its area it wrote with data, and how many bytes of its area do not hold 0x3c. A zero
+    /// is no data: a probe of the stack stores zeros where a frame larger than a page will lie,
+    /// which reaches below an area that does not start at the bottom of its frame, as one of 4,095
+    /// bytes on AArch64 Linux with Rust 1.95.
     #[inline(never)]
     fn written_below<const N: usize>() -> (isize, usize, usize) {
         let painted = stack_area::<PAINT>(word_of(0xa5));
@@ -1056,7 +1059,8 @@ mod tests {
         let (mut below, mut missed) = (0, 0);
         let mut p = painted;
         while p < area.min(painted + PAINT) {
-            below += usize::from(read_byte(p) != 0xa5);
+            let b = read_byte(p);
+            below += usize::from(b != 0xa5 && b != 0);
             p += 1;
         }
         let mut p = area;
