@@ -25,7 +25,7 @@ include = [
 [dependencies]
 ctutils = { version = "0.4.8", optional = true, default-features = false }
 iced-x86 = { version = "1.22", optional = true, default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
-object = { version = "0.41", optional = true, default-features = false, features = ["read_core", "elf", "macho", "std"] }
+object = { version = "0.41", optional = true, default-features = false, features = ["read_core", "elf", "macho", "pe", "coff", "std"] }
 rayon = { version = "1.10", optional = true, default-features = false }
 rustc-demangle = { version = "0.1.24", optional = true }
 subtle = { version = "2.6", optional = true, default-features = false }
@@ -82,7 +82,9 @@ unsafe_op_in_unsafe_fn = "deny"
 # MemorySanitizer's poisoning, for a nightly build with `-Zsanitizer=memory`.
 # `--cfg side_channel_toolkit_thumb` says that a 32-bit Arm build runs in Thumb state, which stable
 # Rust does not tell: the test of the interpreter of `leakage` against the processor then runs.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(side_channel_toolkit_portable)", "cfg(side_channel_toolkit_msan)", "cfg(side_channel_toolkit_thumb)"] }
+# `--cfg side_channel_toolkit_asmcheck` makes the hooks of `ctgrind` leave marks that `asmcheck`
+# reads, for a build that the assembly checker checks.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(side_channel_toolkit_portable)", "cfg(side_channel_toolkit_msan)", "cfg(side_channel_toolkit_thumb)", "cfg(side_channel_toolkit_asmcheck)"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"

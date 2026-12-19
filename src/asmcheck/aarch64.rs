@@ -715,12 +715,14 @@ fn step(
         };
         // A relocation names the function that an object file calls: one of the file, which the
         // analysis follows at the address that it gives it, or one out of the file.
+        let mut diverging = matches!(site, Some(Site::Diverges));
         let followed = match site {
             Some(Site::Function(t, _)) => calls.follow(t, entry),
-            Some(Site::Outside) => None,
+            Some(Site::Outside | Site::Diverges) => None,
             _ => calls.follow(target, entry),
         };
         match followed {
+            Some(summary) if summary.diverges => diverging = true,
             Some(summary) => {
                 returns_secret = summary.returns_secret;
                 if all_exact {
@@ -733,7 +735,11 @@ fn step(
                     inherited.extend(summary.findings.values().cloned());
                 }
             }
+            None if diverging => {}
             None => found.push(Kind::Call),
+        }
+        if diverging {
+            calls.diverged = true;
         }
     }
 
@@ -1242,6 +1248,18 @@ type LoadPart = (Vec<u16>, bool, Option<Place>);
 
 /// A call of a helper of the runtime: its effect on memory and on the registers, by what it does.
 fn call_helper(st: &mut State, h: Helper) {
+    // A probe of the stack keeps every register but x16 and x17: the size in x15 stays for the
+    // subtraction from sp after it.
+    if h == Helper::Probe {
+        for r in [16, 17] {
+            st.regs.remove(&r);
+            st.unchanged.remove(&r);
+            st.set_place(r, None);
+            st.values.remove(&r);
+        }
+        st.forget_flags();
+        return;
+    }
     let arg = |i: usize| ARGUMENTS[i];
     if let Helper::Fill { dst, len, .. } | Helper::Copy { dst, len, .. } = h {
         match (st.place(arg(dst)), values::one(st.values.get(&arg(len)))) {
@@ -1251,6 +1269,17 @@ fn call_helper(st: &mut State, h: Helper) {
     }
     st.forget_flags();
     let inputs = (0..4).any(|i| st.secret(arg(i)));
+    // A mark of `ctgrind`: its bytes on the stack public or secret, and no secret left.
+    if let Helper::Mark {
+        address,
+        len,
+        public,
+    } = h
+    {
+        let n = values::one(st.values.get(&arg(len)));
+        let public = values::one(st.values.get(&arg(public))) == Some(1);
+        st.stack.mark(st.place(arg(address)), n, public, 8);
+    }
     // The secret that the helper may leave in its results and scratch registers.
     let data = match h {
         Helper::Fill { dst, len, fill } => {
@@ -1263,6 +1292,7 @@ fn call_helper(st: &mut State, h: Helper) {
             let n = values::one(st.values.get(&arg(len)));
             st.stack.copy(st.place(arg(dst)), st.place(arg(src)), n, 8)
         }
+        Helper::Mark { .. } => false,
         _ => inputs,
     };
     // A fill or a copy returns its destination in the first argument register.
@@ -1288,6 +1318,9 @@ pub(super) struct Calls<'r, 'a> {
     active: Vec<u64>,
     /// The seeds with which the analysis followed each callee ([`stack::MAX_SEEDS`]).
     seeds: BTreeMap<u64, usize>,
+    /// Whether the call that the step just made never returns ([`super::diverges`]), which ends
+    /// the path there.
+    diverged: bool,
 }
 
 /// What a function receives secret: its argument registers that hold one, and whether the stack
@@ -1317,6 +1350,7 @@ impl<'r, 'a> Calls<'r, 'a> {
             done: BTreeMap::new(),
             active: Vec::new(),
             seeds: BTreeMap::new(),
+            diverged: false,
         }
     }
 
@@ -1338,6 +1372,14 @@ impl<'r, 'a> Calls<'r, 'a> {
                 return None;
             }
             let callee = (self.resolve)(target)?;
+            if super::diverges(callee.name) {
+                let summary = Summary {
+                    diverges: true,
+                    ..Summary::default()
+                };
+                self.done.insert(key.clone(), summary);
+                return self.done.get(&key);
+            }
             self.active.push(target);
             let mut summary = analyze(callee.code, callee.address, self, &key.1);
             self.active.pop();
@@ -1416,6 +1458,10 @@ pub(super) fn analyze(
                 return (Next::Edges(Vec::new()), vec![Kind::Undecodable], Vec::new());
             };
             let (kinds, inherited) = step(inst, address + 4 * i as u64, st, calls, bounds, report);
+            // A call that never returns ends the path.
+            if std::mem::take(&mut calls.diverged) {
+                return (Next::Edges(Vec::new()), kinds, inherited);
+            }
             let branch = matches!(
                 inst.opcode,
                 Opcode::Bcc(_) | Opcode::CBZ | Opcode::CBNZ | Opcode::TBZ | Opcode::TBNZ

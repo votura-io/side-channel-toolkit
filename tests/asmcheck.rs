@@ -562,6 +562,136 @@ fn thumb_vector_unit() {
     assert_eq!(thumb(&pushed), vec![]);
 }
 
+/// The registers of the floating-point and vector unit, apart: a secret in d16 leaves a public
+/// value that goes through d17 public, in A32 and in Thumb, with the VFP, Advanced SIMD and a
+/// single register, and a comparison of the unit is secret as its operands are. Up to 0.2.5 the
+/// unit was one register: the first secret in it made every value that went through it secret, so
+/// that each of the public cases below was a finding. Assembled by GNU as for ARMv7-A.
+#[test]
+fn arm_vector_registers_apart() {
+    let a32_public = [
+        0x00, 0x0b, 0xd0, 0xed, // 0: vldr d16, [r0]
+        0x31, 0x2b, 0x43, 0xec, // 4: vmov d17, r2, r3
+        0x31, 0x4b, 0x55, 0xec, // 8: vmov r4, r5, d17
+        0x04, 0x60, 0x91, 0xe7, // c: ldr r6, [r1, r4]
+        0x1e, 0xff, 0x2f, 0xe1, // 10: bx lr
+    ];
+    assert_eq!(a32(&a32_public), vec![]);
+    let a32_secret = [
+        0x00, 0x0b, 0xd0, 0xed, // 0: vldr d16, [r0]
+        0x30, 0x4b, 0x55, 0xec, // 4: vmov r4, r5, d16
+        0x04, 0x60, 0x91, 0xe7, // 8: ldr r6, [r1, r4]
+        0x1e, 0xff, 0x2f, 0xe1, // c: bx lr
+    ];
+    assert_eq!(a32(&a32_secret), [(0x8, Kind::Address)]);
+    let compare = |first: u8| {
+        [
+            0x00, 0x0b, 0xd0, 0xed, // 0: vldr d16, [r0]
+            0x31, 0x2b, 0x43, 0xec, // 4: vmov d17, r2, r3
+            0x61, 0x1b, 0xf4, first, // 8: vcmp.f64 d17, d17, or d16, d17 with 0xee
+            0x10, 0xfa, 0xf1, 0xee, // c: vmrs APSR_nzcv, fpscr
+            0x00, 0x00, 0x00, 0x0a, // 10: beq 0x18
+            0x00, 0xf0, 0x20, 0xe3, // 14: nop
+            0x1e, 0xff, 0x2f, 0xe1, // 18: bx lr
+        ]
+    };
+    let mut secret_compare = compare(0xee);
+    secret_compare[9] = 0x0b;
+    assert_eq!(a32(&compare(0xee)), vec![]);
+    assert_eq!(a32(&secret_compare), [(0x10, Kind::Branch)]);
+    let neon = |n: u8| {
+        [
+            0x0f, 0x07, 0x60, 0xf4, // 0: vld1.8 {d16}, [r0]
+            0xb2, 0x11, n, 0xf3, // 4: veor d17, d18, d18 (0x42) or d16, d18 (0x40)
+            0x31, 0x4b, 0x55, 0xec, // 8: vmov r4, r5, d17
+            0x04, 0x60, 0x91, 0xe7, // c: ldr r6, [r1, r4]
+            0x1e, 0xff, 0x2f, 0xe1, // 10: bx lr
+        ]
+    };
+    assert_eq!(a32(&neon(0x42)), vec![]);
+    assert_eq!(a32(&neon(0x40)), [(0xc, Kind::Address)]);
+    let single = [
+        0x00, 0x0a, 0x90, 0xed, // 0: vldr s0, [r0]
+        0x90, 0x2a, 0x00, 0xee, // 4: vmov s1, r2
+        0x90, 0x4a, 0x10, 0xee, // 8: vmov r4, s1
+        0x04, 0x60, 0x91, 0xe7, // c: ldr r6, [r1, r4]
+        0x1e, 0xff, 0x2f, 0xe1, // 10: bx lr
+    ];
+    assert_eq!(a32(&single), vec![]);
+    let thumb_public = [
+        0xd0, 0xed, 0x00, 0x0b, // 0: vldr d16, [r0]
+        0x43, 0xec, 0x31, 0x2b, // 4: vmov d17, r2, r3
+        0x55, 0xec, 0x31, 0x4b, // 8: vmov r4, r5, d17
+        0x0e, 0x59, // c: ldr r6, [r1, r4]
+        0x70, 0x47, // e: bx lr
+    ];
+    assert_eq!(thumb(&thumb_public), vec![]);
+    let thumb_secret = [
+        0xd0, 0xed, 0x00, 0x0b, // 0: vldr d16, [r0]
+        0x55, 0xec, 0x30, 0x4b, // 4: vmov r4, r5, d16
+        0x0e, 0x59, // 8: ldr r6, [r1, r4]
+        0x70, 0x47, // a: bx lr
+    ];
+    assert_eq!(thumb(&thumb_secret), [(0x8, Kind::Address)]);
+}
+
+/// The vector extension of RISC-V, which ct-asmcheck 0.2.5 did not decode (every case below was a
+/// finding of undecodable bytes): a loop of a public length over secret bytes is clean, and a
+/// secret length, a secret vector of indices, a branch on an element of a secret vector and a
+/// division of secrets are findings, while an element of a vector that a move of a public value
+/// filled is public. Assembled by GNU as for rv64gcv.
+#[test]
+fn rv64_vector_extension() {
+    let public_loop = [
+        0xd7, 0x72, 0x06, 0x0c, // 0: vsetvli t0, a2, e8, m1, ta, ma
+        0x07, 0x04, 0x05, 0x02, // 4: vle8.v v8, (a0)
+        0x57, 0x04, 0x84, 0x02, // 8: vadd.vv v8, v8, v8
+        0x27, 0x84, 0x05, 0x02, // c: vse8.v v8, (a1)
+        0x67, 0x80, 0x00, 0x00, // 10: ret
+    ];
+    assert_eq!(rv64(&public_loop), vec![]);
+    let secret_length = [
+        0x03, 0xc6, 0x06, 0x00, // 0: lbu a2, 0(a3)
+        0xd7, 0x72, 0x06, 0x0c, // 4: vsetvli t0, a2, e8, m1, ta, ma
+        0x07, 0x04, 0x05, 0x02, // 8: vle8.v v8, (a0)
+        0x67, 0x80, 0x00, 0x00, // c: ret
+    ];
+    assert_eq!(rv64(&secret_length), [(0x8, Kind::Address)]);
+    let secret_index = [
+        0xd7, 0x72, 0x06, 0x0c, // 0: vsetvli t0, a2, e8, m1, ta, ma
+        0x07, 0x04, 0x05, 0x02, // 4: vle8.v v8, (a0)
+        0x87, 0x84, 0x85, 0x06, // 8: vluxei8.v v9, (a1), v8
+        0x67, 0x80, 0x00, 0x00, // c: ret
+    ];
+    assert_eq!(rv64(&secret_index), [(0x8, Kind::Address)]);
+    let scalar_secret = [
+        0xd7, 0x72, 0x06, 0x0c, // 0: vsetvli t0, a2, e8, m1, ta, ma
+        0x07, 0x04, 0x05, 0x02, // 4: vle8.v v8, (a0)
+        0x57, 0x23, 0x80, 0x42, // 8: vmv.x.s t1, v8
+        0x63, 0x04, 0x03, 0x00, // c: beqz t1, 0x14
+        0x13, 0x00, 0x00, 0x00, // 10: nop
+        0x67, 0x80, 0x00, 0x00, // 14: ret
+    ];
+    assert_eq!(rv64(&scalar_secret), [(0xc, Kind::Branch)]);
+    let scalar_public = [
+        0xd7, 0x72, 0x00, 0x0c, // 0: vsetvli t0, zero, e8, m1, ta, ma
+        0x07, 0x04, 0x05, 0x02, // 4: vle8.v v8, (a0)
+        0xd7, 0x34, 0x00, 0x5e, // 8: vmv.v.i v9, 0
+        0x57, 0x23, 0x90, 0x42, // c: vmv.x.s t1, v9
+        0x63, 0x04, 0x03, 0x00, // 10: beqz t1, 0x18
+        0x13, 0x00, 0x00, 0x00, // 14: nop
+        0x67, 0x80, 0x00, 0x00, // 18: ret
+    ];
+    assert_eq!(rv64(&scalar_public), vec![]);
+    let divide = [
+        0xd7, 0x72, 0x06, 0x0d, // 0: vsetvli t0, a2, e32, m1, ta, ma
+        0x07, 0x64, 0x05, 0x02, // 4: vle32.v v8, (a0)
+        0xd7, 0x24, 0x84, 0x86, // 8: vdiv.vv v9, v8, v8
+        0x67, 0x80, 0x00, 0x00, // c: ret
+    ];
+    assert_eq!(rv64(&divide), [(0x8, Kind::Division)]);
+}
+
 /// A32: conditional execution on secret flags, a selection, and the media instructions that
 /// yaxpeax-arm does not decode (`uxtb`, `rev`), which carry the secret.
 #[test]

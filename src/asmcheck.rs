@@ -52,9 +52,31 @@
 //! and their kin), and reports the division of a secret, a shift by a secret amount, and a fill
 //! or a copy at a secret address or of a secret length. In a library or an executable, so is a
 //! call of `memcpy`, `memmove`, `memset` or `bzero` of the C library through a stub of Mach-O, an
-//! entry of the procedure linkage table of x86-64 or AArch64 ELF, or a slot of the global offset
-//! table, by the name of the import. A fill or a copy of a length that the checker knows, up to
-//! 4 KiB, writes exactly its bytes on the stack, with the secrets and the addresses that it copies.
+//! entry of the procedure linkage table of ELF, a slot of the global offset table, or a slot of the
+//! import address table of a Windows image or a thunk that jumps through one, by the name of the
+//! import. A fill or a copy of a length that the checker knows, up to 4 KiB, writes exactly its
+//! bytes on the stack, with the secrets and the addresses that it copies. So is a call of the probe
+//! of the stack of Windows (`__chkstk`), which a function with a frame larger than a page makes
+//! first, and which keeps the size that it gets for the subtraction from the stack pointer.
+//!
+//! A call of a function that does not return ends the path: a panic or an abort of the standard
+//! library (`core::panicking` and the failures of slice indexing, `unwrap` and `expect`, of an
+//! allocation and of a capacity, `std::process::abort`), so that what follows the call in the code
+//! is on no path through it, and the bounds checks of safe code cost the checker nothing.
+//!
+//! # Declassification
+//!
+//! In a build with `--cfg side_channel_toolkit_asmcheck`, [`ctgrind::declassify`],
+//! [`ctgrind::public`] and [`ctgrind::secret`] call a mark of their own, which does nothing at run
+//! time and which the checker reads: the bytes that the mark names become public, or secret, where
+//! they lie on the stack at an address that the checker knows. A value revealed on purpose, such
+//! as the verdict of a comparison of a tag, is then public after `ctgrind::declassify`, and a
+//! branch on it no finding. In other builds, or for bytes away from the stack, the mark is missing
+//! or changes nothing, and such a branch is a finding.
+//!
+//! [`ctgrind::declassify`]: crate::ctgrind::declassify
+//! [`ctgrind::public`]: crate::ctgrind::public
+//! [`ctgrind::secret`]: crate::ctgrind::secret
 //!
 //! On 32-bit Arm an instruction runs or not on the flags when it lies in an `IT` block of Thumb or
 //! has a condition in A32. On secret flags it is a branch if it is a memory access, a branch or a
@@ -66,9 +88,14 @@
 //!   functions of the file, direct ones and those through the global offset table of a shared
 //!   library, where x86-64 Linux calls a function of another crate, to a depth of 16. On 32-bit
 //!   Arm and RISC-V it follows direct calls (`bl`, `blx`, `jal`, and the `auipc` and `jalr` of a
-//!   far call) but not those through a procedure linkage table. In an object file it follows a
-//!   call that a relocation names into a function of the file, as the linker would link it. Of the
-//!   calls into other files of a library or an executable it knows the helpers above only.
+//!   far call). A call through a procedure linkage table on AArch64, 32-bit Arm and RISC-V reaches
+//!   a helper above, or is a finding, also where the function lies in the file. In an object file
+//!   it follows a call that a relocation names into a function of the file, as the linker would
+//!   link it. Of the calls into other files of a library or an executable it knows the helpers
+//!   above only. In a Windows image, whose functions an image of MSVC names only in its exports,
+//!   the functions are those that it exports and those of its table of exceptions (`.pdata`),
+//!   which bounds each function that calls another, named by their addresses where nothing else
+//!   names them, and a call into code that none of them starts takes the code up to the next.
 //! - It tracks the stack byte by byte through every register that holds an address on it, the stack
 //!   pointer, the frame pointer, an address computed from them or spilled and loaded back, and
 //!   memory elsewhere as secret as a whole: a function that loads a pointer to memory away from the
@@ -88,6 +115,8 @@
 //!   ends at its bound. Which registers and words go is a choice that keeps the probes clean, the
 //!   drawing of a shuffled order of 128 among them, not a rule: a head with too many states may
 //!   lose what its loop needed. With more than 65,536 states in a function, every head keeps one.
+//!   Both bounds grow with [`Options::states`] (`--states` of `ct-asmcheck`), at the cost of time
+//!   and memory: on 32-bit Arm the drawing of a shuffled order of 128 in a library needs 16,384.
 //!   An address plus an index of unknown value may point anywhere
 //!   on the stack: a secret stored there makes the whole stack secret, a cause of false findings in
 //!   loops over arrays on the stack that it cannot bound. A call that gets exact addresses on the
@@ -103,11 +132,14 @@
 //! - It assumes that a function writes no stack object out of its bounds: no store through a
 //!   computed address reaches the words where the function saved a register that it restores, its
 //!   return address among them, so that a return is no branch on a secret.
-//! - It knows nothing of declassification: a branch on a value revealed on purpose is a finding.
-//! - It reads x86-64 and AArch64 code in ELF and Mach-O files, and 32-bit Arm (A32 and Thumb) and
-//!   RISC-V (RV32 and RV64 with C, M, A, F, D, Zba, Zbb, Zbc, Zbs, Zbkb, Zbkx and Zicond) code in
-//!   ELF files. On 32-bit Arm the registers of the floating-point and vector unit count as one,
-//!   secret or not, and on RISC-V the vector extension does not decode.
+//! - It reads x86-64 and AArch64 code in ELF and Mach-O files and in the PE and COFF files of
+//!   Windows, and 32-bit Arm (A32 and Thumb) and RISC-V (RV32 and RV64 with C, M, A, F, D, V, Zba,
+//!   Zbb, Zbc, Zbs, Zbkb, Zbkx and Zicond) code in ELF files. It takes x86-64 code in a PE or COFF
+//!   file to follow the calling convention of Windows, and AArch64 code that of Arm on every
+//!   system. On 32-bit Arm the
+//!   registers of the floating-point and vector unit are secret or not by halves of 4 bytes, and on
+//!   RISC-V the vector registers each as a whole, written by groups as `vsetvli` sets them (LMUL),
+//!   and all of a group secret where one element is.
 //! - Like Memcheck, it sees no instruction whose time depends on its operands other than division,
 //!   and no effect of the microarchitecture such as a prefetcher. A function without findings is
 //!   evidence about that build, not a proof about others.
@@ -132,8 +164,11 @@ mod x86_64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Arch {
-    /// x86-64.
+    /// x86-64, under the System V calling convention of Linux and macOS.
     X86_64,
+    /// x86-64 under the Windows x64 calling convention: arguments in rcx, rdx, r8 and r9, and rdi
+    /// and rsi kept by a callee.
+    X86_64Windows,
     /// AArch64 (A64).
     Aarch64,
     /// 32-bit Arm in the A32 instruction set.
@@ -227,6 +262,8 @@ struct Summary {
     /// Whether it may leave by a way that the analysis does not follow, an indirect jump, so that
     /// the stack at its returns does not say all that it wrote.
     unplaced: bool,
+    /// Whether it never returns: a panic ([`diverges`]), which the analysis does not follow.
+    diverges: bool,
 }
 
 impl Summary {
@@ -289,6 +326,18 @@ enum Helper {
     },
     /// A copy of `len` bytes from `src` to `dst` (`memcpy`, `memmove`), by argument register.
     Copy { dst: usize, src: usize, len: usize },
+    /// A probe of the stack of Windows (`__chkstk`, `___chkstk_ms`), which touches the pages that a
+    /// large frame takes and keeps every register but r10 and r11 on x86-64, and x16 and x17 on
+    /// AArch64: the size that it gets stays for the subtraction from the stack pointer after it.
+    Probe,
+    /// A mark of `ctgrind` in a build with `--cfg side_channel_toolkit_asmcheck`
+    /// (`ctgrind::asmcheck_mark`): the `len` bytes at `address` are public if `public` holds 1, and
+    /// secret otherwise, by argument register.
+    Mark {
+        address: usize,
+        len: usize,
+        public: usize,
+    },
 }
 
 impl Helper {
@@ -325,6 +374,12 @@ impl Helper {
                 dst: 0,
                 src: 1,
                 len: 2,
+            },
+            "__chkstk" | "___chkstk_ms" | "__chkstk_ms" => Helper::Probe,
+            _ if demangle(name) == "side_channel_toolkit::ctgrind::asmcheck_mark" => Helper::Mark {
+                address: 0,
+                len: 1,
+                public: 2,
             },
             _ => return None,
         })
@@ -363,6 +418,7 @@ impl Helper {
                     found.push(Kind::Branch);
                 }
             }
+            Helper::Mark { .. } | Helper::Probe => {}
         }
         found
     }
@@ -378,6 +434,8 @@ enum Site {
     Function(u64, bool),
     /// A function that the file does not have.
     Outside,
+    /// A function that never returns, a panic ([`diverges`]): the path ends at the call.
+    Diverges,
 }
 
 impl Site {
@@ -415,6 +473,34 @@ fn demangle(symbol: &str) -> String {
     format!("{:#}", rustc_demangle::demangle(symbol))
 }
 
+/// Whether the function of `symbol` never returns, a panic of core, std or alloc: the analysis
+/// does not follow it, and the path that calls it ends there. What a panic does, such as formatting
+/// its message, follows a branch that the analysis checks where the caller takes it, a finding if
+/// it depends on a secret. Up to 0.2.5 the analysis followed a panic into the code of std that
+/// prints it, whose branches on what it loads were findings of every function that could panic,
+/// such as `assert_eq!` on lengths in a function that the compiler did not inline.
+fn diverges(symbol: &str) -> bool {
+    let name = demangle(symbol);
+    let name = name.as_str();
+    name.starts_with("core::panicking::")
+        || name.starts_with("std::panicking::begin_panic")
+        || name.starts_with("std::panicking::rust_panic_with_hook")
+        || name.starts_with("core::cell::panic_already_")
+        || (name.starts_with("core::slice::index::") && name.ends_with("_fail"))
+        || matches!(
+            name,
+            "core::option::unwrap_failed"
+                | "core::option::expect_failed"
+                | "core::result::unwrap_failed"
+                | "core::str::slice_error_fail"
+                | "alloc::alloc::handle_alloc_error"
+                | "alloc::raw_vec::handle_error"
+                | "alloc::raw_vec::capacity_overflow"
+                | "std::process::abort"
+                | "rust_begin_unwind"
+        )
+}
+
 /// The findings in `code`, the machine code of one function that starts at `address` (module docs).
 /// Its calls are findings, since nothing here says what they call.
 pub fn check_code(arch: Arch, code: &[u8], address: u64) -> Vec<Finding> {
@@ -430,11 +516,16 @@ fn check_with<'a>(
     helper: &Helpers<'_>,
 ) -> Vec<Finding> {
     let findings = match arch {
-        Arch::X86_64 => {
+        Arch::X86_64 | Arch::X86_64Windows => {
+            let abi = if arch == Arch::X86_64 {
+                x86_64::SYSTEM_V
+            } else {
+                x86_64::WINDOWS
+            };
             x86_64::analyze(
                 code,
                 address,
-                &mut x86_64::Calls::new(resolve, pointer, helper),
+                &mut x86_64::Calls::new(resolve, pointer, helper, abi),
                 &x86_64::Entry::default(),
             )
             .findings
@@ -485,13 +576,51 @@ fn check_with<'a>(
 /// callee wrote on the caller's stack (module docs). A call that the analysis cannot follow is a
 /// finding: an indirect one, one out of the file that is no helper of the runtime, or one too deep
 /// or recursive.
-pub fn check_object(
+pub fn check_object(data: &[u8], select: impl FnMut(&str) -> bool) -> Result<Vec<Function>, Error> {
+    check_object_with(data, select, &Options::default())
+}
+
+/// How [`check_object_with`] analyzes.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// The most states that the analysis keeps apart at one head of a block, 4,096 by default,
+    /// and 16 times that in a whole function (module docs, Limits). A loop in a loop whose passes
+    /// the default joins may need more, at the cost of memory: 16,384 let the drawing of a shuffled
+    /// order of 128 stay clean in the probe libraries of 32-bit Arm Linux (0.2.6), and took 3.9 GB
+    /// for the probes of the shuffles on RV32, where the default takes 0.7 GB.
+    pub states: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            states: blocks::MAX_STATES,
+        }
+    }
+}
+
+/// [`check_object`] with `options`.
+pub fn check_object_with(
+    data: &[u8],
+    select: impl FnMut(&str) -> bool,
+    options: &Options,
+) -> Result<Vec<Function>, Error> {
+    blocks::with_states(options.states, || check_object_in(data, select))
+}
+
+fn check_object_in(
     data: &[u8],
     mut select: impl FnMut(&str) -> bool,
 ) -> Result<Vec<Function>, Error> {
     let file = object::File::parse(data)
         .map_err(|e| Error(format!("not a file that the checker reads: {e}")))?;
+    let windows = matches!(
+        file.format(),
+        object::BinaryFormat::Pe | object::BinaryFormat::Coff
+    );
     let arch = match file.architecture() {
+        object::Architecture::X86_64 if windows => Arch::X86_64Windows,
         object::Architecture::X86_64 => Arch::X86_64,
         object::Architecture::Aarch64 => Arch::Aarch64,
         object::Architecture::Arm => Arch::Arm,
@@ -538,6 +667,41 @@ pub fn check_object(
         entry.1 = entry.1.max(symbol.size());
     }
 
+    // In a Windows image: the functions that it exports, which an image of MSVC names only there,
+    // and those of its table of exceptions, which bounds every function that is no leaf, named by
+    // their addresses where nothing else names them, so that a call of one finds its code.
+    if file.format() == object::BinaryFormat::Pe {
+        let text = |address: u64| {
+            file.sections()
+                .find(|s| {
+                    s.kind() == object::SectionKind::Text
+                        && (s.address()..s.address() + s.size()).contains(&address)
+                })
+                .map(|s| s.index().0)
+        };
+        for export in file.exports().into_iter().flatten().flatten() {
+            let (object::NameOrOrdinal::Name(name), object::ExportTarget::Address { address }) =
+                (export.name(), export.target())
+            else {
+                continue;
+            };
+            let (Ok(name), Some(section)) = (core::str::from_utf8(name), text(address)) else {
+                continue;
+            };
+            let entry = symbols.entry((section, address)).or_default();
+            if !entry.0.iter().any(|n| n == name) {
+                entry.0.push(name.to_string());
+            }
+        }
+        for (begin, end) in runtime_functions(&file, arch) {
+            let Some(section) = text(begin) else { continue };
+            let entry = symbols
+                .entry((section, begin))
+                .or_insert_with(|| (std::vec![format!("<function at {begin:#x}>")], 0));
+            entry.1 = entry.1.max(end - begin);
+        }
+    }
+
     // Each function's code: (section, address) to its names and bytes.
     let mut code: Functions<'_> = BTreeMap::new();
     let keys: Vec<(usize, u64)> = symbols.keys().copied().collect();
@@ -575,9 +739,35 @@ pub fn check_object(
             (base(section) + address, (names[0].as_str(), bytes))
         })
         .collect();
+    // In a Windows image, a call into code that no symbol, export or entry of the table of
+    // exceptions names, as a leaf function may be: its code up to the next function that one does.
+    let image_text: Vec<(u64, &[u8])> = if file.format() == object::BinaryFormat::Pe {
+        file.sections()
+            .filter(|s| s.kind() == object::SectionKind::Text)
+            .filter_map(|s| Some((s.address(), s.data().ok()?)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let resolve = |target: u64| {
-        by_address.get(&target).map(|&(name, code)| Callee {
-            name,
+        if let Some(&(name, code)) = by_address.get(&target) {
+            return Some(Callee {
+                name,
+                code,
+                address: target,
+            });
+        }
+        let &(start, data) = image_text
+            .iter()
+            .find(|&&(start, data)| (start..start + data.len() as u64).contains(&target))?;
+        let end = by_address
+            .range(target..)
+            .next()
+            .map_or(start + data.len() as u64, |(&next, _)| next)
+            .min(start + data.len() as u64);
+        let code = data.get((target - start) as usize..(end - start) as usize)?;
+        Some(Callee {
+            name: "<a function that the image does not name>",
             code,
             address: target,
         })
@@ -623,6 +813,11 @@ pub fn check_object(
                 pointers.entry(address).or_insert(address);
             }
         }
+        if file.format() == object::BinaryFormat::Pe {
+            for (address, h) in windows_thunks(&file, arch, &linked_helpers, &by_address) {
+                linked_helpers.insert(address, h);
+            }
+        }
     }
     let pointer = |slot: u64| pointers.get(&slot).copied();
 
@@ -647,6 +842,8 @@ pub fn check_object(
                 };
                 let site = if let Some(helper) = Helper::named(name) {
                     Site::Helper(helper)
+                } else if diverges(name) {
+                    Site::Diverges
                 } else {
                     let address = if arm {
                         symbol.address() & !1
@@ -667,6 +864,15 @@ pub fn check_object(
     }
     for (&address, &h) in &linked_helpers {
         sites.insert(address, Site::Helper(h));
+    }
+    // The marks of `ctgrind` in a linked file: a function of the file, whose calls the analysis
+    // takes as marks rather than following them.
+    if linked {
+        for (&address, &(name, _)) in &by_address {
+            if let Some(h @ Helper::Mark { .. }) = Helper::named(name) {
+                sites.insert(address, Site::Helper(h));
+            }
+        }
     }
 
     let mut functions = Vec::new();
@@ -720,7 +926,7 @@ pub fn check_object(
 /// address that its code names for each, with the name of its symbol: the stubs and the slots of
 /// symbol pointers of Mach-O, which its indirect symbols name, and in ELF the slots of the global
 /// offset table that its dynamic relocations name and the entries of the procedure linkage table
-/// of x86-64 and AArch64 that jump through one of those.
+/// that jump through one of those, on x86-64, AArch64, 32-bit Arm and RISC-V.
 fn imports(file: &object::File<'_>, data: &[u8]) -> Vec<(u64, String)> {
     let mut found = Vec::new();
     match file.format() {
@@ -771,6 +977,40 @@ fn imports(file: &object::File<'_>, data: &[u8]) -> Vec<(u64, String)> {
                 }
             }
         }
+        object::BinaryFormat::Pe if file.is_64() => {
+            // The slots of the import address table, each with the name of its function.
+            use object::read::pe::{Import, PeFile64};
+            let Ok(pe) = PeFile64::parse(data) else {
+                return found;
+            };
+            let Ok(Some(table)) = pe.import_table() else {
+                return found;
+            };
+            let base = pe.relative_address_base();
+            let Ok(mut descriptors) = table.descriptors() else {
+                return found;
+            };
+            while let Ok(Some(d)) = descriptors.next() {
+                let first = d.first_thunk.get(object::LittleEndian);
+                let names = match d.original_first_thunk.get(object::LittleEndian) {
+                    0 => first,
+                    original => original,
+                };
+                let Ok(mut thunks) = table.thunks(names) else {
+                    continue;
+                };
+                let mut slot = base + u64::from(first);
+                while let Ok(Some(thunk)) = thunks.next::<object::pe::ImageNtHeaders64>() {
+                    if let Ok(Import::Name(_, name)) =
+                        table.import::<object::pe::ImageNtHeaders64>(thunk)
+                        && let Ok(name) = core::str::from_utf8(name)
+                    {
+                        found.push((slot, name.to_string()));
+                    }
+                    slot += 8;
+                }
+            }
+        }
         object::BinaryFormat::Elf => {
             let arch = file.architecture();
             // The slots that the dynamic linker fills with a function of another file.
@@ -787,6 +1027,18 @@ fn imports(file: &object::File<'_>, data: &[u8]) -> Vec<(u64, String)> {
                     object::Architecture::Aarch64 => matches!(
                         r_type,
                         object::elf::R_AARCH64_GLOB_DAT | object::elf::R_AARCH64_JUMP_SLOT
+                    ),
+                    object::Architecture::Arm => matches!(
+                        r_type,
+                        object::elf::R_ARM_GLOB_DAT | object::elf::R_ARM_JUMP_SLOT
+                    ),
+                    // RISC-V fills a slot of the global offset table with the address of a
+                    // function by a plain relocation of a word.
+                    object::Architecture::Riscv32 | object::Architecture::Riscv64 => matches!(
+                        r_type,
+                        object::elf::R_RISCV_JUMP_SLOT
+                            | object::elf::R_RISCV_32
+                            | object::elf::R_RISCV_64
                     ),
                     _ => false,
                 };
@@ -856,6 +1108,12 @@ fn imports(file: &object::File<'_>, data: &[u8]) -> Vec<(u64, String)> {
                             }
                         }
                     }
+                    (object::Architecture::Arm, ".plt") => {
+                        found.extend(arm_plt(start, bytes, &slots));
+                    }
+                    (object::Architecture::Riscv32 | object::Architecture::Riscv64, ".plt") => {
+                        found.extend(riscv_plt(start, bytes, &slots, file.is_64()));
+                    }
                     _ => {}
                 }
             }
@@ -866,9 +1124,541 @@ fn imports(file: &object::File<'_>, data: &[u8]) -> Vec<(u64, String)> {
     found
 }
 
+/// The functions of the table of exceptions of a Windows image (`.pdata`), from their first byte to
+/// their end: entries of 12 bytes on x86-64, a start, an end and unwinding data, and of 8 on
+/// AArch64, a start and either a length in words packed with the unwinding data or the address of
+/// a record (`.xdata`) whose first word gives it.
+fn runtime_functions(file: &object::File<'_>, arch: Arch) -> Vec<(u64, u64)> {
+    let Some(pdata) = file.section_by_name(".pdata") else {
+        return Vec::new();
+    };
+    let Ok(bytes) = pdata.data() else {
+        return Vec::new();
+    };
+    let base = file.relative_address_base();
+    let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    // A word of the image at a relative address.
+    let at = |rva: u32| -> Option<u32> {
+        let address = base + u64::from(rva);
+        file.sections().find_map(|s| {
+            let offset = address.checked_sub(s.address())?;
+            let data = s.data().ok()?;
+            let o = usize::try_from(offset).ok()?;
+            data.get(o..o + 4).map(word)
+        })
+    };
+    match arch {
+        Arch::X86_64Windows => bytes
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|e| {
+                (
+                    base + u64::from(word(&e[0..4])),
+                    base + u64::from(word(&e[4..8])),
+                )
+            })
+            .filter(|(begin, end)| begin < end)
+            .collect(),
+        Arch::Aarch64 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .filter_map(|e| {
+                let (begin, unwind) = (word(&e[0..4]), word(&e[4..8]));
+                let words = match unwind & 3 {
+                    1 | 2 => (unwind >> 2) & 0x7ff,
+                    0 => at(unwind)? & 0x3_ffff,
+                    _ => return None,
+                };
+                let begin = base + u64::from(begin);
+                (words > 0).then_some((begin, begin + 4 * u64::from(words)))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The helpers that a Windows image calls by code of its own: the thunks that jump through a slot
+/// of the import address table of a helper (`jmp qword ptr [rip + slot]` on x86-64, `adrp x16`,
+/// `ldr x16` and `br x16` on AArch64), which a call of a function that the compiler did not take
+/// as imported reaches, and the probe of the stack that a function with a large frame calls first:
+/// in an image of MSVC, which names no function but its exports, by the code that calls it, `mov
+/// eax, size`, the call and `sub rsp, rax` on x86-64, and `mov x15, size`, the call and `sub sp,
+/// sp, x15, uxtx #4` on AArch64.
+fn windows_thunks(
+    file: &object::File<'_>,
+    arch: Arch,
+    slots: &BTreeMap<u64, Helper>,
+    functions: &BTreeMap<u64, (&str, &[u8])>,
+) -> Vec<(u64, Helper)> {
+    let mut found = Vec::new();
+    for section in file.sections() {
+        if section.kind() != object::SectionKind::Text {
+            continue;
+        }
+        let Ok(bytes) = section.data() else { continue };
+        let start = section.address();
+        let word =
+            |k: usize| u32::from_le_bytes([bytes[k], bytes[k + 1], bytes[k + 2], bytes[k + 3]]);
+        match arch {
+            Arch::X86_64Windows => {
+                for k in 0..bytes.len().saturating_sub(5) {
+                    if bytes[k] != 0xff || bytes[k + 1] != 0x25 {
+                        continue;
+                    }
+                    let disp = word(k + 2) as i32;
+                    let slot = (start + k as u64 + 6).wrapping_add(disp as i64 as u64);
+                    if let Some(&h) = slots.get(&slot) {
+                        found.push((start + k as u64, h));
+                    }
+                }
+            }
+            Arch::Aarch64 => {
+                for k in (0..bytes.len().saturating_sub(11)).step_by(4) {
+                    let (adrp, ldr, br) = (word(k), word(k + 4), word(k + 8));
+                    if adrp & 0x9f00_001f != 0x9000_0010
+                        || ldr & 0xffc0_03ff != 0xf940_0210
+                        || br != 0xd61f_0200
+                    {
+                        continue;
+                    }
+                    let pc = start + k as u64;
+                    let imm = (((adrp >> 5) & 0x7_ffff) << 2) | ((adrp >> 29) & 3);
+                    let imm = (i64::from(imm) << 43) >> 31;
+                    let page = (pc & !0xfff).wrapping_add(imm as u64);
+                    let slot = page + u64::from((ldr >> 10) & 0xfff) * 8;
+                    if let Some(&h) = slots.get(&slot) {
+                        found.push((pc, h));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // In the prologue, after the pushes of the registers that the function keeps.
+    for (&address, &(_, code)) in functions {
+        let prologue = &code[..code.len().min(64)];
+        let target = match arch {
+            Arch::X86_64Windows => (0..prologue.len().saturating_sub(12)).find_map(|k| {
+                let c = &prologue[k..];
+                (c[0] == 0xb8 && c[5] == 0xe8 && c[10..13] == [0x48, 0x29, 0xc4]).then(|| {
+                    let rel = i32::from_le_bytes([c[6], c[7], c[8], c[9]]);
+                    (address + k as u64 + 10).wrapping_add(rel as i64 as u64)
+                })
+            }),
+            Arch::Aarch64 => (0..prologue.len().saturating_sub(11))
+                .step_by(4)
+                .find_map(|k| {
+                    let w = |o: usize| {
+                        u32::from_le_bytes([
+                            prologue[k + o],
+                            prologue[k + o + 1],
+                            prologue[k + o + 2],
+                            prologue[k + o + 3],
+                        ])
+                    };
+                    let (mov, bl, sub) = (w(0), w(4), w(8));
+                    (mov & 0xffe0_001f == 0xd280_000f
+                        && bl >> 26 == 0b10_0101
+                        && sub == 0xcb2f_73ff)
+                        .then(|| {
+                            let imm = ((bl & 0x3ff_ffff) as i64) << 38 >> 36;
+                            (address + k as u64 + 4).wrapping_add(imm as u64)
+                        })
+                }),
+            _ => None,
+        };
+        let Some(target) = target else { continue };
+        found.push((target, Helper::Probe));
+    }
+    found
+}
+
+/// The entries of a procedure linkage table of RISC-V that jump through one of `slots`, with the
+/// names of their functions: `auipc t3, hi` and then `ld t3, lo(t3)`, or `lw` on RV32, at the start
+/// of each entry of 16 bytes, after a header of 32. Addresses of RV32 wrap at 32 bits.
+fn riscv_plt(
+    start: u64,
+    bytes: &[u8],
+    slots: &BTreeMap<u64, String>,
+    is_64: bool,
+) -> Vec<(u64, String)> {
+    let mut found = Vec::new();
+    for k in (0..bytes.len().saturating_sub(7)).step_by(4) {
+        let word =
+            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let (auipc, load) = (word(k), word(k + 4));
+        // auipc t3 (x28), then lw or ld t3, imm(t3)
+        if auipc & 0xfff != 0xe17 || load & 0x000f_efff != 0x000e_2e03 {
+            continue;
+        }
+        let pc = start + k as u64;
+        let high = i64::from((auipc & 0xffff_f000) as i32);
+        let low = i64::from((load as i32) >> 20);
+        let mut slot = pc.wrapping_add(high.wrapping_add(low) as u64);
+        if !is_64 {
+            slot &= 0xffff_ffff;
+        }
+        if let Some(name) = slots.get(&slot) {
+            found.push((pc, name.clone()));
+        }
+    }
+    found
+}
+
+/// The entries of a procedure linkage table of 32-bit Arm that jump through one of `slots`, with
+/// the names of their functions: A32 entries that build the address of the slot in ip from the pc,
+/// by two or three `add` of rotated immediates as GNU ld writes them or by `movw`, `movt` and `add
+/// ip, ip, pc` as LLD does, and load the pc from it, and the Thumb stubs `bx pc` and `nop` that GNU
+/// ld puts before an entry that Thumb code calls.
+fn arm_plt(start: u64, bytes: &[u8], slots: &BTreeMap<u64, String>) -> Vec<(u64, String)> {
+    let mut found = Vec::new();
+    let mut ip: Option<(u64, u64)> = None;
+    let mut stub = None;
+    let mut k = 0;
+    while k + 4 <= bytes.len() {
+        let at = start + k as u64;
+        let half = u16::from_le_bytes([bytes[k], bytes[k + 1]]);
+        // `bx pc` and `nop`, a Thumb stub that goes on to the A32 entry after it
+        if half == 0x4778 && k + 4 <= bytes.len() {
+            stub = Some(at);
+            k += 4;
+            continue;
+        }
+        let w = u32::from_le_bytes([bytes[k], bytes[k + 1], bytes[k + 2], bytes[k + 3]]);
+        let rotated = (w & 0xff).rotate_right(2 * ((w >> 8) & 15)) as u64;
+        let imm16 = ((w >> 4) & 0xf000 | (w & 0xfff)) as u64;
+        let pc = at + 8;
+        ip = match w & 0xffff_f000 {
+            // add ip, pc, #imm: the start of an entry
+            0xe28f_c000 => Some((at, pc.wrapping_add(rotated))),
+            // add ip, ip, #imm
+            0xe28c_c000 => ip.map(|(s, v)| (s, v.wrapping_add(rotated))),
+            // ldr pc, [ip, #imm]!
+            0xe5bc_f000 => {
+                if let Some((s, v)) = ip {
+                    let slot = v.wrapping_add(u64::from(w & 0xfff));
+                    if let Some(name) = slots.get(&slot) {
+                        found.push((s, name.clone()));
+                        found.extend(stub.map(|t| (t, name.clone())));
+                    }
+                }
+                stub = None;
+                None
+            }
+            _ => match w & 0xfff0_f000 {
+                // movw ip, #imm16: the start of an entry
+                0xe300_c000 => Some((at, imm16)),
+                // movt ip, #imm16
+                0xe340_c000 => ip.map(|(s, v)| (s, (v & 0xffff) | imm16 << 16)),
+                _ if w == 0xe08c_c00f => ip.map(|(s, v)| (s, v.wrapping_add(pc) & 0xffff_ffff)),
+                // ldr pc, [ip]
+                _ if w == 0xe59c_f000 => {
+                    if let Some((s, v)) = ip
+                        && let Some(name) = slots.get(&v)
+                    {
+                        found.push((s, name.clone()));
+                        found.extend(stub.map(|t| (t, name.clone())));
+                    }
+                    stub = None;
+                    None
+                }
+                _ => ip,
+            },
+        };
+        k += 4;
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The words of `instructions` in little-endian bytes.
+    fn words(instructions: &[u32]) -> Vec<u8> {
+        instructions.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn the_entries_of_an_arm_plt_name_their_functions() {
+        let slots = BTreeMap::from([
+            (0x1_112b, "memcpy".to_string()),
+            (0x2_0040, "memset".to_string()),
+        ]);
+        // GNU ld: `add ip, pc, #0, 12`, `add ip, ip, #0x10000` and `ldr pc, [ip, #0x123]!`, an entry
+        // at 0x1000 whose slot is 0x1008 + 0x10000 + 0x123. Then the Thumb stub `bx pc` and `nop`
+        // of the next entry, and LLD's `movw ip, #0x0040`, `movt ip, #2`, `add ip, ip, pc` and `ldr
+        // pc, [ip]`, whose slot is 0x20040 plus the pc of the `add`, which it then holds, so
+        // 0x2_0040 less it.
+        let mut bytes = words(&[0xe28f_c600, 0xe28c_ca10, 0xe5bc_f123]);
+        bytes.extend([0x78, 0x47, 0xc0, 0x46]);
+        let add = 0x1000 + bytes.len() as u64 + 8;
+        let offset = (0x2_0040 - (add + 8)) as u32;
+        bytes.extend(words(&[
+            0xe300_c000 | (offset & 0xf000) << 4 | offset & 0xfff,
+            0xe340_c000 | (offset >> 28) << 16 | (offset >> 16) & 0xfff,
+            0xe08c_c00f,
+            0xe59c_f000,
+        ]));
+        let found = arm_plt(0x1000, &bytes, &slots);
+        assert_eq!(
+            found,
+            [
+                (0x1000, "memcpy".to_string()),
+                (0x1010, "memset".to_string()),
+                (0x100c, "memset".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_entries_of_a_risc_v_plt_name_their_functions() {
+        // auipc t3, 0x2 and ld t3, 0x10(t3) at 0x1020: the slot is 0x1020 + 0x2000 + 0x10, and
+        // on RV32 lw t3, -0x10(t3) at 0x80000000 with auipc t3, 0x80000 wraps to 0xfffffff0.
+        let slots = BTreeMap::from([(0x3030, "memcpy".to_string())]);
+        let mut bytes = std::vec![0; 32];
+        bytes.extend(words(&[0x0000_2e17, 0x010e_3e03, 0x000e_0367, 0x0000_0013]));
+        assert_eq!(
+            riscv_plt(0x1000, &bytes, &slots, true),
+            [(0x1020, "memcpy".to_string())]
+        );
+        let slots = BTreeMap::from([(0xffff_fff0, "memset".to_string())]);
+        let bytes = words(&[0x8000_0e17, 0xff0e_2e03, 0x000e_0367, 0x0000_0013]);
+        assert_eq!(
+            riscv_plt(0x8000_0000, &bytes, &slots, false),
+            [(0x8000_0000, "memset".to_string())]
+        );
+    }
+
+    /// A function that loads a secret, panics on a public condition and then branches on the
+    /// secret, and a callee at 0x2000 that branches on a secret too: called by the name of a panic,
+    /// the callee is not followed and the path ends at the call, so neither branch is a finding,
+    /// while under another name both are. On x86-64, AArch64 and RISC-V 64.
+    #[test]
+    fn a_call_of_a_panic_ends_the_path() {
+        let x86 = (
+            Arch::X86_64,
+            std::vec![
+                0x48, 0x8b, 0x07, // 1000: mov rax, qword ptr [rdi]
+                0x48, 0x39, 0xf2, // 1003: cmp rdx, rsi
+                0x75, 0x01, // 1006: jne 0x1009
+                0xc3, // 1008: ret
+                0xe8, 0xf2, 0x0f, 0x00, 0x00, // 1009: call 0x2000
+                0x48, 0x85, 0xc0, // 100e: test rax, rax
+                0x74, 0x01, // 1011: je 0x1014
+                0x90, // 1013: nop
+                0xc3, // 1014: ret
+            ],
+            std::vec![0x48, 0x8b, 0x07, 0x48, 0x85, 0xc0, 0x74, 0x01, 0x90, 0xc3],
+            [0x1011, 0x2006],
+        );
+        let a64 = (
+            Arch::Aarch64,
+            words(&[
+                0xf940_0008, // 1000: ldr x8, [x0]
+                0xeb02_003f, // 1004: cmp x1, x2
+                0x5400_0041, // 1008: b.ne 0x1010
+                0xd65f_03c0, // 100c: ret
+                0x9400_03fc, // 1010: bl 0x2000
+                0xf100_011f, // 1014: cmp x8, #0
+                0x5400_0040, // 1018: b.eq 0x1020
+                0xd503_201f, // 101c: nop
+                0xd65f_03c0, // 1020: ret
+            ]),
+            words(&[
+                0xf940_0008,
+                0xf100_011f,
+                0x5400_0040,
+                0xd503_201f,
+                0xd65f_03c0,
+            ]),
+            [0x1018, 0x2008],
+        );
+        let rv64 = (
+            Arch::Riscv64,
+            words(&[
+                0x0005_3283, // 1000: ld t0, 0(a0)
+                0x00c5_9463, // 1004: bne a1, a2, 0x100c
+                0x0000_8067, // 1008: ret
+                0x7f50_00ef, // 100c: jal ra, 0x2000
+                0x0002_8463, // 1010: beqz t0, 0x1018
+                0x0000_0013, // 1014: nop
+                0x0000_8067, // 1018: ret
+            ]),
+            words(&[0x0005_3283, 0x0002_8463, 0x0000_0013, 0x0000_8067]),
+            [0x1010, 0x2004],
+        );
+        for (arch, code, callee, branches) in [x86, a64, rv64] {
+            for (name, expected) in [
+                ("_ZN4core9panicking5panic17h0123456789abcdefE", Vec::new()),
+                (
+                    "_ZN6helper17h0123456789abcdefE",
+                    branches.iter().map(|&a| (a, Kind::Branch)).collect(),
+                ),
+            ] {
+                let resolve = |target: u64| {
+                    (target == 0x2000).then(|| Callee {
+                        name,
+                        code: &callee,
+                        address: 0x2000,
+                    })
+                };
+                let mut found: Vec<(u64, Kind)> =
+                    check_with(arch, &code, 0x1000, &resolve, &|_| None, &|_, _| None)
+                        .iter()
+                        .map(|f| (f.address, f.kind))
+                        .collect();
+                found.sort();
+                assert_eq!(found, expected, "{arch:?} {name}");
+            }
+        }
+    }
+
+    /// The marks of `ctgrind` in a build with `--cfg side_channel_toolkit_asmcheck`: a byte of
+    /// the secret declassified on the stack, then compared, is no finding, and a constant marked
+    /// secret there is one. Without the mark, a call of a function that the analysis does not know.
+    #[test]
+    fn a_mark_of_ctgrind_declassifies_or_makes_secret() {
+        let code = |byte: [u8; 3], public: u8| {
+            let mut code = std::vec![0x48, 0x83, 0xec, 0x08]; // 0: sub rsp, 0x8
+            code.extend(byte); // 4: mov al, byte ptr [rdi], or mov al, 0x5 with a nop
+            code.extend([
+                0x88, 0x04, 0x24, // 7: mov byte ptr [rsp], al
+                0x48, 0x89, 0xe7, // a: mov rdi, rsp
+                0xbe, 0x01, 0x00, 0x00, 0x00, // d: mov esi, 0x1
+                0xba, public, 0x00, 0x00, 0x00, // 12: mov edx, public
+                0xe8, 0x00, 0x00, 0x00, 0x00, // 17: call the mark
+                0x80, 0x3c, 0x24, 0x00, // 1c: cmp byte ptr [rsp], 0x0
+                0x74, 0x01, // 20: je 0x23
+                0x90, // 22: nop
+                0x48, 0x83, 0xc4, 0x08, // 23: add rsp, 0x8
+                0xc3, // 27: ret
+            ]);
+            code
+        };
+        let mark = |at: u64, _: u64| {
+            (at == 0x17)
+                .then(|| {
+                    Helper::named(
+                        "_ZN20side_channel_toolkit7ctgrind13asmcheck_mark17h0123456789abcdefE",
+                    )
+                })
+                .flatten()
+                .map(Site::Helper)
+        };
+        let run = |code: &[u8], helper: &Helpers<'_>| -> Vec<(u64, Kind)> {
+            check_with(Arch::X86_64, code, 0, &|_| None, &|_| None, helper)
+                .iter()
+                .map(|f| (f.address, f.kind))
+                .collect()
+        };
+        let secret_byte = [0x8a, 0x07, 0x90];
+        let constant = [0xb0, 0x05, 0x90];
+        assert_eq!(run(&code(secret_byte, 1), &mark), []);
+        assert_eq!(run(&code(constant, 1), &mark), []);
+        assert_eq!(run(&code(constant, 0), &mark), [(0x20, Kind::Branch)]);
+        assert_eq!(
+            run(&code(secret_byte, 1), &|_, _| None),
+            [(0x17, Kind::Call), (0x20, Kind::Branch)]
+        );
+    }
+
+    /// The probe of the stack of Windows, which a frame larger than a page calls with its size in
+    /// rax before it subtracts rax from rsp: known as a probe, the size stays and the frame stays
+    /// exact, so that a public word of it stays public beside a secret one. Without, a call that
+    /// the analysis does not follow, after which neither the argument nor the frame is known.
+    /// Under the Windows convention on x86-64: the first argument in rcx.
+    #[test]
+    fn a_probe_of_the_stack_of_windows_keeps_the_size() {
+        let code = [
+            0x53, // 0: push rbx
+            0xb8, 0x00, 0x20, 0x00, 0x00, // 1: mov eax, 0x2000
+            0xe8, 0x00, 0x00, 0x00, 0x00, // 6: call the probe
+            0x48, 0x29, 0xc4, // b: sub rsp, rax
+            0x8a, 0x01, // e: mov al, byte ptr [rcx]
+            0x88, 0x04, 0x24, // 10: mov byte ptr [rsp], al
+            0x48, 0xc7, 0x44, 0x24, 0x08, 0x00, 0x00, 0x00,
+            0x00, // 13: mov qword ptr [rsp + 8], 0
+            0x48, 0x83, 0x7c, 0x24, 0x08, 0x00, // 1c: cmp qword ptr [rsp + 8], 0
+            0x74, 0x01, // 22: je 0x25
+            0x90, // 24: nop
+            0x48, 0x81, 0xc4, 0x00, 0x20, 0x00, 0x00, // 25: add rsp, 0x2000
+            0x5b, // 2c: pop rbx
+            0xc3, // 2d: ret
+        ];
+        let probe = |at: u64, _: u64| (at == 6).then_some(Site::Helper(Helper::Probe));
+        let found = |helper: &Helpers<'_>| -> Vec<(u64, Kind)> {
+            check_with(Arch::X86_64Windows, &code, 0, &|_| None, &|_| None, helper)
+                .iter()
+                .map(|f| (f.address, f.kind))
+                .collect()
+        };
+        assert_eq!(found(&probe), []);
+        assert_eq!(
+            found(&|_, _| None),
+            [
+                (0x6, Kind::Call),
+                (0xe, Kind::Address),
+                (0x22, Kind::Branch)
+            ]
+        );
+        assert_eq!(Helper::named("___chkstk_ms"), Some(Helper::Probe));
+
+        // On AArch64: the size in units of 16 bytes in x15, and `sub sp, sp, x15, uxtx #4`.
+        let words: [u32; 13] = [
+            0xa9bf_7bfd, // 0: stp x29, x30, [sp, #-16]!
+            0xd280_400f, // 4: mov x15, #0x200
+            0x9400_0000, // 8: bl the probe
+            0xcb2f_73ff, // c: sub sp, sp, x15, uxtx #4
+            0x3940_0008, // 10: ldrb w8, [x0]
+            0x3900_03e8, // 14: strb w8, [sp]
+            0xf900_07ff, // 18: str xzr, [sp, #8]
+            0xf940_07e9, // 1c: ldr x9, [sp, #8]
+            0xb400_0049, // 20: cbz x9, 0x28
+            0xd503_201f, // 24: nop
+            0x9140_0bff, // 28: add sp, sp, #0x2, lsl #12
+            0xa8c1_7bfd, // 2c: ldp x29, x30, [sp], #16
+            0xd65f_03c0, // 30: ret
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let probe = |at: u64, _: u64| (at == 8).then_some(Site::Helper(Helper::Probe));
+        let found = |helper: &Helpers<'_>| -> Vec<(u64, Kind)> {
+            check_with(Arch::Aarch64, &code, 0, &|_| None, &|_| None, helper)
+                .iter()
+                .map(|f| (f.address, f.kind))
+                .collect()
+        };
+        assert_eq!(found(&probe), []);
+        assert_eq!(
+            found(&|_, _| None),
+            [
+                (0x8, Kind::Call),
+                (0x10, Kind::Address),
+                (0x20, Kind::Branch)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_panic_diverges() {
+        for name in [
+            "_ZN4core9panicking5panic17h0123456789abcdefE",
+            "_RNvNtCsiK91Hj7JRZu_4core9panicking13assert_failed",
+            "_ZN4core6option13unwrap_failed17h0123456789abcdefE",
+            "_ZN4core5slice5index24slice_end_index_len_fail17h0123456789abcdefE",
+        ] {
+            assert!(diverges(name), "{name}");
+        }
+        for name in [
+            "_ZN3std9panicking3try17h0123456789abcdefE",
+            "_ZN4core5slice5index5index17h0123456789abcdefE",
+            "memcpy",
+        ] {
+            assert!(!diverges(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_summary_has_one_finding_of_a_kind_at_an_address() {

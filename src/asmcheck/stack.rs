@@ -21,7 +21,7 @@
 //! the callee's frame and the arguments that it gets on the stack, so that the stores of the
 //! callee through them land at offsets that the caller can place again ([`Stack::call_with`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::vec;
 use std::vec::Vec;
 
@@ -404,6 +404,11 @@ pub(super) struct Stack {
     /// away from the stack or to a place on the stack not known exactly: a value loaded from
     /// memory may then be one.
     escaped: bool,
+    /// The words that the function itself wrote with a value that is no address, which a load of
+    /// the word gives back as none, also after an address escaped: up to 0.2.5 such a load gave
+    /// an address that may point anywhere, so that a counter spilled and loaded back made the
+    /// address that it indexed point anywhere too.
+    plain: BTreeSet<i64>,
     /// Whether the bytes above the stack pointer at entry, from `incoming_from` up, the caller's
     /// frame and the arguments that it passed on the stack, count as secret.
     incoming_secret: bool,
@@ -543,6 +548,7 @@ impl Stack {
                 let pointer = match self.pointers.get(&s) {
                     Some(&p) if size == word => Some(p),
                     _ if self.overlapping(s, size, word).next().is_some() => Some(Place::Anywhere),
+                    _ if size == word && self.plain.contains(&s) => None,
                     _ => escaped,
                 };
                 (self.secret_at(s, size), pointer)
@@ -613,12 +619,20 @@ impl Stack {
                 }
                 match pointer {
                     Some(p) if size == word && !conditional => {
+                        self.unplain(s, size, word);
                         self.pointers.insert(s, p);
                     }
                     Some(p) if size == word => {
+                        self.unplain(s, size, word);
                         self.pointers.insert(s, p.join_with(old));
                     }
-                    Some(_) => self.leak(),
+                    Some(_) => {
+                        self.unplain(s, size, word);
+                        self.leak();
+                    }
+                    None if size == word && !conditional => {
+                        self.plain.insert(s);
+                    }
                     None => {}
                 }
             }
@@ -651,6 +665,9 @@ impl Stack {
                     for k in reached {
                         self.pointers.insert(k, Place::Anywhere);
                     }
+                    if pointer.is_some() {
+                        self.unplain(o, size, word);
+                    }
                     match pointer {
                         Some(q) if size == word => {
                             self.pointers.insert(o, q.join_with(old));
@@ -672,6 +689,7 @@ impl Stack {
                     *p = Place::Anywhere;
                 }
                 if pointer.is_some() {
+                    self.plain.retain(|&w| w + word <= k);
                     self.leak();
                 }
             }
@@ -684,6 +702,7 @@ impl Stack {
                     *p = Place::Anywhere;
                 }
                 if pointer.is_some() {
+                    self.plain.clear();
                     self.leak();
                 }
             }
@@ -710,6 +729,26 @@ impl Stack {
                 let place = place.map(Place::indexed);
                 self.store(place, word, secret, None, word, false, false);
             }
+        }
+    }
+
+    /// A mark of `ctgrind` (`ctgrind::asmcheck_mark`): the `len` bytes at `place` become public if
+    /// `public`, where the place is exact and the length known, and secret otherwise, where they
+    /// may lie. A mark of public bytes elsewhere, or of bytes that a store through an address not
+    /// known exactly made secret with the rest of the frame, changes nothing.
+    pub(super) fn mark(&mut self, place: Option<Place>, len: Option<i64>, public: bool, word: i64) {
+        match (place, len) {
+            (Some(Place::At(s)), Some(n)) if (0..=MAX_COPY).contains(&n) => {
+                if public {
+                    self.secret.remove(s, s + n);
+                } else {
+                    self.secret.insert(s, s + n);
+                }
+            }
+            (Some(p), _) if !public => {
+                self.store(Some(p.indexed()), word, true, None, word, false, true);
+            }
+            _ => {}
         }
     }
 
@@ -760,9 +799,21 @@ impl Stack {
                     },
                 ),
             };
+            // The words of the source that hold no address give theirs, after every word of the
+            // destination lost its own.
+            let plain: Vec<i64> = match src {
+                Some(Place::At(s)) => self
+                    .plain
+                    .range(s..s + n - word + 1)
+                    .map(|&w| w - s)
+                    .collect(),
+                _ => Vec::new(),
+            };
             if n > 0 {
                 self.store(Some(Place::At(d)), n, false, None, word, false, false);
+                self.unplain(d, n, word);
             }
+            self.plain.extend(plain.into_iter().map(|w| d + w));
             let mut k = 0;
             while k < n {
                 if secret[k as usize] {
@@ -776,6 +827,7 @@ impl Stack {
                 }
             }
             for (offset, p) in pointers {
+                self.plain.remove(&(d + offset));
                 self.pointers.insert(d + offset, p);
             }
             self.forget_implied();
@@ -806,6 +858,14 @@ impl Stack {
     fn leak(&mut self) {
         self.escaped = true;
         self.leaked = true;
+    }
+
+    /// Forgets that the words that share a byte with the `size` bytes at `s` hold no address.
+    fn unplain(&mut self, s: i64, size: i64, word: i64) {
+        let reached: Vec<i64> = self.plain.range(s - word + 1..s + size).copied().collect();
+        for w in reached {
+            self.plain.remove(&w);
+        }
     }
 
     /// The words that hold an address on the stack and share a byte with the `size` bytes at `s`.
@@ -890,6 +950,7 @@ impl Stack {
         for q in self.pointers.range_mut(from..).map(|(_, q)| q) {
             *q = Place::Anywhere;
         }
+        self.plain.retain(|&w| w < from);
         // The callee may leave an address that it got where the caller loads it from later.
         self.leak();
         self.forget_implied();
@@ -922,6 +983,7 @@ impl Stack {
             for k in reached {
                 self.pointers.remove(&k);
             }
+            self.unplain(lo, hi - lo, word);
         }
         for (&lo, &hi) in exit.secret.0.range(half..) {
             self.secret.insert(lo + shift, hi + shift);
@@ -933,6 +995,7 @@ impl Stack {
                 Some(k) if k >= half => p.offset(shift),
                 _ => Place::Anywhere,
             };
+            self.plain.remove(&(slot + shift));
             self.pointers.insert(slot + shift, q);
         }
         if exit.leaked {
@@ -965,6 +1028,7 @@ impl Stack {
                 self.pointers.insert(k, p);
             }
         }
+        self.plain = self.plain.intersection(&other.plain).copied().collect();
         self.escaped |= other.escaped;
         self.incoming_secret |= other.incoming_secret;
         self.top = self.top.max(other.top);
@@ -1000,6 +1064,7 @@ impl Stack {
             self.pointers.clear();
             self.leak();
         }
+        self.plain.clear();
         self.top += by;
     }
 }
@@ -1176,6 +1241,73 @@ mod tests {
         st.store(Some(Place::From(-48)), 4, false, None, 8, false, false);
         assert_eq!(
             st.load(Some(Place::At(-40)), 8, 8, false).1,
+            Some(Place::Anywhere)
+        );
+    }
+
+    /// After an address escaped, a word with no entry may hold one, but a word that the function
+    /// wrote with a value that is no address gives none back, until something may have written an
+    /// address there: a store of one, a call that gets an address below it, or a join with a path
+    /// that did not write it.
+    #[test]
+    fn a_word_written_with_no_address_gives_none_back() {
+        let mut st = Stack::entry(false, 0);
+        st.store(Some(Place::At(-16)), 8, false, None, 8, false, false);
+        st.assume_escaped();
+        assert_eq!(st.load(Some(Place::At(-16)), 8, 8, false).1, None);
+        assert_eq!(
+            st.load(Some(Place::At(-24)), 8, 8, false).1,
+            Some(Place::Anywhere)
+        );
+        // a byte of the word, written with no address, leaves it so
+        let mut byte = st.clone();
+        byte.store(Some(Place::At(-12)), 1, false, None, 8, false, false);
+        assert_eq!(byte.load(Some(Place::At(-16)), 8, 8, false).1, None);
+        // an address stored over it
+        let mut over = st.clone();
+        over.store(
+            Some(Place::At(-16)),
+            8,
+            false,
+            Some(Place::At(-64)),
+            8,
+            false,
+            false,
+        );
+        assert_eq!(
+            over.load(Some(Place::At(-16)), 8, 8, false).1,
+            Some(Place::At(-64))
+        );
+        // an address stored at a place not known exactly that may be the word
+        let mut range = st.clone();
+        range.store(
+            Some(Place::Range {
+                lo: -24,
+                hi: -16,
+                step: 8,
+            }),
+            8,
+            false,
+            Some(Place::At(-64)),
+            8,
+            false,
+            false,
+        );
+        assert_ne!(range.load(Some(Place::At(-16)), 8, 8, false).1, None);
+        // a call that gets an address below it
+        let mut call = st.clone();
+        call.call(&[Place::At(-32)], 8);
+        assert_eq!(
+            call.load(Some(Place::At(-16)), 8, 8, false).1,
+            Some(Place::Anywhere)
+        );
+        // a join with a path that did not write it
+        let mut other = Stack::entry(false, 0);
+        other.assume_escaped();
+        let mut joined = st.clone();
+        joined.join(&other);
+        assert_eq!(
+            joined.load(Some(Place::At(-16)), 8, 8, false).1,
             Some(Place::Anywhere)
         );
     }

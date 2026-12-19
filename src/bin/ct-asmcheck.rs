@@ -6,15 +6,16 @@ use std::process::ExitCode;
 use side_channel_toolkit::asmcheck::{self, Function};
 
 const USAGE: &str = "\
-usage: ct-asmcheck FILE [--clean PREFIX]... [--leaky PREFIX]...
+usage: ct-asmcheck FILE [--clean PREFIX]... [--leaky PREFIX]... [--states N]
 
 Checks functions of FILE, an object file, an executable or a library with x86-64 or AArch64 code
-in ELF or Mach-O, or 32-bit Arm (A32, Thumb) or RISC-V (RV32, RV64) code in ELF, for conditional
-branches, memory addresses and divisions that depend on secrets.
+in ELF, Mach-O or the PE and COFF of Windows, or 32-bit Arm (A32, Thumb) or RISC-V (RV32, RV64)
+code in ELF, for conditional branches, memory addresses and divisions that depend on secrets.
 Every function whose name starts with a --clean prefix must have no finding, and every function
 whose name starts with a --leaky prefix must have one at least. A checked function reads its
 secrets from memory through public pointers: the documentation of side_channel_toolkit::asmcheck
-gives the rules.
+gives the rules. --states sets the most states that the analysis keeps apart at the head of a
+block (4096), and 16 times that in a function: more for loops in loops, at the cost of memory.
 
 Exit status: 0 if every function is as expected, 1 if not, 2 if FILE cannot be checked.";
 
@@ -35,6 +36,7 @@ fn print_findings(function: &Function) {
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let (mut file, mut clean, mut leaky) = (None, Vec::new(), Vec::new());
+    let mut options = asmcheck::Options::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--clean" | "--leaky" => {
@@ -46,6 +48,12 @@ fn main() -> ExitCode {
                 } else {
                     leaky.push(prefix);
                 }
+            }
+            "--states" => {
+                let Some(n) = args.next().and_then(|n| n.parse().ok()) else {
+                    return usage();
+                };
+                options.states = n;
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -73,14 +81,14 @@ fn main() -> ExitCode {
     let matches = |prefixes: &[String], f: &Function| {
         starts(prefixes, &f.name) || starts(prefixes, &f.demangled)
     };
-    let functions =
-        match asmcheck::check_object(&data, |name| starts(&clean, name) || starts(&leaky, name)) {
-            Ok(functions) => functions,
-            Err(e) => {
-                eprintln!("ct-asmcheck: {file}: {e}");
-                return ExitCode::from(2);
-            }
-        };
+    let select = |name: &str| starts(&clean, name) || starts(&leaky, name);
+    let functions = match asmcheck::check_object_with(&data, select, &options) {
+        Ok(functions) => functions,
+        Err(e) => {
+            eprintln!("ct-asmcheck: {file}: {e}");
+            return ExitCode::from(2);
+        }
+    };
 
     let mut failed = 0;
     for prefix in clean.iter().chain(&leaky) {

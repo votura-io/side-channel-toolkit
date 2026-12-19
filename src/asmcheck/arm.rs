@@ -6,7 +6,8 @@
 //! conditional instruction on secret flags is a finding when it is a branch or a memory access,
 //! whose execution or not shows in time, and a selection otherwise. The instructions of the
 //! floating-point and vector unit (VFP and Advanced SIMD), which yaxpeax-arm reads only in part,
-//! are classed here from their encodings, and its registers are tracked as one secret or not.
+//! are classed here from their encodings, and its registers are tracked apart, by halves of 4 bytes
+//! (up to 0.2.5 the unit counted as one register, secret or not).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,21 +26,48 @@ use super::stack::{self, Place, Stack, join_places};
 use super::values::{self, Comparison, Cond, Moves, Values, join_value_maps, sign_extend};
 use super::{Callee, Finding, Helper, Helpers, Kind, Site, Summary};
 
-/// Register ids: 0 to 15 the core registers, with [`SP`], [`LR`] and [`PC`] among them, and
-/// [`VFP`] the registers of the floating-point and vector unit as one.
+/// Register ids: 0 to 15 the core registers, with [`SP`], [`LR`] and [`PC`] among them, [`FP`] and
+/// up the registers of the floating-point and vector unit, and [`FP_FLAGS`] its flags.
 const SP: u16 = 13;
 const LR: u16 = 14;
 const PC: u16 = 15;
-const VFP: u16 = 16;
+/// The flags of the floating-point unit, which a comparison sets and `vmrs` copies.
+const FP_FLAGS: u16 = 16;
+/// The first of the ids of the 64 halves of 4 bytes of d0 to d31, the registers of the floating-
+/// point and vector unit: d_n is halves 2n and 2n + 1, s_k half k, and q_n the four from 4n.
+const FP: u16 = 32;
 /// A register of the analysis alone: the values that the flags compared, once the register that
 /// held them changed, so that a branch on the flags still goes the one way that they allow.
 const COMPARED: u16 = 17;
 
-/// The registers that carry arguments in the AAPCS, those that carry results, and those that a
+/// The core registers that carry arguments in the AAPCS, the registers that carry results, r0 and
+/// r1 and d0 to d3 in the variant with floating-point registers, and the core registers that a
 /// callee may change apart from the results.
-const ARGUMENTS: [u16; 5] = [0, 1, 2, 3, VFP];
-const RESULTS: [u16; 3] = [0, 1, VFP];
+const ARGUMENTS: [u16; 4] = [0, 1, 2, 3];
+const RESULTS: [u16; 10] = [
+    0,
+    1,
+    FP,
+    FP + 1,
+    FP + 2,
+    FP + 3,
+    FP + 4,
+    FP + 5,
+    FP + 6,
+    FP + 7,
+];
 const CLOBBERED: [u16; 4] = [2, 3, 12, LR];
+
+/// The halves of the registers of the unit that carry arguments, d0 to d7.
+fn fp_arguments() -> impl Iterator<Item = u16> {
+    FP..FP + 16
+}
+
+/// The halves of the registers of the unit that a callee may change, d0 to d7 and d16 to d31: a
+/// callee keeps d8 to d15.
+fn fp_clobbered() -> impl Iterator<Item = u16> {
+    (FP..FP + 16).chain(FP + 32..FP + 64)
+}
 /// The registers that a function must restore before it returns, and the return address.
 const SAVED: [u16; 9] = [4, 5, 6, 7, 8, 9, 10, 11, LR];
 
@@ -1048,6 +1076,7 @@ fn step(
             regs: ARGUMENTS
                 .iter()
                 .copied()
+                .chain(fp_arguments())
                 .filter(|&r| st.secret(r))
                 .collect(),
             incoming_secret: st.stack.any_secret(),
@@ -1061,12 +1090,14 @@ fn step(
         };
         // A relocation names the function that an object file calls: one of the file, which the
         // analysis follows at the address that it gives it, or one out of the file.
+        let mut diverging = matches!(site, Some(Site::Diverges));
         let followed = match site {
             Some(Site::Function(t, th)) => calls.follow(t, th, entry),
-            Some(Site::Outside) => None,
+            Some(Site::Outside | Site::Diverges) => None,
             _ => calls.follow(target, callee_thumb, entry),
         };
         match followed {
+            Some(summary) if summary.diverges => diverging = true,
             Some(summary) => {
                 returns_secret = summary.returns_secret;
                 if all_exact {
@@ -1079,7 +1110,11 @@ fn step(
                     inherited.extend(summary.findings.values().cloned());
                 }
             }
+            None if diverging => {}
             None => found.push(Kind::Call),
+        }
+        if diverging {
+            calls.diverged = true;
         }
     }
 
@@ -1160,6 +1195,8 @@ fn step(
             }
         }
         st.regs.extend(CLOBBERED);
+        st.regs
+            .extend(fp_clobbered().filter(|r| !RESULTS.contains(r)));
         // The callee may leave anything in the registers that it may change, and an address on
         // the stack that it got in its results.
         let result = (!passed.is_empty()).then_some(Place::Anywhere);
@@ -1635,6 +1672,17 @@ fn call_helper(st: &mut State, h: Helper) {
     }
     forget_flags(st);
     let inputs = (0..4).any(|i| st.secret(arg(i)));
+    // A mark of `ctgrind`: its bytes on the stack public or secret, and no secret left.
+    if let Helper::Mark {
+        address,
+        len,
+        public,
+    } = h
+    {
+        let n = values::one(st.values.get(&arg(len)));
+        let public = values::one(st.values.get(&arg(public))) == Some(1);
+        st.stack.mark(st.place(arg(address)), n, public, 4);
+    }
     // The secret that the helper may leave in its results and scratch registers.
     let data = match h {
         Helper::Fill { dst, len, fill } => {
@@ -1647,12 +1695,14 @@ fn call_helper(st: &mut State, h: Helper) {
             let n = values::one(st.values.get(&arg(len)));
             st.stack.copy(st.place(arg(dst)), st.place(arg(src)), n, 4)
         }
+        Helper::Mark { .. } => false,
         _ => inputs,
     };
     let fills = matches!(h, Helper::Fill { .. } | Helper::Copy { .. });
     for r in CLOBBERED
         .into_iter()
-        .chain([1, VFP])
+        .chain([1])
+        .chain(fp_clobbered())
         .chain((!fills).then_some(0))
     {
         if data {
@@ -1675,6 +1725,9 @@ pub(super) struct Calls<'r, 'a> {
     active: Vec<u64>,
     /// The seeds with which the analysis followed each callee ([`stack::MAX_SEEDS`]).
     seeds: BTreeMap<u64, usize>,
+    /// Whether the call that the step just made never returns ([`super::diverges`]), which ends
+    /// the path there.
+    diverged: bool,
 }
 
 /// What a function receives secret: its argument registers that hold one, and whether the stack
@@ -1704,6 +1757,7 @@ impl<'r, 'a> Calls<'r, 'a> {
             done: BTreeMap::new(),
             active: Vec::new(),
             seeds: BTreeMap::new(),
+            diverged: false,
         }
     }
 
@@ -1725,6 +1779,14 @@ impl<'r, 'a> Calls<'r, 'a> {
                 return None;
             }
             let callee = (self.resolve)(target)?;
+            if super::diverges(callee.name) {
+                let summary = Summary {
+                    diverges: true,
+                    ..Summary::default()
+                };
+                self.done.insert(key.clone(), summary);
+                return self.done.get(&key);
+            }
             self.active.push(target);
             let mut summary = analyze(callee.code, callee.address, thumb, self, &key.2);
             self.active.pop();
@@ -1834,14 +1896,26 @@ fn a32_fallback(word: u32) -> Option<Instruction> {
     })
 }
 
-/// An instruction of the floating-point and vector unit, as far as the core registers go.
+/// An instruction of the floating-point and vector unit, with the halves of its registers ([`FP`])
+/// that it reads and writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Vector {
-    /// Only registers of the unit: arithmetic, comparisons, moves among them.
-    Internal,
+    /// Arithmetic, comparisons and moves among the registers of the unit: the halves that it
+    /// reads, those that it writes whole, which a public result leaves public, and those that it
+    /// may write in part, or that the classes here do not tell apart, which a secret result makes
+    /// secret and a public one leaves as they were. A comparison writes the flags of the unit.
+    Internal {
+        reads: Vec<u16>,
+        writes: Vec<u16>,
+        partial: Vec<u16>,
+        flags: bool,
+    },
     /// A load or a store of registers of the unit at `base + offset`, `size` bytes where known,
     /// and a write-back of the base by `delta` where known, or else by the register `step` after
-    /// the access, as `vldN` and `vstN` move it.
+    /// the access, as `vldN` and `vstN` move it. `regs` are the halves that it loads or stores: in
+    /// the order of their words in memory, one word each, where `words` says so (the loads and
+    /// stores of the VFP), and otherwise as a block (the structures of Advanced SIMD), a load
+    /// writing them whole where `exact` says so.
     Memory {
         load: bool,
         base: u16,
@@ -1849,18 +1923,29 @@ enum Vector {
         step: Option<u16>,
         size: Option<i64>,
         writeback: Option<Option<i64>>,
+        regs: Vec<u16>,
+        words: bool,
+        exact: bool,
     },
-    /// A move to core registers, or to the flags (`vmrs APSR_nzcv, fpscr`).
-    ToCore { regs: Vec<u16>, flags: bool },
-    /// A move from core registers.
-    FromCore { regs: Vec<u16> },
+    /// A move to core registers from the halves `from`, or to the flags (`vmrs APSR_nzcv`).
+    ToCore {
+        regs: Vec<u16>,
+        flags: bool,
+        from: Vec<u16>,
+    },
+    /// A move from core registers into the halves `to`, in part where `partial` says so.
+    FromCore {
+        regs: Vec<u16>,
+        to: Vec<u16>,
+        partial: bool,
+    },
 }
 
 impl Vector {
     fn text(&self, word: u32) -> String {
         let r = |x: &u16| format!("r{x}");
         match self {
-            Vector::Internal => format!("vector operation {word:#010x}"),
+            Vector::Internal { .. } => format!("vector operation {word:#010x}"),
             Vector::Memory { load, base, .. } => format!(
                 "vector {} at r{base} {word:#010x}",
                 if *load { "load" } else { "store" }
@@ -1869,7 +1954,7 @@ impl Vector {
                 "vector move to {} {word:#010x}",
                 regs.iter().map(r).collect::<Vec<_>>().join(", ")
             ),
-            Vector::FromCore { regs } => format!(
+            Vector::FromCore { regs, .. } => format!(
                 "vector move from {} {word:#010x}",
                 regs.iter().map(r).collect::<Vec<_>>().join(", ")
             ),
@@ -1877,11 +1962,30 @@ impl Vector {
     }
 }
 
+/// The halves of `count` registers of 4 bytes from s_k, and of 8 bytes from d_n, within the unit.
+fn singles(k: u32, count: u32) -> Vec<u16> {
+    (k..k + count)
+        .filter(|&s| s < 64)
+        .map(|s| FP + s as u16)
+        .collect()
+}
+
+fn doubles(n: u32, count: u32) -> Vec<u16> {
+    singles(2 * n, 2 * count)
+}
+
 /// The class of a 32-bit instruction of the floating-point and vector unit, `word` with the first
 /// halfword on top in Thumb: Advanced SIMD data processing and element or structure loads and
 /// stores, and the instructions of coprocessors 10 and 11 (VFP loads and stores, moves to and from
-/// core registers, data processing). `None` for every other instruction.
+/// core registers, data processing). `None` for every other instruction. The register fields are
+/// those of the Arm Architecture Reference Manual for ARMv7-A: Vd in bits 15 to 12 with D in bit
+/// 22, Vn in 19 to 16 with N in 7, Vm in 3 to 0 with M in 5, a register of 4 bytes s(V:B) and one
+/// of 8 d(B:V).
 fn vector(word: u32, thumb: bool) -> Option<Vector> {
+    let bit = |n: u32| (word >> n) & 1;
+    let field = |n: u32| (word >> n) & 0xf;
+    let (vd, vn, vm) = (field(12), field(16), field(0));
+    let (d, n, m) = (bit(22), bit(7), bit(5));
     let top = word >> 24;
     let simd_data = if thumb {
         top & 0xef == 0xef
@@ -1889,35 +1993,74 @@ fn vector(word: u32, thumb: bool) -> Option<Vector> {
         word >> 25 == 0b111_1001
     };
     if simd_data {
-        return Some(Vector::Internal);
+        // Advanced SIMD data processing: d, n and m registers of 8 bytes, of 16 where Q (bit 6)
+        // says so. The classes of different lengths, of a scalar and of shifts (bit 23) may write
+        // or read a q register where Q is clear, and the miscellaneous ones of two registers
+        // (VSWP, VTRN, VZIP, VUZP) write Dm too, so the result may reach those, and every class
+        // may read Dd, as the accumulating ones do.
+        let (dd, dn, dm) = ((d << 4) | vd, (n << 4) | vn, (m << 4) | vm);
+        let quad = bit(6) == 1;
+        let wide = bit(23) == 1;
+        let span = if quad || wide { 2 } else { 1 };
+        let reads = [doubles(dn, span), doubles(dm, span), doubles(dd, span)].concat();
+        let writes = if wide { Vec::new() } else { doubles(dd, span) };
+        let misc = wide && (word >> 20) & 3 == 3 && bit(4) == 0;
+        let partial = [
+            doubles(dd, 2),
+            if misc { doubles(dm, 2) } else { Vec::new() },
+        ]
+        .concat();
+        return Some(Vector::Internal {
+            reads,
+            writes,
+            partial,
+            flags: false,
+        });
     }
     let simd_memory = (word >> 20) & 0xff1 == if thumb { 0xf90 } else { 0xf40 };
     if simd_memory {
         // `vld1` to `vld4` and `vst1` to `vst4`: the base in bits 19 to 16, and in bits 3 to 0
         // 15 for no write-back, 13 for one by the size, or a register to add. Of multiple
         // structures (bit 23 clear) the type in bits 11 to 8 gives the number of registers of 8
-        // bytes, of a single structure the element size and the number of structures.
+        // bytes and their spacing, of a single structure the element size and the number of
+        // structures, whose registers are spaced by 1 or 2.
         let base = ((word >> 16) & 0xf) as u16;
         let rm = (word & 0xf) as u16;
-        let size = if (word >> 23) & 1 == 0 {
-            match (word >> 8) & 0xf {
-                0b0111 => Some(8),
-                0b1000..=0b1010 => Some(16),
-                0b0100..=0b0110 => Some(24),
-                0b0000..=0b0011 => Some(32),
-                _ => None,
-            }
+        let first = (d << 4) | vd;
+        let (size, regs, exact) = if bit(23) == 0 {
+            let (count, spacing, exact) = match (word >> 8) & 0xf {
+                0b0111 => (1, 1, true),
+                0b1010 => (2, 1, true),
+                0b0110 => (3, 1, true),
+                0b0010 => (4, 1, true),
+                0b1000 => (2, 1, false),
+                0b1001 => (2, 2, false),
+                0b0011 => (4, 1, false),
+                0b0100 => (3, 1, false),
+                0b0101 => (3, 2, false),
+                0b0000 => (4, 1, false),
+                0b0001 => (4, 2, false),
+                _ => (8, 1, false),
+            };
+            let regs: Vec<u16> = (0..count)
+                .flat_map(|k| doubles(first + k * spacing, 1))
+                .collect();
+            (Some(8 * i64::from(count)), regs, exact)
         } else {
-            let n = i64::from((word >> 8) & 3) + 1;
+            let structures = ((word >> 8) & 3) + 1;
             let element = if (word >> 10) & 3 == 3 {
                 1i64 << ((word >> 6) & 3)
             } else {
                 1i64 << ((word >> 10) & 3)
             };
-            Some(n * element)
+            (
+                Some(i64::from(structures) * element),
+                doubles(first, 2 * structures),
+                false,
+            )
         };
         return Some(Vector::Memory {
-            load: (word >> 21) & 1 == 1,
+            load: bit(21) == 1,
             base,
             offset: 0,
             step: (rm != 13 && rm != 15).then_some(rm),
@@ -1927,6 +2070,9 @@ fn vector(word: u32, thumb: bool) -> Option<Vector> {
                 13 => Some(size),
                 _ => Some(None),
             },
+            regs,
+            words: false,
+            exact,
         });
     }
     let coprocessor = (word >> 9) & 0b111 == 0b101;
@@ -1938,42 +2084,71 @@ fn vector(word: u32, thumb: bool) -> Option<Vector> {
     if !coprocessor || !conditional_space {
         return None;
     }
+    let double = bit(8) == 1;
+    // A register of the size of the instruction, from its field and its extra bit.
+    let reg = |v: u32, b: u32, double: bool| {
+        if double {
+            doubles((b << 4) | v, 1)
+        } else {
+            singles((v << 1) | b, 1)
+        }
+    };
+    // Both readings of a field, where the classes here do not tell the size.
+    let both = |v: u32, b: u32| [reg(v, b, true), reg(v, b, false)].concat();
     let rt = ((word >> 12) & 0xf) as u16;
     let rn = ((word >> 16) & 0xf) as u16;
-    let load = (word >> 20) & 1 == 1;
+    let load = bit(20) == 1;
     match (word >> 24) & 0xf {
         0b1100 | 0b1101 => {
             if (word >> 21) & 0x7f == 0b110_0010 {
                 // `vmov` between two core registers and a double or two singles.
+                let unit = if double {
+                    doubles((m << 4) | vm, 1)
+                } else {
+                    singles((vm << 1) | m, 2)
+                };
                 let regs = vec![rt, rn];
                 return Some(if load {
-                    Vector::ToCore { regs, flags: false }
+                    Vector::ToCore {
+                        regs,
+                        flags: false,
+                        from: unit,
+                    }
                 } else {
-                    Vector::FromCore { regs }
+                    Vector::FromCore {
+                        regs,
+                        to: unit,
+                        partial: false,
+                    }
                 });
             }
-            let (p, u, w) = (
-                (word >> 24) & 1 == 1,
-                (word >> 23) & 1 == 1,
-                (word >> 21) & 1 == 1,
-            );
+            let (p, u, w) = (bit(24) == 1, bit(23) == 1, bit(21) == 1);
             if !p && !u {
                 return None;
             }
             let imm = i64::from(word & 0xff) * 4;
             if p && !w {
                 // `vldr` and `vstr`: one register at an offset.
-                let size = if (word >> 8) & 1 == 1 { 8 } else { 4 };
                 return Some(Vector::Memory {
                     load,
                     base: rn,
                     offset: if u { imm } else { -imm },
                     step: None,
-                    size: Some(size),
+                    size: Some(if double { 8 } else { 4 }),
                     writeback: None,
+                    regs: reg(vd, d, double),
+                    words: true,
+                    exact: true,
                 });
             }
-            // `vldm`, `vstm`, `vpush`, `vpop`: `imm` bytes from the base, or below it.
+            // `vldm`, `vstm`, `vpush`, `vpop`: `imm` bytes from the base, or below it, the
+            // registers from Vd up.
+            let words = word & 0xff;
+            let regs = if double {
+                doubles((d << 4) | vd, words / 2)
+            } else {
+                singles((vd << 1) | d, words)
+            };
             Some(Vector::Memory {
                 load,
                 base: rn,
@@ -1981,27 +2156,111 @@ fn vector(word: u32, thumb: bool) -> Option<Vector> {
                 step: None,
                 size: Some(imm),
                 writeback: w.then_some(Some(if u { imm } else { -imm })),
+                regs,
+                words: true,
+                exact: true,
             })
         }
-        0b1110 if (word >> 4) & 1 == 0 => Some(Vector::Internal),
+        0b1110 if bit(4) == 0 => {
+            // VFP data processing: opc1 in bits 23, 21 and 20.
+            let (dd, nn, mm) = (reg(vd, d, double), reg(vn, n, double), reg(vm, m, double));
+            let internal = |reads: Vec<u16>, writes: Vec<u16>| Vector::Internal {
+                reads,
+                writes,
+                partial: Vec::new(),
+                flags: false,
+            };
+            Some(match (bit(23) << 2) | ((word >> 20) & 3) {
+                // VMLA, VMLS, VNMLA, VNMLS and the fused ones accumulate into Vd.
+                0b000 | 0b001 | 0b101 | 0b110 => internal([nn, mm, dd.clone()].concat(), dd),
+                // VMUL, VNMUL, VADD, VSUB, VDIV.
+                0b010..=0b100 => internal([nn, mm].concat(), dd),
+                // the others: opc2 in the field of Vn, opc3 in bits 7 and 6.
+                _ if bit(6) == 0 => internal(Vec::new(), dd),
+                _ => match vn {
+                    // VMOV, VABS, VNEG, VSQRT.
+                    0b0000 | 0b0001 => internal(mm, dd),
+                    // VCMP, VCMPE, with a register or with zero: the flags of the unit.
+                    0b0100 | 0b0101 => Vector::Internal {
+                        reads: [dd, if vn == 0b0100 { mm } else { Vec::new() }].concat(),
+                        writes: Vec::new(),
+                        partial: Vec::new(),
+                        flags: true,
+                    },
+                    // VCVT between double and single.
+                    0b0111 => internal(reg(vm, m, double), reg(vd, d, !double)),
+                    // VCVT from an integer, which is in a single register.
+                    0b1000 => internal(reg(vm, m, false), dd),
+                    // VCVT to and from fixed point, in place.
+                    0b1010 | 0b1011 | 0b1110 | 0b1111 => internal(dd.clone(), dd),
+                    // VCVT to an integer, into a single register.
+                    0b1100 | 0b1101 => internal(mm, reg(vd, d, false)),
+                    // VCVTB, VCVTT of halves, and what the classes do not know: both readings.
+                    _ => Vector::Internal {
+                        reads: [both(vm, m), both(vd, d)].concat(),
+                        writes: Vec::new(),
+                        partial: both(vd, d),
+                        flags: false,
+                    },
+                },
+            })
+        }
         0b1110 => {
-            // `vmov` of a single or a scalar, `vdup`, `vmrs` and `vmsr`. `vmrs` to register 15
-            // writes the flags.
-            let a = (word >> 21) & 0b111;
-            let single = (word >> 8) & 1 == 0;
-            if load && single && a == 0b111 && rt == 15 {
-                return Some(Vector::ToCore {
-                    regs: vec![],
-                    flags: true,
+            // Moves between core registers and the unit: of a single (coprocessor 10, opc1 0),
+            // of the flags (`vmrs`, `vmsr`, opc1 7), of a scalar and `vdup` (coprocessor 11).
+            // `vmrs` to register 15 writes the flags of the core.
+            let opc1 = (word >> 21) & 0b111;
+            if !double && opc1 == 0b111 {
+                return Some(if load {
+                    Vector::ToCore {
+                        regs: if rt == 15 { Vec::new() } else { vec![rt] },
+                        flags: rt == 15,
+                        from: vec![FP_FLAGS],
+                    }
+                } else {
+                    Vector::FromCore {
+                        regs: vec![rt],
+                        to: vec![FP_FLAGS],
+                        partial: false,
+                    }
                 });
             }
+            if !double {
+                let sn = reg(vn, n, false);
+                return Some(if load {
+                    Vector::ToCore {
+                        regs: vec![rt],
+                        flags: false,
+                        from: sn,
+                    }
+                } else {
+                    Vector::FromCore {
+                        regs: vec![rt],
+                        to: sn,
+                        partial: opc1 != 0,
+                    }
+                });
+            }
+            // A scalar of d(N:Vn), N in bit 7, or `vdup` to d or q (bit 21) from Vn up.
+            let scalar = doubles((n << 4) | vn, 1);
             Some(if load {
                 Vector::ToCore {
                     regs: vec![rt],
                     flags: false,
+                    from: scalar,
+                }
+            } else if bit(23) == 1 {
+                Vector::FromCore {
+                    regs: vec![rt],
+                    to: doubles((n << 4) | vn, 1 + bit(21)),
+                    partial: false,
                 }
             } else {
-                Vector::FromCore { regs: vec![rt] }
+                Vector::FromCore {
+                    regs: vec![rt],
+                    to: scalar,
+                    partial: true,
+                }
             })
         }
         _ => None,
@@ -2009,15 +2268,39 @@ fn vector(word: u32, thumb: bool) -> Option<Vector> {
 }
 
 /// Runs an instruction of the floating-point and vector unit on `st`, and returns what it may
-/// reveal. `fp_reg` is the frame pointer of the instruction set.
+/// reveal.
 fn step_vector(v: &Vector, conditional: bool, st: &mut State) -> Vec<Kind> {
     let mut found = Vec::new();
     let on_secret = conditional && st.flags;
     if st.it > 0 {
         st.it -= 1;
     }
+    // A register written whole with `value`: a write that may not happen keeps an old secret.
+    let write = |st: &mut State, r: u16, value: bool| {
+        if value {
+            st.regs.insert(r);
+        } else if !conditional {
+            st.regs.remove(&r);
+        }
+    };
     match v {
-        Vector::Internal => {}
+        Vector::Internal {
+            reads,
+            writes,
+            partial,
+            flags,
+        } => {
+            let value = reads.iter().any(|&r| st.secret(r)) || on_secret;
+            for &r in writes {
+                write(st, r, value);
+            }
+            if value {
+                st.regs.extend(partial.iter().copied());
+            }
+            if *flags {
+                write(st, FP_FLAGS, value);
+            }
+        }
         Vector::Memory {
             load,
             base,
@@ -2025,6 +2308,9 @@ fn step_vector(v: &Vector, conditional: bool, st: &mut State) -> Vec<Kind> {
             step,
             size,
             writeback,
+            regs,
+            words,
+            exact,
         } => {
             if st.secret(*base) {
                 found.push(Kind::Address);
@@ -2037,16 +2323,35 @@ fn step_vector(v: &Vector, conditional: bool, st: &mut State) -> Vec<Kind> {
                 Some(_) => p.offset(*offset),
                 None => p.offset(*offset).indexed(),
             });
-            let n = size.unwrap_or(4);
-            if *load {
-                let constant = st.constant.contains(base) || *base == PC;
-                let (value, _) = st.stack.load(place, n, 4, constant);
-                if value || on_secret {
-                    st.regs.insert(VFP);
+            let constant = st.constant.contains(base) || *base == PC;
+            if *words && size.is_some() {
+                // One word for each half, in order.
+                for (k, &r) in regs.iter().enumerate() {
+                    let at = place.map(|p| p.offset(4 * k as i64));
+                    if *load {
+                        let (value, _) = st.stack.load(at, 4, 4, constant);
+                        write(st, r, value || on_secret);
+                    } else {
+                        let value = st.secret(r) || on_secret;
+                        st.stack.store(at, 4, value, None, 4, false, conditional);
+                    }
                 }
             } else {
-                let value = st.secret(VFP) || on_secret;
-                st.stack.store(place, n, value, None, 4, false, conditional);
+                let n = size.unwrap_or(4);
+                if *load {
+                    let (value, _) = st.stack.load(place, n, 4, constant);
+                    let value = value || on_secret;
+                    for &r in regs {
+                        if *exact {
+                            write(st, r, value);
+                        } else if value {
+                            st.regs.insert(r);
+                        }
+                    }
+                } else {
+                    let value = regs.iter().any(|&r| st.secret(r)) || on_secret;
+                    st.stack.store(place, n, value, None, 4, false, conditional);
+                }
             }
             if let Some(delta) = writeback {
                 // The base moves by the size, or by the values of the step register where the
@@ -2069,8 +2374,8 @@ fn step_vector(v: &Vector, conditional: bool, st: &mut State) -> Vec<Kind> {
                 }
             }
         }
-        Vector::ToCore { regs, flags } => {
-            let value = st.secret(VFP) || on_secret;
+        Vector::ToCore { regs, flags, from } => {
+            let value = from.iter().any(|&r| st.secret(r)) || on_secret;
             for &r in regs {
                 if r == SP || r == PC {
                     continue;
@@ -2092,9 +2397,16 @@ fn step_vector(v: &Vector, conditional: bool, st: &mut State) -> Vec<Kind> {
                 forget_flags(st);
             }
         }
-        Vector::FromCore { regs } => {
-            if regs.iter().any(|&r| st.secret(r)) || on_secret {
-                st.regs.insert(VFP);
+        Vector::FromCore { regs, to, partial } => {
+            let value = regs.iter().any(|&r| st.secret(r)) || on_secret;
+            for &r in to {
+                if *partial {
+                    if value {
+                        st.regs.insert(r);
+                    }
+                } else {
+                    write(st, r, value);
+                }
             }
             // An address on the stack in the unit, which the analysis does not follow.
             if regs.iter().any(|&r| st.place(r).is_some()) {
@@ -2282,6 +2594,10 @@ pub(super) fn analyze(
                 }
                 None => (vec![Kind::Undecodable], Vec::new(), String::new()),
             };
+            // A call that never returns ends the path.
+            if std::mem::take(&mut calls.diverged) {
+                successors.clear();
+            }
             if let Some(summary) = report {
                 for kind in kinds {
                     summary.add(pc, kind, || text.clone());

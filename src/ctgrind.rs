@@ -155,6 +155,8 @@ pub fn secret<T: Plain + ?Sized>(x: &mut T) {
         (x as *mut T).cast::<u8>() as usize,
         core::mem::size_of_val(x),
     );
+    #[cfg(side_channel_toolkit_asmcheck)]
+    asmcheck_mark((x as *mut T).cast::<u8>(), core::mem::size_of_val(x), false);
 }
 
 /// Marks the bytes of `x` as public: defined to Memcheck.
@@ -165,6 +167,20 @@ pub fn public<T: Plain + ?Sized>(x: &mut T) {
         (x as *mut T).cast::<u8>() as usize,
         core::mem::size_of_val(x),
     );
+    #[cfg(side_channel_toolkit_asmcheck)]
+    asmcheck_mark((x as *mut T).cast::<u8>(), core::mem::size_of_val(x), true);
+}
+
+/// What [`secret`], [`public`] and [`declassify`] do as well in a build with `--cfg
+/// side_channel_toolkit_asmcheck`: a call of this function, which does nothing, but which the
+/// assembly checker (`asmcheck`) reads by its name as marking the `len` bytes at `address` public,
+/// or secret. The hooks take a mutable reference, so that the compiler keeps the value in memory
+/// across the call and loads it again after it. Not to be called directly.
+#[cfg(side_channel_toolkit_asmcheck)]
+#[doc(hidden)]
+#[inline(never)]
+pub fn asmcheck_mark(address: *mut u8, len: usize, public: bool) {
+    core::hint::black_box((address, len, public));
 }
 
 /// `x`, marked as public, for a decision on purpose on a function of secrets.

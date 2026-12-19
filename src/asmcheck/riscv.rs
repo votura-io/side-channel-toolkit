@@ -1,10 +1,21 @@
 //! The analysis of RISC-V code, RV32 and RV64, on a decoder of its own.
 //!
 //! The decoder reads the base instructions (I, M, A, Zicsr, Zifencei), the loads, stores and
-//! moves of F and D, the compressed instructions (C), and those of the bit manipulation
-//! extensions (Zba, Zbb, Zbc, Zbs, Zbkb, Zbkx) and of Zicond, each as the registers that it reads
-//! and writes. The vector extension is not read, and its instructions are undecodable here.
-//! RISC-V has no flags: a branch compares two registers, and is a finding when one is secret.
+//! moves of F and D, the compressed instructions (C), those of the bit manipulation extensions
+//! (Zba, Zbb, Zbc, Zbs, Zbkb, Zbkx) and of Zicond, and since 0.2.6 those of the vector extension
+//! (V), each as the registers that it reads and writes. RISC-V has no flags: a branch compares two
+//! registers, and is a finding when one is secret.
+//!
+//! The vector registers v0 to v31 are secret or not each, and so is vl, the number of elements:
+//! from a secret length, a loop over a secret number of elements. A vector load or store is a
+//! finding when its base, its stride, its vector of indices, its mask (v0) or vl is secret, since
+//! the addresses that it touches then depend on a secret. A vector operation writes a group of
+//! registers, as many as `vsetvli` set (LMUL, 8 where the analysis does not know), and twice as
+//! many to be safe where an operation widens: a secret result makes the whole group secret, and a
+//! public one makes it public only where every element is written (a move of whole registers, or
+//! a move of a value to every element unmasked with vl at its most), since elements past vl or
+//! under the mask keep what they held. A division or a square root of a secret is a finding, as
+//! the division of integers is.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +36,9 @@ const RA: u16 = 1;
 const SP: u16 = 2;
 /// The frame pointer, `s0`.
 const F: u16 = 32;
+/// The vector registers v0 to v31, from 64, and vl.
+const V: u16 = 64;
+const VL: u16 = 96;
 
 /// The registers that carry arguments in the standard calling convention (`a0` to `a7`, `fa0` to
 /// `fa7`), those that carry results, and those that a callee may change apart from the results.
@@ -171,6 +185,56 @@ enum Op {
     },
     /// No register written: fences, `ecall`, hints.
     Nothing,
+    /// `vsetvli`, `vsetivli` and `vsetvl`: vl from the register `avl`, from an immediate where
+    /// `None`, or at its most where `max`, kept where `keep`, and the group of registers (LMUL) and
+    /// the bits of an element (SEW) that the immediate gives, or that the register `vtype` gives,
+    /// not known here. `rd` gets vl.
+    VectorConfig {
+        rd: u16,
+        avl: Option<u16>,
+        vtype: Option<u16>,
+        group: Option<u32>,
+        sew: Option<u32>,
+        max: bool,
+        keep: bool,
+    },
+    /// A load or a store of the vector registers from `first`: `count` of them where known (whole
+    /// registers, a mask), and otherwise as many as `fields` groups of elements of `eew` bits take.
+    /// At `base`, by a stride register or a vector of indices of `eew` bits, under the mask v0
+    /// where `masked`.
+    VectorMemory {
+        load: bool,
+        first: u16,
+        count: Option<u32>,
+        fields: u32,
+        eew: u32,
+        base: u16,
+        stride: Option<u16>,
+        index: Option<u16>,
+        masked: bool,
+    },
+    /// A vector operation.
+    VectorCompute(VectorCompute),
+}
+
+/// A vector operation: the group from `vd` written from the groups `vsrcs` and the scalars
+/// `ssrcs`, under the mask v0 where `masked`, groups of twice the registers where it widens or
+/// narrows (`wide`). `scalar` is the register written instead from one register (`vmv.x.s`,
+/// `vcpop.m`, `vfirst.m`, `vfmv.f.s`), `element` writes element 0 alone (`vmv.s.x`, `vfmv.s.f`),
+/// `exact` writes every element up to vl (`vmv.v.v` and its kin), `copy` moves that many whole
+/// registers (`vmv1r.v` to `vmv8r.v`), and `divide` divides or takes a root.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct VectorCompute {
+    wide: bool,
+    vd: u16,
+    vsrcs: Vec<u16>,
+    ssrcs: Vec<u16>,
+    masked: bool,
+    scalar: Option<u16>,
+    element: bool,
+    exact: bool,
+    copy: Option<u32>,
+    divide: bool,
 }
 
 /// What a computation does to the values of its sources, where the analysis follows them.
@@ -256,6 +320,186 @@ fn inst(op: Op, _len: u64, text: String) -> Option<Inst> {
     Some(Inst { op, text })
 }
 
+/// The registers of the vector group of LMUL `zimm & 7` in the immediate of `vsetvli`, 1, 2, 4 or
+/// 8, 1 for the fractions, none for the reserved value, and the bits of an element of SEW in bits 5
+/// to 3, 8 to 64.
+fn vector_type(zimm: u32) -> (Option<u32>, Option<u32>) {
+    let group = match zimm & 7 {
+        0 => Some(1),
+        1 => Some(2),
+        2 => Some(4),
+        3 => Some(8),
+        5..=7 => Some(1),
+        _ => None,
+    };
+    let sew = match (zimm >> 3) & 7 {
+        k @ 0..=3 => Some(8 << k),
+        _ => None,
+    };
+    (group, sew)
+}
+
+/// A vector load or store, of LOAD-FP or STORE-FP with a vector width: unit-stride (mop 0), whole
+/// registers (lumop 8), a mask (lumop 11), fault-only-first (lumop 16), strided (mop 2), or by a
+/// vector of indices (mop 1 and 3).
+fn vector_memory(w: u32, load: bool) -> Option<Inst> {
+    let first = ((w >> 7) & 31) as u16;
+    let base = ((w >> 15) & 31) as u16;
+    let field = ((w >> 20) & 31) as u16;
+    let masked = (w >> 25) & 1 == 0;
+    let fields = (w >> 29) + 1;
+    let eew = match (w >> 12) & 7 {
+        0 => 8,
+        5 => 16,
+        6 => 32,
+        _ => 64,
+    };
+    if (w >> 28) & 1 == 1 {
+        return None;
+    }
+    let (count, stride, index) = match (w >> 26) & 3 {
+        0 => match field {
+            0b00000 | 0b10000 => (None, None, None),
+            0b01000 => (Some(fields), None, None),
+            0b01011 => (Some(1), None, None),
+            _ => return None,
+        },
+        2 => (None, Some(field), None),
+        _ => (None, None, Some(V + field)),
+    };
+    let what = if load { "load" } else { "store" };
+    inst(
+        Op::VectorMemory {
+            load,
+            first: V + first,
+            count,
+            fields,
+            eew,
+            base,
+            stride,
+            index,
+            masked,
+        },
+        4,
+        format!("vector {what} v{first}, ({}) {w:#010x}", name(base)),
+    )
+}
+
+/// A vector operation of OP-V: configuration (funct3 7), or arithmetic on vectors (OPIVV, OPFVV,
+/// OPMVV), on a vector and an immediate (OPIVI), and on a vector and a scalar (OPIVX, OPMVX, and
+/// OPFVF with a floating-point register).
+fn vector_op(w: u32) -> Option<Inst> {
+    let funct3 = (w >> 12) & 7;
+    let vd = ((w >> 7) & 31) as u16;
+    let rs1 = ((w >> 15) & 31) as u16;
+    let vs2 = ((w >> 20) & 31) as u16;
+    let masked = (w >> 25) & 1 == 0;
+    let funct6 = w >> 26;
+    let text = format!("vector operation {w:#010x}");
+    if funct3 == 7 {
+        let (avl, vtype, (group, sew), max, keep) = if w >> 31 == 0 {
+            // vsetvli rd, rs1, zimm
+            (
+                (rs1 != ZERO).then_some(rs1),
+                None,
+                vector_type(w >> 20),
+                rs1 == ZERO && vd != ZERO,
+                rs1 == ZERO && vd == ZERO,
+            )
+        } else if w >> 30 == 0b11 {
+            // vsetivli rd, uimm, zimm
+            (None, None, vector_type(w >> 20), false, false)
+        } else if w >> 25 == 0b100_0000 {
+            // vsetvl rd, rs1, rs2
+            (
+                (rs1 != ZERO).then_some(rs1),
+                Some(vs2),
+                (None, None),
+                rs1 == ZERO && vd != ZERO,
+                rs1 == ZERO && vd == ZERO,
+            )
+        } else {
+            return None;
+        };
+        return inst(
+            Op::VectorConfig {
+                rd: vd,
+                avl,
+                vtype,
+                group,
+                sew,
+                max,
+                keep,
+            },
+            4,
+            format!("vector configuration {w:#010x}"),
+        );
+    }
+    // The second source: a vector (vs1), a scalar of the integer or the floating-point registers,
+    // or an immediate.
+    let (vector, scalar): (Option<u16>, Option<u16>) = match funct3 {
+        0..=2 => (Some(V + rs1), None),
+        3 => (None, None),
+        5 => (None, Some(F + rs1)),
+        _ => (None, Some(rs1)),
+    };
+    let float = funct3 == 1 || funct3 == 5;
+    let integer_m = funct3 == 2 || funct3 == 6;
+    let compute = |vd: u16, vsrcs: Vec<u16>, ssrcs: Vec<u16>| VectorCompute {
+        vd,
+        vsrcs,
+        ssrcs,
+        masked,
+        ..VectorCompute::default()
+    };
+    let op = match (funct6, funct3) {
+        // vmv.x.s, vcpop.m, vfirst.m, and vfmv.f.s: a scalar from vs2, and v0 for the masked ones
+        (0b010000, 2) | (0b010000, 1) => VectorCompute {
+            scalar: Some(if funct3 == 1 { F + vd } else { vd }),
+            ..compute(V + vd, vec![V + vs2], Vec::new())
+        },
+        // vmv.s.x and vfmv.s.f: element 0 of vd from a scalar
+        (0b010000, 6) | (0b010000, 5) => VectorCompute {
+            element: true,
+            masked: false,
+            ..compute(V + vd, Vec::new(), scalar.into_iter().collect())
+        },
+        // vmv.v.v, vmv.v.x, vmv.v.i unmasked: every element from vs1, a scalar or an immediate.
+        // vmerge masked: from vs2 and those under the mask v0.
+        (0b010111, 0 | 3 | 4) if !masked => VectorCompute {
+            exact: true,
+            ..compute(
+                V + vd,
+                vector.into_iter().collect(),
+                scalar.into_iter().collect(),
+            )
+        },
+        // vmv1r.v to vmv8r.v: whole registers from vs2
+        (0b100111, 3) => VectorCompute {
+            copy: Some(u32::from(rs1) + 1),
+            masked: false,
+            ..compute(V + vd, vec![V + vs2], Vec::new())
+        },
+        _ => {
+            let divide = (integer_m && (0b100000..=0b100011).contains(&funct6))
+                || (float && (funct6 == 0b100000 || funct6 == 0b100001))
+                || (funct3 == 1 && funct6 == 0b010011 && rs1 == 0);
+            let mut vsrcs = vec![V + vs2];
+            vsrcs.extend(vector);
+            // widening (funct6 from 0b110000) and narrowing (0b101100 to 0b101111 of OPIVV, OPIVX,
+            // OPIVI) take or give groups of twice the registers
+            let wide = funct6 >= 0b11_0000
+                || (matches!(funct3, 0 | 3 | 4) && (0b10_1100..=0b10_1111).contains(&funct6));
+            VectorCompute {
+                divide,
+                wide,
+                ..compute(V + vd, vsrcs, scalar.into_iter().collect())
+            }
+        }
+    };
+    inst(Op::VectorCompute(op), 4, text)
+}
+
 /// A 32-bit instruction.
 fn full(w: u32, rv64: bool) -> Option<Inst> {
     let opcode = w & 0x7f;
@@ -305,6 +549,9 @@ fn full(w: u32, rv64: bool) -> Option<Inst> {
                 format!("{m} {nd}, {imm_i}({n1})"),
             )
         }
+        0x07 if matches!(funct3, 0 | 5 | 6 | 7) => vector_memory(w, true),
+        0x27 if matches!(funct3, 0 | 5 | 6 | 7) => vector_memory(w, false),
+        0x57 => vector_op(w),
         0x07 => {
             let (m, width) = match funct3 {
                 1 => ("flh", 2),
@@ -1078,6 +1325,11 @@ struct State {
     /// The registers that `mv` copied another register into, while neither changed: a branch
     /// that narrows the values of one narrows those of the other.
     moves: Moves,
+    /// The registers of a vector group (LMUL), where `vsetvli` set it, and whether vl is at its
+    /// most, so that an operation without a mask writes every element of its group.
+    vector_group: Option<u32>,
+    vector_sew: Option<u32>,
+    vl_max: bool,
 }
 
 impl State {
@@ -1086,8 +1338,25 @@ impl State {
             sp: Some(0),
             stack: Stack::entry(incoming_secret, 0),
             unchanged: SAVED.iter().copied().collect(),
+            // vl and the vector type come from the caller, whatever it left there.
+            regs: BTreeSet::from([VL]),
             ..State::default()
         }
+    }
+
+    /// Whether one of the `n` vector registers from `v` is secret.
+    fn group_secret(&self, v: u16, n: u32) -> bool {
+        (v..(v + n as u16).min(V + 32)).any(|r| self.secret(r))
+    }
+
+    /// What a call leaves of the vector unit: any register may hold anything, and vl and the
+    /// vector type are the callee's.
+    fn clobber_vectors(&mut self) {
+        self.regs.extend(V..V + 32);
+        self.regs.insert(VL);
+        self.vector_group = None;
+        self.vector_sew = None;
+        self.vl_max = false;
     }
 
     fn join(&mut self, other: &State) -> bool {
@@ -1122,6 +1391,13 @@ impl State {
             })
             .collect();
         self.moves.retain(|r, m| other.moves.get(r) == Some(m));
+        if self.vector_group != other.vector_group {
+            self.vector_group = None;
+        }
+        if self.vector_sew != other.vector_sew {
+            self.vector_sew = None;
+        }
+        self.vl_max &= other.vl_max;
         *self != before
     }
 
@@ -1410,6 +1686,128 @@ fn step(
     let mut call: Option<u64> = None;
     let mut indirect_call = false;
     match inst.op.clone() {
+        Op::VectorConfig {
+            rd,
+            avl,
+            vtype,
+            group,
+            sew,
+            max,
+            keep,
+        } => {
+            if !keep {
+                let secret =
+                    avl.is_some_and(|r| st.secret(r)) || vtype.is_some_and(|r| st.secret(r));
+                if secret {
+                    st.regs.insert(VL);
+                } else {
+                    st.regs.remove(&VL);
+                }
+                st.vl_max = max;
+            }
+            st.vector_group = group;
+            st.vector_sew = sew;
+            st.write(rd, st.secret(VL));
+            st.set_place(rd, None);
+            st.set_values(rd, None);
+        }
+        Op::VectorMemory {
+            load,
+            first,
+            count,
+            fields,
+            eew,
+            base,
+            stride,
+            index,
+            masked,
+        } => {
+            // The registers of a group of elements of `eew` bits (EMUL, EEW / SEW times LMUL, one
+            // at least), and of the data of an access by indices (LMUL): 8 where not known.
+            let (group, emul) = match (st.vector_group, st.vector_sew) {
+                (Some(g), Some(sew)) => (g, (eew * g / sew).max(1)),
+                _ => (8, 8),
+            };
+            if st.secret(base)
+                || stride.is_some_and(|r| st.secret(r))
+                || index.is_some_and(|v| st.group_secret(v, emul))
+                || (masked && st.secret(V))
+                || (count.is_none() && st.secret(VL))
+            {
+                found.push(Kind::Address);
+            }
+            let n = count.unwrap_or(fields * if index.is_some() { group } else { emul });
+            // From the base up for consecutive elements, anywhere for a stride or indices.
+            let place = st.place(base).map(|p| {
+                if stride.is_some() || index.is_some() {
+                    Place::Anywhere
+                } else {
+                    p.indexed()
+                }
+            });
+            if load {
+                let constant = st.constant.contains_key(&base);
+                let (value, _) = st.stack.load(place, word, word, constant);
+                let value = value || (masked && st.secret(V)) || st.secret(VL);
+                for r in first..(first + n as u16).min(V + 32) {
+                    if value {
+                        st.regs.insert(r);
+                    } else if count.is_some() && !masked {
+                        st.regs.remove(&r);
+                    }
+                }
+            } else {
+                let value = st.group_secret(first, n) || (masked && st.secret(V));
+                st.stack.store(place, word, value, None, word, false, true);
+                st.forget_slots(place, word);
+            }
+        }
+        Op::VectorCompute(VectorCompute {
+            wide,
+            vd,
+            vsrcs,
+            ssrcs,
+            masked,
+            scalar,
+            element,
+            exact,
+            copy,
+            divide,
+        }) => {
+            let group = st.vector_group.unwrap_or(8);
+            let span = match (copy, scalar, wide) {
+                (Some(n), ..) => n,
+                (None, Some(_), _) => 1,
+                (None, None, true) => 2 * group,
+                (None, None, false) => group,
+            };
+            let value = vsrcs.iter().any(|&v| st.group_secret(v, span))
+                || ssrcs.iter().any(|&r| st.secret(r))
+                || (masked && st.secret(V))
+                || (copy.is_none() && st.secret(VL));
+            if divide && value {
+                found.push(Kind::Division);
+            }
+            if let Some(r) = scalar {
+                st.write(r, value);
+                st.set_place(r, None);
+                st.set_values(r, None);
+            } else {
+                let n = if element { 1 } else { span };
+                // Written whole: a move of whole registers, or of a value to every element
+                // without a mask while vl is at its most.
+                let whole =
+                    copy.is_some() || (exact && st.vl_max && !masked && st.vector_group.is_some());
+                let n = if exact && whole { group } else { n };
+                for r in vd..(vd + n as u16).min(V + 32) {
+                    if value {
+                        st.regs.insert(r);
+                    } else if whole {
+                        st.regs.remove(&r);
+                    }
+                }
+            }
+        }
         Op::Load {
             rd,
             base,
@@ -1673,12 +2071,14 @@ fn step(
         };
         // A relocation names the function that an object file calls: one of the file, which the
         // analysis follows at the address that it gives it, or one out of the file.
+        let mut diverging = matches!(site, Some(Site::Diverges));
         let followed = match site {
             Some(Site::Function(t, _)) => calls.follow(t, entry),
-            Some(Site::Outside) => None,
+            Some(Site::Outside | Site::Diverges) => None,
             _ => calls.follow(target, entry),
         };
         match followed {
+            Some(summary) if summary.diverges => diverging = true,
             Some(summary) => {
                 returns_secret = summary.returns_secret;
                 if all_exact {
@@ -1691,7 +2091,11 @@ fn step(
                     inherited.extend(summary.findings.values().cloned());
                 }
             }
+            None if diverging => {}
             None => found.push(Kind::Call),
+        }
+        if diverging {
+            calls.diverged = true;
         }
     }
     if indirect_call {
@@ -1706,6 +2110,7 @@ fn step(
             st.write(r, true);
             st.set_place(r, None);
         }
+        st.clobber_vectors();
         let result = (!passed.is_empty()).then_some(Place::Anywhere);
         for r in RESULTS {
             st.write(r, returns_secret);
@@ -1733,6 +2138,17 @@ fn call_helper(st: &mut State, h: Helper, word: i64) {
         }
     }
     let inputs = (0..4).any(|i| st.secret(arg(i)));
+    // A mark of `ctgrind`: its bytes on the stack public or secret, and no secret left.
+    if let Helper::Mark {
+        address,
+        len,
+        public,
+    } = h
+    {
+        let n = values::one(st.values.get(&arg(len)));
+        let public = values::one(st.values.get(&arg(public))) == Some(1);
+        st.stack.mark(st.place(arg(address)), n, public, word);
+    }
     // The secret that the helper may leave in its results and scratch registers.
     let data = match h {
         Helper::Fill { dst, len, fill } => {
@@ -1746,6 +2162,7 @@ fn call_helper(st: &mut State, h: Helper, word: i64) {
             st.stack
                 .copy(st.place(arg(dst)), st.place(arg(src)), n, word)
         }
+        Helper::Mark { .. } => false,
         _ => inputs,
     };
     // A fill or a copy returns its destination in `a0`.
@@ -1755,6 +2172,7 @@ fn call_helper(st: &mut State, h: Helper, word: i64) {
         st.write(r, data);
         st.set_place(r, None);
     }
+    st.clobber_vectors();
 }
 
 /// The calls that an analysis follows, and the summaries of the functions already analyzed.
@@ -1766,6 +2184,9 @@ pub(super) struct Calls<'r, 'a> {
     active: Vec<u64>,
     /// The seeds with which the analysis followed each callee ([`stack::MAX_SEEDS`]).
     seeds: BTreeMap<u64, usize>,
+    /// Whether the call that the step just made never returns ([`super::diverges`]), which ends
+    /// the path there.
+    diverged: bool,
 }
 
 /// What a function receives secret: its argument registers that hold one, and whether the stack
@@ -1797,6 +2218,7 @@ impl<'r, 'a> Calls<'r, 'a> {
             done: BTreeMap::new(),
             active: Vec::new(),
             seeds: BTreeMap::new(),
+            diverged: false,
         }
     }
 
@@ -1818,6 +2240,14 @@ impl<'r, 'a> Calls<'r, 'a> {
                 return None;
             }
             let callee = (self.resolve)(target)?;
+            if super::diverges(callee.name) {
+                let summary = Summary {
+                    diverges: true,
+                    ..Summary::default()
+                };
+                self.done.insert(key.clone(), summary);
+                return self.done.get(&key);
+            }
             self.active.push(target);
             let rv64 = self.rv64;
             let mut summary = analyze(callee.code, callee.address, rv64, self, &key.1);
@@ -1878,6 +2308,10 @@ pub(super) fn analyze(
             let pc = address + offset;
             let flow = flow(&inst, pc, st);
             let (kinds, inherited) = step(&inst, pc, st, calls, bounds, report);
+            // A call that never returns ends the path.
+            if std::mem::take(&mut calls.diverged) {
+                return (Next::Edges(Vec::new()), kinds, inherited);
+            }
             let next = (offset + len < n).then_some(offset + len);
             let mut successors = Vec::new();
             match flow {
@@ -2127,7 +2561,17 @@ mod tests {
             op(&[0x11, 0x28], true).0,
             Op::Compute { rd: 16, .. }
         ));
-        // An instruction of the vector extension is not read.
-        assert!(decode(&[0x57, 0x70, 0x00, 0x00], true).0.is_none());
+        // An instruction of the vector extension is read since 0.2.6: `vsetvli zero, zero, e8,
+        // m1, tu, mu`, which keeps vl, and a reserved width of a vector load is not.
+        assert!(matches!(
+            op(&[0x57, 0x70, 0x00, 0x00], true).0,
+            Op::VectorConfig {
+                keep: true,
+                group: Some(1),
+                sew: Some(8),
+                ..
+            }
+        ));
+        assert!(decode(&[0x07, 0x04, 0x05, 0x12], true).0.is_none());
     }
 }

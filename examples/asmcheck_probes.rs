@@ -421,15 +421,31 @@ pub extern "C" fn ct_leaky_mask_mod_remainder(a: &[u32; 2], q: &u32, o: &mut u32
     *o = (u64::from(a[0]) * u64::from(a[1]) % u64::from(*q | 1)) as u32;
 }
 
-/// A branch on one share, which the checker must report.
+/// A branch on the comparison of two secrets that `ctgrind::declassify` reveals, which the checker
+/// takes as public in a build with `--cfg side_channel_toolkit_asmcheck`, where the hook leaves a
+/// mark. In other builds it is a branch on a secret, so the probe exists in that build alone.
+#[cfg(side_channel_toolkit_asmcheck)]
+#[unsafe(no_mangle)]
+pub extern "C" fn ct_probe_declassified_branch(a: &[u8; 16], b: &[u8; 16], o: &mut u64) {
+    let same = side_channel_toolkit::ctgrind::declassify(
+        side_channel_toolkit::ct::Mask::eq_slices(a, b).declassify(),
+    );
+    if same {
+        // SAFETY: a write through a mutable reference.
+        unsafe { core::ptr::write_volatile(o, 1) };
+    }
+}
+
+/// A branch on one share, which the checker must report: a store that only one value of the share
+/// makes, which the compiler cannot turn into a selection. Up to 0.2.5 the twin selected one of
+/// two values, which LLVM made `moveq` and `movne` on 32-bit Arm: no branch there to report.
 #[unsafe(no_mangle)]
 pub extern "C" fn ct_leaky_mask_branch_on_share(a: &[u64; 2], o: &mut u64) {
     let m = side_channel_toolkit::mask::Boolean::<u64, 2>::from_shares(*a);
-    *o = if m.shares()[0] & 1 == 1 {
-        black_box(1)
-    } else {
-        black_box(2)
-    };
+    if m.shares()[0] & 1 == 1 {
+        // SAFETY: a write through a mutable reference.
+        unsafe { core::ptr::write_volatile(o, 1) };
+    }
 }
 
 /// The masked drawing of a shuffled order of 16, its 2,896 random words from a generator seeded by

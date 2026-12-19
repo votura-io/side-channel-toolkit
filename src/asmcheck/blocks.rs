@@ -21,13 +21,43 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::vec;
 use std::vec::Vec;
 
-/// The most states that the analysis keeps apart at one head of a block: enough for the drawing
-/// of a shuffled order of 64 on Cortex-M0, whose nested loops run pass by pass (1,024 up to 0.2.4,
-/// enough for 32).
-const MAX_STATES: usize = 4096;
+/// The most states that the analysis keeps apart at one head of a block, by default: enough for the
+/// drawing of a shuffled order of 128 on Cortex-M0, whose nested loops run pass by pass (1,024 up
+/// to 0.2.4, enough for 32). [`with_states`] sets another number for the analyses of a thread.
+pub(super) const MAX_STATES: usize = 4096;
 
-/// The most states that the analysis keeps apart in a whole function.
-const MAX_TOTAL_STATES: usize = 65536;
+/// The most states that the analysis keeps apart in a whole function, by default: 16 times those of
+/// a head.
+const MAX_TOTAL_STATES: usize = 16 * MAX_STATES;
+
+std::thread_local! {
+    /// The states kept apart at one head in the analyses that this thread runs.
+    static STATES: core::cell::Cell<usize> = const { core::cell::Cell::new(MAX_STATES) };
+}
+
+/// The states kept apart at one head now.
+fn states() -> usize {
+    STATES.with(|s| s.get())
+}
+
+/// The states kept apart in a whole function now.
+fn total_states() -> usize {
+    states().saturating_mul(MAX_TOTAL_STATES / MAX_STATES)
+}
+
+/// Runs `f` with `n` states kept apart at one head, 2 at least, and 16 times that in a whole
+/// function, for the analyses of this thread, and the number of before after it, also if `f`
+/// unwinds.
+pub(super) fn with_states<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STATES.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(STATES.with(|s| s.replace(n.max(2))));
+    f()
+}
 
 /// The most instructions in one block, a bound that no function of a compiler reaches.
 const MAX_BLOCK: usize = 1 << 16;
@@ -135,7 +165,7 @@ impl<S> Head<S> {
         let mut kept: BTreeSet<Part> = BTreeSet::new();
         for (_, n, part) in parts {
             kept.insert(part);
-            if n > 1 && self.apart(&kept) > MAX_STATES / 2 {
+            if n > 1 && self.apart(&kept) > states() / 2 {
                 kept.remove(&part);
                 self.dropped.insert(part);
             }
@@ -149,7 +179,7 @@ impl<S> Head<S> {
         let mut keys = BTreeSet::new();
         for (k, _) in &self.list {
             keys.insert(k.only(|p| kept.contains(&p)));
-            if keys.len() > MAX_STATES / 2 {
+            if keys.len() > states() / 2 {
                 break;
             }
         }
@@ -222,7 +252,7 @@ impl<S: Clone> Partitions<S> {
         join: &impl Fn(&mut S, &S) -> bool,
     ) -> Vec<(u64, usize)> {
         let mut again = Vec::new();
-        if self.total >= MAX_TOTAL_STATES && !self.all_joined {
+        if self.total >= total_states() && !self.all_joined {
             // Too many in the function: one state at every head, and every head stepped from
             // again, since its state may now be more than the states that were stepped from.
             self.all_joined = true;
@@ -257,7 +287,7 @@ impl<S: Clone> Partitions<S> {
                     again.push((head, i));
                 }
             }
-            None if at.list.len() < MAX_STATES => {
+            None if at.list.len() < states() => {
                 at.index.insert(at.lookup(&key), at.list.len());
                 at.list.push((key, state));
                 again.push((head, at.list.len() - 1));
@@ -268,7 +298,7 @@ impl<S: Clone> Partitions<S> {
                 at.list.push((key, state));
                 at.drop_parts();
                 at.regroup(join);
-                if at.list.len() > MAX_STATES {
+                if at.list.len() > states() {
                     at.mode = Mode::One;
                     join_all(&mut at.list, join);
                 }

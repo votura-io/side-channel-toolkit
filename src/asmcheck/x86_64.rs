@@ -69,6 +69,63 @@ const SAVED: [Register; 6] = [
     Register::R15,
 ];
 
+/// A calling convention: the registers of the arguments, of the results, those that a callee may
+/// change apart from the results, and those that it must restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Abi {
+    arguments: &'static [Register],
+    results: &'static [Register],
+    clobbered: &'static [Register],
+    saved: &'static [Register],
+}
+
+/// The System V ABI, of Linux and macOS.
+pub(super) const SYSTEM_V: Abi = Abi {
+    arguments: &ARGUMENTS,
+    results: &RESULTS,
+    clobbered: &CLOBBERED,
+    saved: &SAVED,
+};
+
+/// The Windows x64 calling convention: arguments in rcx, rdx, r8 and r9, a result in rax, and rdi
+/// and rsi kept, as rbx, rbp and r12 to r15 are.
+pub(super) const WINDOWS: Abi = Abi {
+    arguments: &[
+        Register::RCX,
+        Register::RDX,
+        Register::R8,
+        Register::R9,
+        Register::XMM0,
+        Register::XMM1,
+        Register::XMM2,
+        Register::XMM3,
+    ],
+    results: &[Register::RAX, Register::XMM0],
+    clobbered: &[
+        Register::RCX,
+        Register::RDX,
+        Register::R8,
+        Register::R9,
+        Register::R10,
+        Register::R11,
+        Register::XMM1,
+        Register::XMM2,
+        Register::XMM3,
+        Register::XMM4,
+        Register::XMM5,
+    ],
+    saved: &[
+        Register::RBX,
+        Register::RBP,
+        Register::RDI,
+        Register::RSI,
+        Register::R12,
+        Register::R13,
+        Register::R14,
+        Register::R15,
+    ],
+};
+
 /// A register or a word of the stack that a comparison compared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Compared {
@@ -134,11 +191,11 @@ struct State {
 }
 
 impl State {
-    fn entry(incoming_secret: bool) -> Self {
+    fn entry(incoming_secret: bool, abi: &Abi) -> Self {
         State {
             rsp: Some(0),
             stack: Stack::entry(incoming_secret, 8),
-            unchanged: SAVED.iter().copied().collect(),
+            unchanged: abi.saved.iter().copied().collect(),
             ..State::default()
         }
     }
@@ -522,13 +579,20 @@ fn step(
     // The addresses on the stack that a callee gets in its argument registers, at a call.
     let passed: Vec<Place> = if call.is_some() || instr.flow_control() == FlowControl::IndirectCall
     {
-        ARGUMENTS.iter().filter_map(|&r| st.place(r)).collect()
+        calls
+            .abi
+            .arguments
+            .iter()
+            .filter_map(|&r| st.place(r))
+            .collect()
     } else {
         Vec::new()
     };
     // The exact addresses on the stack among them, by argument and from the lowest, which the
     // callee's analysis gets in a region of their own, when every one is exact (stack::REGION).
-    let exact: Vec<(u8, i64)> = ARGUMENTS
+    let exact: Vec<(u8, i64)> = calls
+        .abi
+        .arguments
         .iter()
         .enumerate()
         .filter_map(|(i, &r)| match st.place(r) {
@@ -544,10 +608,12 @@ fn step(
     let site = call.and_then(|target| (calls.helper)(instr.ip(), target));
     let helper = site.and_then(Site::helper);
     if let Some(h) = helper {
-        found.extend(h.findings(&|i| st.secret(ARGUMENTS[i])));
+        found.extend(h.findings(&|i| st.secret(calls.abi.arguments[i])));
     } else if let Some(target) = call {
         let entry = Entry {
-            regs: ARGUMENTS
+            regs: calls
+                .abi
+                .arguments
                 .iter()
                 .copied()
                 .filter(|&r| st.secret(r))
@@ -564,12 +630,14 @@ fn step(
         };
         // A relocation names the function that an object file calls: one of the file, which the
         // analysis follows at the address that it gives it, or one out of the file.
+        let mut diverging = matches!(site, Some(Site::Diverges));
         let followed = match site {
             Some(Site::Function(t, _)) => calls.follow(t, entry),
-            Some(Site::Outside) => None,
+            Some(Site::Outside | Site::Diverges) => None,
             _ => calls.follow(target, entry),
         };
         match followed {
+            Some(summary) if summary.diverges => diverging = true,
             Some(summary) => {
                 returns_secret = summary.returns_secret;
                 if all_exact {
@@ -582,7 +650,11 @@ fn step(
                     inherited.extend(summary.findings.values().cloned());
                 }
             }
+            None if diverging => {}
             None => found.push(Kind::Call),
+        }
+        if diverging {
+            calls.diverged = true;
         }
     }
     if matches!(instr.mnemonic(), Mnemonic::Div | Mnemonic::Idiv) && secret {
@@ -697,12 +769,13 @@ fn step(
             st.moves.insert(copy, (source, dst.size()));
         }
     }
+    let abi = calls.abi;
     if let Some(h) = helper {
-        call_helper(st, h);
+        call_helper(st, h, &abi);
     } else if call.is_some() || instr.flow_control() == FlowControl::IndirectCall {
         // The results are secret if the callee may return a secret, or if it was not followed.
         // The registers that it may change hold what it left there.
-        for r in RESULTS {
+        for &r in abi.results {
             st.clean_low.remove(&r.full_register());
             if returns_secret {
                 st.regs.insert(r.full_register());
@@ -710,14 +783,14 @@ fn step(
                 st.regs.remove(&r.full_register());
             }
         }
-        for r in CLOBBERED {
+        for &r in abi.clobbered {
             st.clean_low.remove(&r.full_register());
             st.regs.insert(r.full_register());
             st.unchanged.remove(&r.full_register());
             st.set_values(r, None);
             st.set_place(r, None);
         }
-        for r in RESULTS {
+        for &r in abi.results {
             st.set_values(r, None);
         }
         // A callee that gets an address on the stack may change the words there.
@@ -727,7 +800,7 @@ fn step(
         forget_flags(st);
         // The callee may leave an address on the stack that it got in its results.
         let result = (!passed.is_empty()).then_some(Place::Anywhere);
-        for r in RESULTS {
+        for &r in abi.results {
             st.unchanged.remove(&r.full_register());
             st.set_place(r, result);
         }
@@ -861,7 +934,14 @@ fn step(
             }
         }
         Mnemonic::Sub | Mnemonic::Add if op0 == Register::RSP => {
-            st.rsp = match (st.rsp, immediate(1)) {
+            // An immediate, or a register of one known value: the size of a large frame, which
+            // the probe of the stack of Windows takes in rax and leaves there.
+            let amount = immediate(1).or_else(|| {
+                (instr.op_kind(1) == OpKind::Register)
+                    .then(|| values::one(st.value_of(instr.op1_register()).as_ref()))
+                    .flatten()
+            });
+            st.rsp = match (st.rsp, amount) {
                 (Some(s), Some(i)) if instr.mnemonic() == Mnemonic::Sub => Some(s - i),
                 (Some(s), Some(i)) => Some(s + i),
                 _ => None,
@@ -1319,8 +1399,21 @@ fn pointer_target(instr: &Instruction, calls: &Calls<'_, '_>) -> Option<u64> {
 }
 
 /// A call of a helper of the runtime: its effect on memory and on the registers, by what it does.
-fn call_helper(st: &mut State, h: Helper) {
-    let arg = |i: usize| ARGUMENTS[i];
+fn call_helper(st: &mut State, h: Helper, abi: &Abi) {
+    // A probe of the stack keeps every register but r10 and r11: the size in rax stays for the
+    // subtraction from rsp after it.
+    if h == Helper::Probe {
+        for r in [Register::R10, Register::R11] {
+            st.clean_low.remove(&r);
+            st.regs.remove(&r);
+            st.set_values(r, None);
+            st.unchanged.remove(&r);
+            st.set_place(r, None);
+        }
+        forget_flags(st);
+        return;
+    }
+    let arg = |i: usize| abi.arguments[i];
     // The values of the words that a fill or a copy writes are no longer known: those of its
     // bytes, or of the words from its start up.
     if let Helper::Fill { dst, len, .. } | Helper::Copy { dst, len, .. } = h {
@@ -1335,6 +1428,17 @@ fn call_helper(st: &mut State, h: Helper) {
     }
     forget_flags(st);
     let inputs = (0..4).any(|i| st.secret(arg(i)));
+    // A mark of `ctgrind`: its bytes on the stack public or secret, and no secret left.
+    if let Helper::Mark {
+        address,
+        len,
+        public,
+    } = h
+    {
+        let n = values::one(st.values.get(&arg(len)));
+        let public = values::one(st.values.get(&arg(public))) == Some(1);
+        st.stack.mark(st.place(arg(address)), n, public, 8);
+    }
     // The secret that the helper may leave in its results and scratch registers.
     let data = match h {
         Helper::Fill { dst, len, fill } => {
@@ -1347,12 +1451,17 @@ fn call_helper(st: &mut State, h: Helper) {
             let n = values::one(st.values.get(&arg(len)));
             st.stack.copy(st.place(arg(dst)), st.place(arg(src)), n, 8)
         }
+        Helper::Mark { .. } => false,
         _ => inputs,
     };
     // A fill or a copy returns its destination in the first argument register.
     let fills = matches!(h, Helper::Fill { .. } | Helper::Copy { .. });
-    let results = RESULTS.into_iter().filter(|&r| !(fills && r == arg(0)));
-    for r in CLOBBERED.into_iter().chain(results) {
+    let results = abi
+        .results
+        .iter()
+        .copied()
+        .filter(|&r| !(fills && r == arg(0)));
+    for r in abi.clobbered.iter().copied().chain(results) {
         st.clean_low.remove(&r.full_register());
         if data {
             st.regs.insert(r.full_register());
@@ -1375,6 +1484,11 @@ pub(super) struct Calls<'r, 'a> {
     active: Vec<u64>,
     /// The seeds with which the analysis followed each callee ([`stack::MAX_SEEDS`]).
     seeds: BTreeMap<u64, usize>,
+    /// Whether the call that the step just made never returns ([`super::diverges`]), which ends
+    /// the path there.
+    diverged: bool,
+    /// The calling convention of the code.
+    abi: Abi,
 }
 
 /// What a function receives secret: its argument registers that hold one, and whether the stack
@@ -1398,6 +1512,7 @@ impl<'r, 'a> Calls<'r, 'a> {
         resolve: &'r dyn Fn(u64) -> Option<Callee<'a>>,
         pointer: &'r dyn Fn(u64) -> Option<u64>,
         helper: &'r Helpers<'r>,
+        abi: Abi,
     ) -> Self {
         Calls {
             resolve,
@@ -1406,6 +1521,8 @@ impl<'r, 'a> Calls<'r, 'a> {
             done: BTreeMap::new(),
             active: Vec::new(),
             seeds: BTreeMap::new(),
+            diverged: false,
+            abi,
         }
     }
 
@@ -1427,6 +1544,14 @@ impl<'r, 'a> Calls<'r, 'a> {
                 return None;
             }
             let callee = (self.resolve)(target)?;
+            if super::diverges(callee.name) {
+                let summary = Summary {
+                    diverges: true,
+                    ..Summary::default()
+                };
+                self.done.insert(key.clone(), summary);
+                return self.done.get(&key);
+            }
             self.active.push(target);
             let mut summary = analyze(callee.code, callee.address, self, &key.1);
             self.active.pop();
@@ -1478,10 +1603,14 @@ pub(super) fn analyze(
     };
 
     let mut infos = InstructionInfoFactory::new();
-    let mut start = State::entry(entry.incoming_secret);
+    let abi = calls.abi;
+    let mut start = State::entry(entry.incoming_secret, &abi);
     start.regs.extend(entry.regs.iter().copied());
     for &(i, k) in &entry.stack_args {
-        start.set_place(ARGUMENTS[i as usize], Some(Place::At(stack::REGION + k)));
+        start.set_place(
+            abi.arguments[i as usize],
+            Some(Place::At(stack::REGION + k)),
+        );
     }
     if let Some(seed) = &entry.seed {
         start.stack.plant(seed);
@@ -1499,6 +1628,10 @@ pub(super) fn analyze(
                 return (Next::Edges(Vec::new()), vec![Kind::Undecodable], Vec::new());
             }
             let (kinds, inherited) = step(x, st, &mut infos, calls, bounds, report);
+            // A call that never returns ends the path.
+            if std::mem::take(&mut calls.diverged) {
+                return (Next::Edges(Vec::new()), kinds, inherited);
+            }
             let branch = x.flow_control() == FlowControl::ConditionalBranch;
             let target = at.get(&x.near_branch_target()).copied();
             let after = successors(i);
@@ -1530,7 +1663,7 @@ pub(super) fn analyze(
         let x = &instrs[i as usize];
         let mut ends = false;
         if x.flow_control() == FlowControl::Return {
-            summary.returns_secret |= RESULTS.iter().any(|&r| st.secret(r));
+            summary.returns_secret |= abi.results.iter().any(|&r| st.secret(r));
             ends = true;
         }
         // A tail call returns what its callee returns: secret, to be safe.
