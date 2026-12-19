@@ -72,7 +72,9 @@
 //! they lie on the stack at an address that the checker knows. A value revealed on purpose, such
 //! as the verdict of a comparison of a tag, is then public after `ctgrind::declassify`, and a
 //! branch on it no finding. In other builds, or for bytes away from the stack, the mark is missing
-//! or changes nothing, and such a branch is a finding.
+//! or changes nothing, and such a branch is a finding. The checker knows the mark by its name, so
+//! it sees none in a file that does not name it: a library of MSVC, which names only its exports,
+//! or a stripped one, where a declassified value stays secret.
 //!
 //! [`ctgrind::declassify`]: crate::ctgrind::declassify
 //! [`ctgrind::public`]: crate::ctgrind::public

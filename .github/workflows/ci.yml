@@ -162,11 +162,14 @@ jobs:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
       - run: target/release/ct-asmcheck "$PROBES" --clean ct_probe_ --leaky ct_leaky_
       # With the marks that `ctgrind::declassify` leaves for the checker, and a probe that branches
-      # on a declassified comparison, which must have no finding.
+      # on a declassified comparison, which must have no finding. Not on Windows: the checker knows
+      # the mark by its name, which a library of MSVC does not give, naming only its exports.
       - run: cargo build --locked --release --example asmcheck_probes
+        if: matrix.os != 'windows-latest'
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_asmcheck
       - run: target/release/ct-asmcheck "$PROBES" --clean ct_probe_ --leaky ct_leaky_
+        if: matrix.os != 'windows-latest'
 
   timing:
     strategy:

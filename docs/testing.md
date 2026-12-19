@@ -53,8 +53,10 @@ pass.
   target-cpu=spacemit-x60`), whose vector extension LLVM then uses, 19 and 24 times with the two
   back ends, the probes of `embedded/probes` for RISC-V 64 pass as well, three of which the checker
   of 0.2.5 failed. And with `--cfg side_channel_toolkit_asmcheck` a probe that branches on a
-  comparison that `ctgrind::declassify` revealed must have no finding, which the checker of 0.2.5
-  reports.
+  comparison that `ctgrind::declassify` revealed must have no finding, on Linux and macOS, which
+  the checker of 0.2.5 reports. The checker knows the mark by its name: the DLL of MSVC, which
+  names only its exports, gives it no name, and the probe has its finding there (CI, 19 December
+  2026), as it does in the library of macOS stripped of its local symbols (`strip -x`).
 - **Microcontrollers.** A bare-metal test runs every primitive on every integer type against
   plain Rust under qemu-system on a Cortex-M0, M3, M4 and M33 and on RV32, with both back ends
   (`scripts/qemu-system-test.sh`). On RV32 it also counts the instructions each primitive retires

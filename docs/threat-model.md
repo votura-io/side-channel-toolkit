@@ -309,20 +309,20 @@ Feature `asmcheck`, which needs `std`, for the module and the binary.
   RISC-V. In 0.2.2 yaxpeax-arm 0.5 was found to decode the 16-bit `stm` of Thumb wrong, and the
   checker now reads it right (CHANGELOG): the fix of yaxpeax-arm, its pull request 35, was still
   open on 18 December 2026, and 0.5.0 still its latest release.
-- **Does not protect.** Declassification outside a build with `--cfg
-  side_channel_toolkit_asmcheck`, where `ctgrind::declassify` leaves no mark, and of bytes away from
-  the stack: a branch on a value revealed on purpose is a finding there. Instructions whose time
-  depends on their operands other than division, and the microarchitecture. Calls through a
-  procedure linkage table into the file's own functions, and calls deeper than 16. The elements of
-  a vector register of RISC-V apart: a secret element makes its register secret. An index of
-  unknown value into the stack makes the whole stack secret, which gives false findings in loops
-  that it cannot bound. A loop in a loop of more passes than it keeps apart (4,096 states at a
-  head by default, more with `--states`) joins the passes of one of the two, by a choice that
-  keeps the probes clean, the drawing of a shuffled order of 128 among them, but may lose what
-  another loop needed, a cause of false findings too. Of the calls into other files of a library
-  or an executable it knows `memcpy`, `memmove`, `memset`, `bzero` and the probe of the stack of
-  Windows only. A function without findings is evidence about that build, not a proof about
-  others.
+- **Does not protect.** Declassification outside a build with `--cfg side_channel_toolkit_asmcheck`,
+  where `ctgrind::declassify` leaves no mark, in a file that does not name the mark, such as a
+  library of MSVC, which names only its exports, or a stripped one, and of bytes away from the
+  stack: a branch on a value revealed on purpose is a finding there. Instructions whose time depends
+  on their operands other than division, and the microarchitecture. Calls through a procedure
+  linkage table into the file's own functions, and calls deeper than 16. The elements of a vector
+  register of RISC-V apart: a secret element makes its register secret. An index of unknown value
+  into the stack makes the whole stack secret, which gives false findings in loops that it cannot
+  bound. A loop in a loop of more passes than it keeps apart (4,096 states at a head by default,
+  more with `--states`) joins the passes of one of the two, by a choice that keeps the probes clean,
+  the drawing of a shuffled order of 128 among them, but may lose what another loop needed, a cause
+  of false findings too. Of the calls into other files of a library or an executable it knows
+  `memcpy`, `memmove`, `memset`, `bzero` and the probe of the stack of Windows only. A function
+  without findings is evidence about that build, not a proof about others.
 - **Evidence.** Its tests on machine code that LLVM assembled for each case (`tests/asmcheck.rs`),
   the probes of `ct` and `mask` in CI with both back ends: as libraries on x86-64 and arm64 Linux,
   macOS and Windows and on 32-bit Arm and RISC-V 64 Linux, and as objects on eight embedded and

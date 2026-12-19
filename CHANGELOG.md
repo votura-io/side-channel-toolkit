@@ -51,7 +51,9 @@ and no two skips do.
   `ctgrind::secret`, `ctgrind::public` and `ctgrind::declassify` call `ctgrind::asmcheck_mark`,
   which does nothing at run time, and the checker makes the bytes that it names public or secret
   where they lie on the stack. A branch on a verdict that `ctgrind::declassify` revealed is no
-  finding then.
+  finding then. The checker knows the mark by its name, so it needs a file that names it: in a
+  library of MSVC, which names only its exports, or a stripped one, a declassified value stays
+  secret, and CI checks the declassification on Linux and macOS.
 - `asmcheck::Options` and `asmcheck::check_object_with`, and `--states N` of `ct-asmcheck`: the most
   states that the analysis keeps apart at the head of a block (4,096 by default) and 16 times that
   in a function. 16,384 let the drawing of a shuffled order of 128 stay clean in the probe libraries
