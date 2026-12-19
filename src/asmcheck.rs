@@ -168,9 +168,6 @@ mod x86_64;
 pub enum Arch {
     /// x86-64, under the System V calling convention of Linux and macOS.
     X86_64,
-    /// x86-64 under the Windows x64 calling convention: arguments in rcx, rdx, r8 and r9, and rdi
-    /// and rsi kept by a callee.
-    X86_64Windows,
     /// AArch64 (A64).
     Aarch64,
     /// 32-bit Arm in the A32 instruction set.
@@ -181,6 +178,9 @@ pub enum Arch {
     Riscv32,
     /// RISC-V with 64-bit registers.
     Riscv64,
+    /// x86-64 under the Windows x64 calling convention: arguments in rcx, rdx, r8 and r9, and rdi
+    /// and rsi kept by a callee. Last, so that the variants of 0.2.5 keep their discriminants.
+    X86_64Windows,
 }
 
 /// What an instruction may reveal (module docs).
