@@ -137,28 +137,28 @@ Each module's documentation says what its check finds and what it cannot see.
 | Valgrind hooks | Linux on x86-64, AArch64, x86, 32-bit Arm, RISC-V 64, s390x and PowerPC 64 |
 | `wipe::stack_depth` | x86, x86-64, 32-bit Arm, AArch64, RISC-V and s390x |
 | `wipe::Locked` | Unix and Windows |
-| `ct-asmcheck` reads | x86-64 and AArch64 in ELF and Mach-O, 32-bit Arm (A32, Thumb) and RISC-V in ELF |
-| `fault` in assembly | 32-bit Arm, RV32, x86, x86-64, RISC-V 64, PowerPC 64 and s390x: the comparison, the combination and the release. AArch64: the combination and the release |
+| `ct-asmcheck` reads | x86-64 and AArch64 in ELF, Mach-O, PE and COFF, 32-bit Arm (A32, Thumb) and RISC-V (with V) in ELF |
+| `fault` in assembly | 32-bit Arm, RV32, x86, x86-64, AArch64, RISC-V 64, PowerPC 64 and s390x: the comparison, the combination and the release |
 | `mask` gadgets and the `shuffle` drawing in assembly | 32-bit Arm: with two shares, with three for AND, the addition, the product and the conversion from Boolean shares modulo a prime, and with any number for the operations on each share modulo a prime. RV32: the gadgets whose compiled Rust leaked, with two and three shares. Rust elsewhere |
 | `leakage` simulates | Programs for ARMv6-M, ARMv7-M, ARMv7E-M and ARMv8-M Mainline (Cortex-M0 to M33) and RV32 with M, A, C, Zcb, Zcmp and bit manipulation |
 
 ## How it is tested
 
-Every push checks each primitive of `ct`, on every integer type, under Memcheck on x86-64 and
-arm64 Linux and with the assembly checker on Linux and macOS, and times a selection of them with
-the timing self-test on x86-64 and arm64 Linux, macOS and Windows. Each check also runs code with
-a planted leak that it must catch, so a check that stopped working fails the build. The tests
-also run under QEMU on five microcontrollers and on 32-bit Arm, RISC-V 64, PowerPC 64 and s390x
-Linux, and natively on 32-bit x86. The masking gadgets, modulo 2^k and modulo a prime, also pass
-a probing check on every value of their randomness or a sample of it, as does the drawing of a
-shuffle, and both a simulation of their compiled code for the Cortex-M0, M3, M4 and M33 and for
-RV32. The countermeasures of `fault` pass a campaign of every single fault for the same processors,
-of every model of the simulation, flips of the bits of instructions included, and one run on the
-processor itself on Linux, of the same models and flips of the flags, on x86-64, AArch64 and 32-bit
-x86 and in virtual machines on RISC-V 64, PowerPC 64 and s390x. The
-interpreters of the simulation run 20 functions compiled for each target to the results that the
-host computes, the Thumb-2 one agrees with QEMU on every instruction of the DSP extension, and the
-RV32 one on every instruction that it runs.
+Every push checks each primitive of `ct`, on every integer type, under Memcheck on x86-64 and arm64
+Linux and with the assembly checker on Linux, macOS and Windows, and times a selection of them with
+the timing self-test on x86-64 and arm64 Linux, macOS and Windows. Each check also runs code with a
+planted leak that it must catch, so a check that stopped working fails the build. The tests also
+run under QEMU on five microcontrollers and on 32-bit Arm, RISC-V 64, PowerPC 64 and s390x Linux,
+and natively on 32-bit x86. The masking gadgets, modulo 2^k and modulo a prime, also pass a probing
+check on every value of their randomness or a sample of it, as does the drawing of a shuffle, and
+both a simulation of their compiled code for the Cortex-M0, M3, M4 and M33 and for RV32. The
+countermeasures of `fault` pass a campaign of every single fault for the same processors, of every
+model of the simulation, flips of the bits of instructions included, and one run on the processor
+itself on Linux, of the same models and flips of the flags, on x86-64, AArch64 and 32-bit x86 and
+in virtual machines on RISC-V 64, PowerPC 64, s390x and 32-bit Arm. The interpreters of the
+simulation run 20 functions compiled for each target to the results that the host computes, the
+Thumb-2 one agrees with QEMU on every instruction of the DSP extension, and the RV32 one on every
+instruction that it runs.
 
 Nothing has run on a real microcontroller or RISC-V processor yet. See
 [`docs/testing.md`](https://github.com/votura-io/side-channel-toolkit/blob/main/docs/testing.md)

@@ -17,7 +17,7 @@ claims, and where it is described.
   ran on, not a proof about others.
 - **The compiler decides much of what runs.** Another version of rustc or LLVM, other flags or
   other code around a call can change the instructions, and with them a leak or the outcome of a
-  fault. CI runs Rust 1.85 and stable, and [testing.md](testing.md) names the builds behind each
+  fault. CI runs Rust 1.95 and stable, and [testing.md](testing.md) names the builds behind each
   result.
 - **No real microcontroller or RISC-V processor has run the code yet** (README). The results on
   power and faults come from a simulation, and the timing results from an Apple M4, an AMD EPYC
@@ -120,7 +120,7 @@ No feature.
   the processor has it. Zkt is not a mode, so nothing can turn it on.
 - **Evidence.** The primitives of `ct` on riscv64gc and riscv32imc compile to instructions on the
   list only, apart from loads and stores at public addresses and branches on public lengths, with
-  either back end, on Rust 1.85 and stable. The detection runs under QEMU with Zkt and without it.
+  either back end, on Rust 1.95 and stable. The detection runs under QEMU with Zkt and without it.
   No real processor with Zkt was at hand ([testing.md](testing.md#risc-vs-zkt-zkt)).
 
 ## `wipe`
@@ -216,43 +216,49 @@ No feature.
 
 - **Attacker.** One who injects a single fault into a run of a check on a chip, by a glitch of the
   clock or the supply or with a laser, to turn a failed check into a pass or to get a secret out.
-- **Protects.** `eq_slices` compares two byte strings in two separate loops, each with copies of
-  its own, and returns a 32-bit code with 16 bits set only when both comparisons pass.
-  `Verdict::and` combines two verdicts so that a failed one stays failed. `release` copies a secret
-  only for a verdict that passed, through four masks made again for every byte. All three are
-  assembly on 32-bit Arm, RV32, 32-bit x86, RISC-V 64, PowerPC 64 and s390x, and on x86-64 since
-  0.2.5, and the combination and the release on AArch64, whose comparison is compiled code. No
-  single fault of the models below makes `eq_slices` or `Verdict::and` pass, or makes the output of
+- **Protects.** `eq_slices` compares two byte strings in three separate loops, each with copies of
+  its own, and returns a 32-bit code with 16 bits set only when all three comparisons pass, the
+  third since 0.2.6. `Verdict::and` combines two verdicts so that a failed one stays failed,
+  comparing each three times since 0.2.6. `release` copies a secret only for a verdict that passed,
+  through four masks made again for every byte. All three are assembly on 32-bit Arm, RV32, 32-bit
+  x86, RISC-V 64, PowerPC 64 and s390x, on x86-64 since 0.2.5 and on AArch64 since 0.2.6. No single
+  fault of the models below makes `eq_slices` or `Verdict::and` pass, or makes the output of
   `release`, what it writes past the output, or whether a run of it crashes, depend on the secret,
   in the simulation of the Cortex-M0, M3, M4 and M33 and of RV32, plain and for the Hazard3, or on
-  the processor on the six Linux architectures that `tests/fault_native.rs` runs on: a skip of one
-  to three instructions, a flipped bit of a result, a result reset to zero or set to all ones, a
-  flipped bit of a load or a store, a condition taken the other way, a flipped bit of an
-  instruction as it is fetched, and on the processor a flipped flag. Both campaigns start each
-  function with what a caller could leave in the registers that hold no argument: the pass code
-  of another verdict, or the pointers and lengths of both strings, and for the release the secret
-  in the floating-point and vector registers on the processor.
+  the processor on the seven Linux architectures that `tests/fault_native.rs` runs on, 32-bit Arm's
+  A32 among them since 0.2.6: a skip of one to three instructions, a flipped bit of a result, a
+  result reset to zero or set to all ones, a flipped bit of a load or a store, a condition taken the
+  other way, a flipped bit of an instruction as it is fetched, and on the processor a flipped flag.
+  Both campaigns start each function with what a caller could leave in the registers that hold no
+  argument and, since 0.2.6, in the words below the stack pointer: the pass code of another verdict,
+  or the pointers and lengths of both strings, and for the release the secret in the floating-point
+  and vector registers on the processor, those of PowerPC's VMX and VSX and of s390x's vector
+  facility included.
 - **Assumes.** One fault in a run. Operands that are right when the countermeasures take them:
   faults in the caller's moves of the arguments, which can make both lengths zero or both pointers
   equal, are outside. A caller that checks the verdict again on the path that acts on a pass, acts
   on the code itself, or lets `release` act on it. Lengths are public.
-- **Does not protect.** Two faults in one run. The caller's branch on the verdict, which one fault
-  can skip. Faults in the code that computed the operands or the verdict. Code that another compiler
-  makes for the compiled parts, such as the comparison on AArch64, which the campaigns check only as
-  this one compiles them. Values in registers that the campaigns do not set: the vector registers of
-  PowerPC's VMX and VSX and of s390x's vector facility. Floating-point instructions that a flipped
-  bit makes in the simulation, whose interpreters do not run them and count them apart. The A32 code
-  of 32-bit Arm on Linux, whose encodings no campaign flips. Other architectures, where the
-  countermeasures are compiled code that nothing checks. Real fault injection, which may do things
-  that these models do not, and only a board can say which.
+- **Does not protect.** Two faults in one run, in full: with the third check of 0.2.6 and the
+  changes that followed it, 21 of the 362,784,995 pairs of faults at two instructions of the
+  comparison still make unequal strings pass in the simulation of the Cortex-M0, by sending the
+  return back into the caller or by making a load of the first loop a store over a string, and 38
+  and 18 of 17,675,253 the combination, where the two checks of 0.2.5 left about one pair in 10,000
+  and two skips were enough ([testing.md](testing.md#fault-countermeasures-fault)). The caller's
+  branch on the verdict, which one fault can skip. Faults in the code that computed the operands or
+  the verdict. Floating-point instructions that a flipped bit makes in the simulation, whose
+  interpreters do not run them and count them apart. Other architectures, where the countermeasures
+  are compiled code that nothing checks. Real fault injection, which may do things that these models
+  do not, and only a board can say which.
 
 - **Evidence.** Every single fault of every model at every instruction of a run of each function,
   on unequal strings of 16 and 3 bytes and on 16 bytes against their first 15 for `eq_slices`, on
   combinations with one or both verdicts failed for `Verdict::and`, and with three secrets for
   `release`, two that differ in every bit and one whose first 8 bytes are an address in a guard of
   512 bytes after the output and whose last 8 are zero, in CI's leakage job, natively on x86-64,
-  AArch64 and x86 in its fault-native job, and on RISC-V 64, PowerPC 64 and s390x in virtual
-  machines in the fault-vm workflow, which assert that none is bad. A test of the simulation that
+  AArch64 and x86 in its fault-native job, and on RISC-V 64, PowerPC 64, s390x and 32-bit Arm in
+  virtual machines in the fault-vm workflow, which assert that none is bad. Every pair of faults at
+  two instructions of the comparison and the combination in the simulation, measured on the
+  server, and a sample of them in CI. A test of the simulation that
   the three run the same instructions and use the same addresses whatever the bytes, verdicts and
   secrets, and unit tests of the codes, which run the assembly where there is some
   ([testing.md](testing.md#fault-countermeasures-fault)). Memcheck and the assembly checker find no
@@ -290,7 +296,8 @@ Feature `asmcheck`, which needs `std`, for the module and the binary.
 - **Attacker.** The timing attacker of [`ct`](#ct), as compiled code shows it: a branch on a
   secret, a load or a store at an address that depends on one, and a division of a secret.
 - **Protects.** Nothing at run time. It reads every path of chosen functions of a release build,
-  x86-64 and AArch64 code in ELF and Mach-O and 32-bit Arm and RISC-V code in ELF, and reports
+  x86-64 and AArch64 code in ELF, Mach-O and the PE and COFF files of Windows, and 32-bit Arm and
+  RISC-V code in ELF, and reports
   those findings, as well as indirect jumps, calls it cannot follow and bytes that do not decode.
   `ct-asmcheck` exits with 1 unless every function with a `--clean` prefix has no finding and every
   function with a `--leaky` prefix has one.
@@ -302,20 +309,25 @@ Feature `asmcheck`, which needs `std`, for the module and the binary.
   RISC-V. In 0.2.2 yaxpeax-arm 0.5 was found to decode the 16-bit `stm` of Thumb wrong, and the
   checker now reads it right (CHANGELOG): the fix of yaxpeax-arm, its pull request 35, was still
   open on 18 December 2026, and 0.5.0 still its latest release.
-- **Does not protect.** Declassification: a branch on a value revealed on purpose is a finding.
-  Instructions whose time depends on their operands other than division, and the
-  microarchitecture. Calls through a procedure linkage table on 32-bit Arm and RISC-V, and calls
-  deeper than 16. The vector extension of RISC-V, and on 32-bit Arm the floating-point and vector
-  registers apart, which it counts as one. An index of unknown value into the stack makes the
-  whole stack secret, which gives false findings in loops that it cannot bound. A loop in a loop of
-  more passes than it keeps apart joins the passes of one of the two, by a choice that keeps the
-  probes clean, the drawing of a shuffled order of 128 among them, but may lose what another loop
-  needed, a cause of false findings too. Of the calls into other files of a library or an
-  executable it knows `memcpy`, `memmove`, `memset` and `bzero` only. A function without findings
-  is evidence about that build, not a proof about others.
+- **Does not protect.** Declassification outside a build with `--cfg
+  side_channel_toolkit_asmcheck`, where `ctgrind::declassify` leaves no mark, and of bytes away from
+  the stack: a branch on a value revealed on purpose is a finding there. Instructions whose time
+  depends on their operands other than division, and the microarchitecture. Calls through a
+  procedure linkage table into the file's own functions, and calls deeper than 16. The elements of
+  a vector register of RISC-V apart: a secret element makes its register secret. An index of
+  unknown value into the stack makes the whole stack secret, which gives false findings in loops
+  that it cannot bound. A loop in a loop of more passes than it keeps apart (4,096 states at a
+  head by default, more with `--states`) joins the passes of one of the two, by a choice that
+  keeps the probes clean, the drawing of a shuffled order of 128 among them, but may lose what
+  another loop needed, a cause of false findings too. Of the calls into other files of a library
+  or an executable it knows `memcpy`, `memmove`, `memset`, `bzero` and the probe of the stack of
+  Windows only. A function without findings is evidence about that build, not a proof about
+  others.
 - **Evidence.** Its tests on machine code that LLVM assembled for each case (`tests/asmcheck.rs`),
-  the probes of `ct` and `mask` in CI on x86-64 and arm64 Linux and macOS with both back ends and
-  on eight embedded targets on Rust 1.85 and stable, each set with leaky twins that must be found,
+  the probes of `ct` and `mask` in CI with both back ends: as libraries on x86-64 and arm64 Linux,
+  macOS and Windows and on 32-bit Arm and RISC-V 64 Linux, and as objects on eight embedded and
+  Linux targets, on RISC-V 64 with the vector extension and on Windows for x86-64 and AArch64, on
+  Rust 1.95 and stable, each set with leaky twins that must be found,
   and a decoding of RISC-V that matched llvm-objdump on 143 instructions
   ([testing.md](testing.md#constant-time-primitives-ct)). [testing.md](testing.md#masking-mask)
   and the changelog record where the checker itself missed leaks, from 0.1.3 on, and how that was

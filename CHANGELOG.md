@@ -4,6 +4,175 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
+## [Unreleased]
+
+`asmcheck` reads the PE and COFF files of Windows, the vector extension of RISC-V, the calls of the
+C library through the procedure linkage table of 32-bit Arm and RISC-V, and the floating-point and
+vector registers of 32-bit Arm apart. It reads `ctgrind::declassify` in a build with
+`--cfg side_channel_toolkit_asmcheck`, ends a path at a call of a panic, and takes the number of
+states that it keeps apart as an option. `fault`'s campaign on the processor runs on 32-bit Arm's
+A32 too, in a virtual machine on AArch64, and both campaigns now start each function with what a
+caller could leave below the stack pointer as well. They found single faults in the assembly of
+0.2.5 that make a check pass, or make whether the release crashes or what it writes depend on the
+secret, on 32-bit Arm, RV32, x86-64, 32-bit x86 and s390x, all fixed here (below). The comparison is
+assembly on AArch64 too. Two faults in one run are measured in the simulation, every pair at two
+instructions of the comparison and the combination: with the two checks of 0.2.5 about one pair in
+10,000 made the comparison pass, and two skips were enough. So the comparison makes a third check
+now, the combination compares each code a third time, and six changes followed from the pairs that
+still passed: on the Cortex-M0 21 of 362,784,995 pairs make the comparison pass, one in 17 million,
+and no two skips do.
+
+### Added
+
+- `asmcheck` reads the PE files of Windows and their COFF objects, x86-64 and AArch64: the functions
+  of an image are those that it exports and those of its table of exceptions (`.pdata`), named by
+  their addresses where nothing else names them, which is all an image of MSVC gives, and its calls
+  of `memcpy`, `memmove`, `memset` and `bzero` go through the import address table, directly or
+  through a thunk. A call of the probe of the stack (`__chkstk`, `___chkstk_ms`) keeps every
+  register but r10 and r11 (x16 and x17 on AArch64), so that the frame stays exact: the checker
+  knows it by name, or in an image without names by the code that calls it, and follows the
+  subtraction of the size in a register from the stack pointer. The checker takes x86-64 code in a
+  PE or COFF file to follow the calling convention of Windows. The probes passed as DLLs of
+  MinGW-w64, with their symbols and stripped of them, and as COFF objects for
+  `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`, and CI checks them as a DLL of MSVC on its
+  Windows runner.
+- `asmcheck` reads the vector extension of RISC-V (V): `vsetvli` and its kin, the loads and stores
+  of every addressing (unit stride, strided, indexed, segments, first faulting, whole registers),
+  and the arithmetic. A vector load or store whose base, stride, indices, mask or number of elements
+  (vl) is secret is a finding, and so is a vector division of a secret. Each vector register is
+  secret or not as a whole, and an operation writes the group that `vsetvli` set. The probes passed
+  when built for the SpacemiT X60 (`-C target-cpu=spacemit-x60`), where LLVM uses vector
+  instructions, and 0.2.5 failed 3 of them.
+- `asmcheck` reads the procedure linkage tables of 32-bit Arm and RISC-V, the A32 entries that GNU
+  ld and LLD write and the Thumb stubs before them, so that a library's calls of `memcpy`,
+  `memmove`, `memset` and `bzero` are known there too: the copies and fills through the C library in
+  the probe libraries of 32-bit Arm and RISC-V 64 Linux, which 0.2.5 reported, pass now.
+- Declassification for `asmcheck`: in a build with `--cfg side_channel_toolkit_asmcheck`,
+  `ctgrind::secret`, `ctgrind::public` and `ctgrind::declassify` call `ctgrind::asmcheck_mark`,
+  which does nothing at run time, and the checker makes the bytes that it names public or secret
+  where they lie on the stack. A branch on a verdict that `ctgrind::declassify` revealed is no
+  finding then.
+- `asmcheck::Options` and `asmcheck::check_object_with`, and `--states N` of `ct-asmcheck`: the most
+  states that the analysis keeps apart at the head of a block (4,096 by default) and 16 times that
+  in a function. 16,384 let the drawing of a shuffled order of 128 stay clean in the probe libraries
+  of 32-bit Arm Linux.
+- `tests/fault_native.rs` runs on 32-bit Arm, as the A32 code of its Linux in a 32-bit process on
+  AArch64, whose kernel steps it, in a virtual machine (`scripts/fault-native-vm.sh
+  armv7-unknown-linux-gnueabihf`), and the fault-vm workflow runs it in 16 shards.
+- Both campaigns start each function with what an earlier call could leave below the stack pointer,
+  where a store that a fault turns into a load reads: the 512 bytes below it on the processor, the
+  128 words in the simulation, hold the same values as the registers. The registers of the
+  comparison may hold the pass code too.
+- On the processor the release runs with the secret in the vector registers of VMX and VSX on
+  PowerPC 64 and of the vector facility on s390x as well.
+- `pairs_of_faults_in_the_comparison_and_the_combination_of_verdicts` in `tests/leakage.rs` measures
+  two faults in one run: every pair of single faults at two instructions of `fault::eq_slices` and
+  `Verdict::and` with `SIDE_CHANNEL_TOOLKIT_PAIRS=all`, in as many threads as
+  `SIDE_CHANNEL_TOOLKIT_THREADS` says, and a sample of 2,000 pairs a case in CI, and prints up to 40
+  of the pairs that pass for each pair of models. It asserts nothing: the countermeasures are made
+  for one fault in a run.
+- `scripts/asmcheck-library.sh` builds the probes of `examples/asmcheck_probes.rs` into a library of
+  32-bit Arm or RISC-V 64 Linux and checks it with both back ends, in CI's cross job. CI checks the
+  probes on Windows, as COFF objects of Windows and of RISC-V 64 with the vector extension, and with
+  `--cfg side_channel_toolkit_asmcheck`.
+
+### Changed
+
+- `eq_slices` compares in three loops, each with copies of its own of both pointers and both
+  lengths, and its code is made of six parts, and `Verdict::and` compares each code three times,
+  from its register and from two copies, each time with a salt of its own, in the assembly of every
+  architecture and in the compiled code. With two checks, one fault in each made unequal strings
+  pass under about one pair in 10,000 of every pair of faults at two instructions in the simulation,
+  and the combination under one in 4,000 to 8,000. With the third check and the six changes below,
+  21 of 362,784,995 pairs make the comparison pass on the Cortex-M0, 5 on the M3, M4 and M33 and 10
+  of 751,960,956 on RV32, and 38 and 18 of 17,675,253 the combination on every Cortex-M
+  (docs/testing.md). What is left on the Cortex-M sends the return back into the caller, makes a
+  load of the first loop a store over a string, saves one word more in a push of the prologue and
+  loads it into the code with the pop of the epilogue, or makes the code zero and the last XOR take
+  a register that holds a pass code. The parts and what a failure changes in them are new constants,
+  every set of failed checks 14 bits or more from the pass code: the codes of failures differ from
+  those of 0.2.5, and the pass code is the same. The comparison takes about half as long again. On
+  32-bit Arm and RISC-V the combination makes each mask in the register of its difference, and on
+  32-bit Arm clears r1 once the comparison of the second code from it is made: a skip left the
+  difference of a failed code with the pass code in a part, which cancelled the failures of the
+  first verdict, since the combination's parts are those of the comparison (165 of 18,184,148 pairs
+  on the Cortex-M0 before). On RV32 and RISC-V 64 it keeps the word at 12(sp) zero, which a flipped
+  bit 0 of an `xor` from an even register loads (`c.lwsp`): a first version put the third copy of
+  the second code there and passed under one fault (before release).
+- Six changes after the pairs of faults that still made the comparison or the combination pass with
+  the third check. The registers that hold a code or a copy of one are cleared once its comparison
+  is made, and the second and third checks of the comparison load their pointers and length into
+  registers other than those of the arguments, on RISC-V, AArch64, x86-64, PowerPC 64 and s390x:
+  32-bit x86 loads each argument for each check from the stack, and the Thumb-1 code of 32-bit Arm
+  has no registers to spare. The constants of the parts are immediates on RISC-V, and on 32-bit Arm
+  loads relative to the program counter from a pool of the function's own, where the words of the
+  failures lie 3 words apart, so that a flipped bit of the offset of a load takes no failure for
+  another. On 32-bit Arm the comparison and the combination are naked functions, with traps (`udf`)
+  around them. On RISC-V the comparison writes the parts of a failure into its frame before it
+  compares the lengths, and the end, where unequal lengths branch, XORs those words, and each XOR
+  into the code of the combination reads the code as its second source, so that a flipped bit 0
+  makes it a store into the frame (`c.swsp`), not a load (`c.lwsp`). The pairs that make the
+  comparison pass fell from 245 of 378,750,607 to 5 of 362,784,995 on the M3, M4 and M33 and from
+  144 of 680,764,189 to 10 of 751,960,956 on RV32, those of the combination from 200 and 124 of
+  18,830,845 to 38 and 18 of 17,675,253 on the M3, M4 and M33 and from 475 and 346 of 27,575,561 to
+  67 and 8 of 35,093,176 on RV32, and no pair of two skips makes the combination pass on Thumb-2,
+  where 39 and 6 of 36,045 did.
+- `eq_slices` is assembly on AArch64 (`src/fault/aarch64.rs`). The compiled comparison withstood the
+  campaigns, but only as one compiler made it. Its first version kept the parts of the code in a
+  table, and a flipped bit 28 made a load of one part a load of a pair that took another one, so
+  that the changes of two failures cancelled out (its campaign in a virtual machine, before
+  release): the parts are immediates.
+- On 32-bit Arm the comparison and the combination make the copies of their arguments by moves into
+  other registers and store those, so that a store that a fault turns into a load writes the copies
+  alone, and so does the comparison on AArch64, into registers whose numbers differ from those of
+  the arguments in two bits or more.
+- On s390x the release is a function of its own in assembly, none of whose instructions starts with
+  a byte one bit from the first byte of a vector instruction, and its clears are `xr` and `xgr`.
+- On RV32 and RISC-V 64 the comparison and the combination write zero to each word of their frames
+  before anything else there, and so does the comparison on s390x.
+- On x86-64 and 32-bit x86 the failure path of the comparison writes its result with `xor eax, eax`,
+  after zeroing the registers that hold what the caller left, rather than with `mov eax` and the
+  failure code.
+- `asmcheck` keeps the floating-point and vector registers of 32-bit Arm apart, by halves of 4
+  bytes, with the flags of the unit: up to 0.2.5 the unit was one register, and the first secret in
+  it made every value that went through it secret.
+- `asmcheck` ends a path at a call of a function that does not return, the panics, aborts and
+  failures of indexing, `unwrap`, `expect`, allocation and capacity of the standard library: the
+  `swap_slices` of `u128` on 32-bit Arm, whose callee's failure path the checker followed into the
+  code of the panic, passes now. Words of the stack that hold no address stay so after the stack
+  escapes to a callee.
+- `ct_leaky_mask_branch_on_share` in `examples/asmcheck_probes.rs` stores only for one value of the
+  share: the selection of one of two values that it made up to 0.2.5 became `moveq` and `movne` on
+  32-bit Arm, no branch to report. `ct_probe_declassified_branch` is a probe of the
+  declassification.
+- `object` is built with its PE and COFF readers.
+
+### Fixed
+
+- On the Cortex-M0, M3, M4 and M33, `eq_slices` passed under one flipped bit when the caller had
+  left the pass code in r5: the failure path for unequal lengths loaded the failure code by
+  `mov r0, r12`, one bit from `mov r0, sp`, and the load after it then read the word where the
+  prologue saved r5. It returns zero there now.
+- On RV32 and the Hazard3, `Verdict::and` passed under one flipped bit when an earlier call had left
+  the pass code on the stack below the stack pointer: the last instruction that writes the code,
+  `xor a0, a0, t0`, is one bit from `c.lwsp a0, 12(sp)`, a load of a word of its frame.
+- On 32-bit Arm Linux (A32), `eq_slices` passed under one flipped bit: bit 20 makes its first
+  instruction, `push {r0-r3}`, a `stmdb`, the `ldmdb` that loads all four arguments from below the
+  stack pointer, where two empty strings, or the pointers of another comparison, compare equal. And
+  whether `release` crashed, and what it wrote, depended on the secret under one flipped bit 26,
+  which makes an addition a load (`adds r0, r0, #1` into `ldr r0, [r0], r1`, and `adds r3, r1, r3`
+  into `ldr r3, [r1], #3`), so that a pointer or the end of the loop came from the secret. The
+  pointers step by a register now, and the end is `adds r3, r3, r1`, which a flipped bit 26 makes a
+  load from the length. And `Verdict::and` passed under a flipped bit 4 of the return address that
+  its prologue saved, which sent the caller back before its call, made again with the second code, a
+  pass, that r1 still held: it clears r1 now, as it did on the other architectures.
+- On x86-64 and 32-bit x86, `eq_slices` passed under one flipped bit when the caller had left the
+  pass code in ebx: the failure path's `mov eax`, with the failure code, was one bit from a `cmp`
+  after which the code's bytes decoded as `xchg eax, ebx`.
+- On s390x, whether `release` crashed depended on the secret under one flipped bit with the secret
+  in the vector registers: bit 6 makes `lhi %r8, 0` the vector gather `vgeg`, through a vector
+  register.
+
 ## [0.2.5] - 2026-12-18
 
 `fault`'s campaigns now test what a caller leaves in its registers: both the simulation and the
