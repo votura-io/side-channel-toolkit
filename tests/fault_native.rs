@@ -3110,8 +3110,11 @@ fn finished() {
         core::arch::asm!("int3", options(nomem, nostack));
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!("brk #0", options(nomem, nostack));
+        // `udf #16`, in A32 the instruction 0xe7f001f0 of `BREAKPOINT`. A build in Thumb mode
+        // (thumbv7neon), where `.inst` of a word does not assemble, makes it 0xde10, but runs no
+        // campaign: the campaign steps A32 code.
         #[cfg(target_arch = "arm")]
-        core::arch::asm!(".inst 0xe7f001f0", options(nomem, nostack));
+        core::arch::asm!("udf #16", options(nomem, nostack));
         #[cfg(target_arch = "riscv64")]
         core::arch::asm!("ebreak", options(nomem, nostack));
         #[cfg(target_arch = "powerpc64")]
