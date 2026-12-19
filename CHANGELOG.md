@@ -4,7 +4,7 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
-## [Unreleased]
+## [0.2.6] - 2026-12-20
 
 `asmcheck` reads the PE and COFF files of Windows, the vector extension of RISC-V, the calls of the
 C library through the procedure linkage table of 32-bit Arm and RISC-V, and the floating-point and
