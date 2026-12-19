@@ -3,42 +3,58 @@
 //! docs give the reasons: the compiled combination passed under single faults of the native
 //! campaign of `tests/fault_native.rs`, which runs on RISC-V 64 in a virtual machine.
 //!
-//! The blocks are those of RV32 with the pointers and lengths in eight bytes, stored and loaded
-//! with `sd` and `ld`, and the sign of a difference spread with a shift by 63. A code arrives as a
-//! 32-bit value whose upper half the block may not rely on, so each difference of a code with the
-//! pass code is shifted left by 32 before its test for zero, which leaves its lower half alone.
+//! The blocks are those of RV32, made from the same plan since 0.2.6, with the pointers and lengths
+//! in eight bytes, stored and loaded with `sd` and `ld`, and the sign of a difference spread with a
+//! shift by 63. A code arrives as a 32-bit value whose upper half the block may not rely on, so
+//! each difference of a code with the pass code is shifted left by 32 before its test for zero,
+//! which leaves its lower half alone.
 
-/// The parts of the code and the code of a failure, at the places of the table of RV32.
-static CONSTANTS: [u32; 9] = [
-    super::FAILED[0],
-    super::PASSED[0],
-    super::PASSED[2],
-    super::FAILED[2],
-    super::PASSED[1],
-    super::FAILED[1],
-    super::FAILED[3],
-    super::PASSED[3],
-    !super::Verdict::PASS,
-];
-
-/// The code of the comparison of `a` and `b`, as on RV32.
+/// The code of the comparison of `a` and `b` (module docs).
 #[inline(always)]
 pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
     let code: u64;
     // SAFETY: the loads read `a` and `b` below their lengths, which are equal when the loops run,
-    // the constants, and the block's own 48 bytes of stack, which it frees again. The registers
-    // that it writes are outputs or clobbers.
+    // and the block's own 96 bytes of stack, which it frees again. The registers that it writes
+    // are outputs or clobbers.
     unsafe {
         core::arch::asm!(
-            // The copies of the second check, stored first: a, the length of a, b, the length
-            // of b.
-            "addi sp, sp, -48",
+            "addi sp, sp, -96",
+            // Every word of the frame zero first, from the lowest up, as before.
+            "sd zero, 0(sp)",
+            "sd zero, 8(sp)",
+            "sd zero, 16(sp)",
+            "sd zero, 24(sp)",
+            "sd zero, 32(sp)",
+            "sd zero, 40(sp)",
+            "sd zero, 48(sp)",
+            "sd zero, 56(sp)",
+            "sd zero, 64(sp)",
+            "sd zero, 72(sp)",
+            "sd zero, 80(sp)",
+            "sd zero, 88(sp)",
             "sd a0, 0(sp)",
             "sd a1, 8(sp)",
             "sd a2, 16(sp)",
             "sd a3, 24(sp)",
-            // Unequal lengths fail at once.
-            "bne a1, a3, 8f",
+            "sd a0, 32(sp)",
+            "sd a1, 40(sp)",
+            "sd a2, 48(sp)",
+            "sd a3, 56(sp)",
+            // The parts as their checks fail them, before the test of the lengths (module docs).
+            "li t0, {x0}",
+            "sw t0, 64(sp)",
+            "li t0, {x2}",
+            "sw t0, 68(sp)",
+            "li t0, {x1}",
+            "sw t0, 72(sp)",
+            "li t0, {x3}",
+            "sw t0, 76(sp)",
+            "li t0, {x4}",
+            "sw t0, 80(sp)",
+            "li t0, {x5}",
+            "sw t0, 84(sp)",
+            // Unequal lengths: straight to the making of the code, from the failed parts.
+            "bne a1, a3, 7f",
             // The first check: a and b in a0 and a2, the length of a in a1, the OR of the
             // differences in t0, the index and count in t1, all ones in t2, which each register
             // that a byte is loaded into holds just before.
@@ -62,75 +78,141 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "neg t3, t0",
             "or t3, t3, t0",
             "srai t3, t3, 63",
-            "lw t4, 0(a4)",
+            "li t4, {f0}",
             "and t4, t4, t3",
-            "lw t5, 4(a4)",
+            "li t5, {p0}",
             "xor t4, t4, t5",
             // Part 2: the pass part, changed if the count is not the length of b.
             "xor t3, t1, a3",
             "neg t5, t3",
             "or t5, t5, t3",
             "srai t5, t5, 63",
-            "lw t3, 12(a4)",
+            "li t3, {f2}",
             "and t3, t3, t5",
-            "lw t5, 8(a4)",
+            "li t5, {p2}",
             "xor t3, t3, t5",
-            // Both wait in memory while the second check runs.
-            "sw t4, 32(sp)",
-            "sw t3, 36(sp)",
-            // The second check, from the copies: over the length of b, b loaded first, the count
-            // against the length of a.
-            "ld a2, 16(sp)",
-            "ld a0, 0(sp)",
-            "ld a1, 24(sp)",
+            // Both wait in memory while the other checks run.
+            "sw t4, 64(sp)",
+            "sw t3, 68(sp)",
+            // The second check, from its copies, in a5 to a7, so that the registers of the
+            // arguments keep them to the end (module docs): over the length of b, b loaded first,
+            // the count against the length of a.
+            "ld a7, 16(sp)",
+            "ld a5, 0(sp)",
+            "ld a6, 24(sp)",
             "li t0, 0",
             "li t1, 0",
             "j 4f",
             "3:",
-            "add t5, a2, t1",
+            "add t5, a7, t1",
             "mv t3, t2",
             "lbu t3, 0(t5)",
-            "add t6, a0, t1",
+            "add t6, a5, t1",
             "mv t4, t2",
             "lbu t4, 0(t6)",
             "xor t3, t3, t4",
             "or t0, t0, t3",
             "addi t1, t1, 1",
             "4:",
-            "bltu t1, a1, 3b",
+            "bltu t1, a6, 3b",
             // Part 1 from the differences, part 3 from the count.
             "neg t3, t0",
             "or t3, t3, t0",
             "srai t3, t3, 63",
-            "lw t4, 20(a4)",
+            "li t4, {f1}",
             "and t4, t4, t3",
-            "lw t5, 16(a4)",
+            "li t5, {p1}",
             "xor t4, t4, t5",
             "ld t3, 8(sp)",
             "xor t3, t3, t1",
             "neg t5, t3",
             "or t5, t5, t3",
             "srai t5, t5, 63",
-            "lw t3, 24(a4)",
+            "li t3, {f3}",
             "and t3, t3, t5",
-            "lw t5, 28(a4)",
+            "li t5, {p3}",
             "xor t3, t3, t5",
-            // The code: the four parts, into a0.
-            "lw a0, 32(sp)",
+            // Both wait in memory too.
+            "sw t4, 72(sp)",
+            "sw t3, 76(sp)",
+            // The third check, from its copies, in a5 to a7 too: over the length of a, a loaded
+            // first, the count against the length of b.
+            "ld a5, 32(sp)",
+            "ld a7, 48(sp)",
+            "ld a6, 40(sp)",
+            "li t0, 0",
+            "li t1, 0",
+            "j 6f",
+            "5:",
+            "add t5, a5, t1",
+            "mv t3, t2",
+            "lbu t3, 0(t5)",
+            "add t6, a7, t1",
+            "mv t4, t2",
+            "lbu t4, 0(t6)",
+            "xor t3, t3, t4",
+            "or t0, t0, t3",
+            "addi t1, t1, 1",
+            "6:",
+            "bltu t1, a6, 5b",
+            // Part 4 from the differences, part 5 from the count.
+            "neg t3, t0",
+            "or t3, t3, t0",
+            "srai t3, t3, 63",
+            "li t4, {f4}",
+            "and t4, t4, t3",
+            "li t5, {p4}",
+            "xor t4, t4, t5",
+            "ld t3, 56(sp)",
+            "xor t3, t3, t1",
+            "neg t5, t3",
+            "or t5, t5, t3",
+            "srai t5, t5, 63",
+            "li t3, {f5}",
+            "and t3, t3, t5",
+            "li t5, {p5}",
+            "xor t3, t3, t5",
+            "sw t4, 80(sp)",
+            "sw t3, 84(sp)",
+            // The code: the six parts, from the frame alone, into a0.
+            "7:",
+            "lw a0, 64(sp)",
+            "lw t4, 68(sp)",
             "xor a0, a0, t4",
-            "lw t4, 36(sp)",
+            "lw t4, 72(sp)",
             "xor a0, a0, t4",
-            "xor a0, a0, t3",
-            "j 9f",
-            "8:",
-            "lw a0, 32(a4)",
-            "9:",
-            "addi sp, sp, 48",
+            "lw t4, 76(sp)",
+            "xor a0, a0, t4",
+            "lw t4, 80(sp)",
+            "xor a0, a0, t4",
+            "lw t4, 84(sp)",
+            "xor a0, a0, t4",
+            "addi sp, sp, 96",
+            f0 = const super::FAILED[0] as i32,
+            p0 = const super::PASSED[0] as i32,
+            x0 = const (super::PASSED[0] ^ super::FAILED[0]) as i32,
+            f1 = const super::FAILED[1] as i32,
+            p1 = const super::PASSED[1] as i32,
+            x1 = const (super::PASSED[1] ^ super::FAILED[1]) as i32,
+            f2 = const super::FAILED[2] as i32,
+            p2 = const super::PASSED[2] as i32,
+            x2 = const (super::PASSED[2] ^ super::FAILED[2]) as i32,
+            f3 = const super::FAILED[3] as i32,
+            p3 = const super::PASSED[3] as i32,
+            x3 = const (super::PASSED[3] ^ super::FAILED[3]) as i32,
+            f4 = const super::FAILED[4] as i32,
+            p4 = const super::PASSED[4] as i32,
+            x4 = const (super::PASSED[4] ^ super::FAILED[4]) as i32,
+            f5 = const super::FAILED[5] as i32,
+            p5 = const super::PASSED[5] as i32,
+            x5 = const (super::PASSED[5] ^ super::FAILED[5]) as i32,
             inout("a0") a.as_ptr() => code,
             inout("a1") a.len() => _,
             inout("a2") b.as_ptr() => _,
             inout("a3") b.len() => _,
-            in("a4") CONSTANTS.as_ptr(),
+            out("a5") _,
+            out("a6") _,
+            out("a7") _,
             out("t0") _,
             out("t1") _,
             out("t2") _,
@@ -144,122 +226,177 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
     code as u32
 }
 
-/// The constants of [`and`], as on RV32.
-static AND_CONSTANTS: [u32; 12] = [
-    SALTS[0],
-    super::Verdict::PASS ^ SALTS[0],
-    SALTS[1],
-    super::Verdict::PASS ^ SALTS[1],
-    super::FAILED[0],
-    super::PASSED[0],
-    super::PASSED[2],
-    super::FAILED[2],
-    super::PASSED[1],
-    super::FAILED[1],
-    super::FAILED[3],
-    super::PASSED[3],
-];
-
 /// The salts of the comparisons of [`and`], each with the code of each verdict once.
-const SALTS: [u32; 2] = [0x5f37_59df, 0x6b2c_e14d];
+const SALTS: [u32; 3] = [0x5f37_59df, 0x6b2c_e14d, 0x2d93_b6e5];
 
 /// The code of [`Verdict::and`](super::Verdict::and) of the codes `a` and `b`, which arrive in a0
-/// and a1, as on RV32: `a` copied twice first, a failure in a0, the comparisons from a register
-/// and from a copy in memory, each difference shifted left by 32 before its test.
+/// and a1, as on RV32: `a` copied three times first, a failure in a0, the comparisons from a
+/// register and from two copies in memory, each difference shifted left by 32 before its test.
 #[inline(always)]
 pub(super) fn and(a: u32, b: u32) -> u32 {
     let code: u32;
-    // SAFETY: the block loads only the constants and its own copies on the stack, and takes 16
-    // bytes of stack of its own, which it frees again. The registers that it writes are outputs or
-    // clobbers.
+    // SAFETY: the block takes 144 bytes of stack of its own, which it frees again. The registers
+    // that it writes are outputs or clobbers.
     unsafe {
         core::arch::asm!(
-            // The copies of a, each register zero first: both comparisons of a read copies, and
-            // with a skip of both moves they read what the caller left there, which passed with
+            // The copies of a, each register zero first: the comparisons of a read copies, and
+            // with a skip of the moves they read what the caller left there, which passed with
             // the pass code of another verdict.
             "li t2, 0",
             "li t3, 0",
+            "li t4, 0",
             "mv t2, a0",
             "mv t3, a0",
+            "mv t4, a0",
             "li a0, 0",
-            // The copies: 0(sp) a and 4(sp) b, each place holding zero first.
-            "addi sp, sp, -16",
+            // A frame of 144 bytes: the copies of the second comparisons, 0(sp) a and 4(sp) b, and
+            // of the third, 8(sp) a and 16(sp) b, each place holding zero first, and 12(sp) zero,
+            // which a flipped bit 0 of an `xor` whose first source is an even register loads as
+            // `c.lwsp`. Where it is an odd one, as in each `xor` below, the bit makes `c.swsp a2`,
+            // a store into the frame, at 136(sp) for the code in a0 and 68(sp) for t0, words that
+            // nothing reads: with the code as the first source, it loaded 12(sp) into a0, which
+            // with a skip of the store that zeroes 12(sp), a second fault, was what lay there
+            // before, a pass with the pass code left below the stack pointer (0.2.6, the pairs of
+            // `tests/leakage.rs`).
+            "addi sp, sp, -144",
             "sw zero, 0(sp)",
             "sw t3, 0(sp)",
             "sw zero, 4(sp)",
             "sw a1, 4(sp)",
+            "sw zero, 8(sp)",
+            "sw t4, 8(sp)",
+            "sw zero, 12(sp)",
+            "sw zero, 16(sp)",
+            "sw a1, 16(sp)",
+            "sw zero, 20(sp)",
+            "sw zero, 24(sp)",
+            "sw zero, 28(sp)",
+            // Each register of a code zero once its comparison is made, or once it is stored, so
+            // that no instruction that a fault turns into one that reads it adds that code to a
+            // code that another fault zeroed (0.2.6).
+            "li t3, 0",
+            "li t4, 0",
             // Part 0: a, from t2, with the first salt, into a0.
-            "lw t0, 0(a2)",
+            "li t0, {s0}",
             "xor t0, t0, t2",
-            "lw t1, 4(a2)",
+            "li t1, {q0}",
             "xor t0, t0, t1",
             "slli t0, t0, 32",
             "neg t1, t0",
-            "or t1, t1, t0",
-            "srai t1, t1, 63",
-            "lw t0, 16(a2)",
+            "or t0, t0, t1",
+            "srai t0, t0, 63",
+            "li t1, {f0}",
             "and t0, t0, t1",
-            "lw t1, 20(a2)",
+            "li t1, {p0}",
             "xor a0, t0, t1",
+            "li t2, 0",
             // Part 2: b, from its register, with the second salt.
-            "lw t0, 8(a2)",
+            "li t0, {s1}",
             "xor t0, t0, a1",
-            "lw t1, 12(a2)",
+            "li t1, {q1}",
             "xor t0, t0, t1",
             "slli t0, t0, 32",
             "neg t1, t0",
-            "or t1, t1, t0",
-            "srai t1, t1, 63",
-            "lw t0, 28(a2)",
+            "or t0, t0, t1",
+            "srai t0, t0, 63",
+            "li t1, {f2}",
             "and t0, t0, t1",
-            "lw t1, 24(a2)",
+            "li t1, {p2}",
             "xor t0, t0, t1",
-            "xor a0, a0, t0",
-            // Part 1: a, from its copy, with the second salt.
+            "xor a0, t0, a0",
+            "li a1, 0",
+            // Part 1: a, from the copy of the second comparisons, with the second salt.
             "lw t4, 0(sp)",
-            "lw t0, 8(a2)",
+            "li t0, {s1}",
             "xor t0, t0, t4",
-            "lw t1, 12(a2)",
+            "li t1, {q1}",
             "xor t0, t0, t1",
             "slli t0, t0, 32",
             "neg t1, t0",
-            "or t1, t1, t0",
-            "srai t1, t1, 63",
-            "lw t0, 36(a2)",
+            "or t0, t0, t1",
+            "srai t0, t0, 63",
+            "li t1, {f1}",
             "and t0, t0, t1",
-            "lw t1, 32(a2)",
+            "li t1, {p1}",
             "xor t0, t0, t1",
-            "xor a0, a0, t0",
-            // Part 3: b, from its copy, with the first salt.
+            "xor a0, t0, a0",
+            // Part 3: b, from the copy of the second comparisons, with the first salt.
             "lw t4, 4(sp)",
-            "lw t0, 0(a2)",
+            "li t0, {s0}",
             "xor t0, t0, t4",
-            "lw t1, 4(a2)",
+            "li t1, {q0}",
             "xor t0, t0, t1",
             "slli t0, t0, 32",
             "neg t1, t0",
-            "or t1, t1, t0",
-            "srai t1, t1, 63",
-            "lw t0, 40(a2)",
+            "or t0, t0, t1",
+            "srai t0, t0, 63",
+            "li t1, {f3}",
             "and t0, t0, t1",
-            "lw t1, 44(a2)",
+            "li t1, {p3}",
             "xor t0, t0, t1",
-            "xor a0, a0, t0",
+            "xor a0, t0, a0",
+            // Part 4: a, from the copy of the third comparisons, with the third salt.
+            "lw t4, 8(sp)",
+            "li t0, {s2}",
+            "xor t0, t0, t4",
+            "li t1, {q2}",
+            "xor t0, t0, t1",
+            "slli t0, t0, 32",
+            "neg t1, t0",
+            "or t0, t0, t1",
+            "srai t0, t0, 63",
+            "li t1, {f4}",
+            "and t0, t0, t1",
+            "li t1, {p4}",
+            "xor t0, t0, t1",
+            "xor a0, t0, a0",
+            // Part 5: b, from the copy of the third comparisons, with the third salt.
+            "lw t4, 16(sp)",
+            "li t0, {s2}",
+            "xor t0, t0, t4",
+            "li t1, {q2}",
+            "xor t0, t0, t1",
+            "slli t0, t0, 32",
+            "neg t1, t0",
+            "or t0, t0, t1",
+            "srai t0, t0, 63",
+            "li t1, {f5}",
+            "and t0, t0, t1",
+            "li t1, {p5}",
+            "xor t0, t0, t1",
+            "xor a0, t0, a0",
             // Neither code nor a copy left in a register.
             "li a1, 0",
             "li t2, 0",
             "li t3, 0",
             "li t4, 0",
-            "addi sp, sp, 16",
+            "addi sp, sp, 144",
+            s0 = const SALTS[0] as i32,
+            q0 = const (super::Verdict::PASS ^ SALTS[0]) as i32,
+            s1 = const SALTS[1] as i32,
+            q1 = const (super::Verdict::PASS ^ SALTS[1]) as i32,
+            s2 = const SALTS[2] as i32,
+            q2 = const (super::Verdict::PASS ^ SALTS[2]) as i32,
+            f0 = const super::FAILED[0] as i32,
+            p0 = const super::PASSED[0] as i32,
+            f1 = const super::FAILED[1] as i32,
+            p1 = const super::PASSED[1] as i32,
+            f2 = const super::FAILED[2] as i32,
+            p2 = const super::PASSED[2] as i32,
+            f3 = const super::FAILED[3] as i32,
+            p3 = const super::PASSED[3] as i32,
+            f4 = const super::FAILED[4] as i32,
+            p4 = const super::PASSED[4] as i32,
+            f5 = const super::FAILED[5] as i32,
+            p5 = const super::PASSED[5] as i32,
             inout("a0") a => code,
             inout("a1") b => _,
-            in("a2") AND_CONSTANTS.as_ptr(),
             out("t0") _,
             out("t1") _,
             out("t2") _,
             out("t3") _,
             out("t4") _,
-            options(readonly),
+            options(nomem),
         );
     }
     code

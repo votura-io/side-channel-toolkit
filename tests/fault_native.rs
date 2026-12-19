@@ -1,11 +1,13 @@
 //! Single faults in the countermeasures of `fault`, on the processor itself, on x86-64, AArch64 and
-//! x86 natively and on RISC-V 64, PowerPC 64 and s390x, and AArch64 too, in a virtual machine under
-//! QEMU (`scripts/fault-native-vm.sh`): the simulation of `leakage` covers 32-bit Arm and RV32
-//! only. All three are assembly on all six but the comparison on AArch64, which is compiled code.
-//! On x86 they, and the comparison on x86-64, are functions of their own in assembly, which the
-//! tests measure: the moves of the arguments onto the stack or into registers are the caller's, as
-//! they are on the others. Built with `RUSTFLAGS="--cfg side_channel_toolkit_portable"`, the tests
-//! measure the compiled versions of all three everywhere.
+//! x86 natively and on RISC-V 64, PowerPC 64, s390x and 32-bit Arm, and AArch64 too, in a virtual
+//! machine under QEMU (`scripts/fault-native-vm.sh`): the simulation of `leakage` covers the Thumb
+//! of the Cortex-M and RV32 only, and 32-bit Arm runs here as A32, the instruction set of its
+//! Linux, in a 32-bit process on AArch64. All three are assembly on all seven, the comparison on
+//! AArch64 since 0.2.6. On x86 they, and the comparison on x86-64, are functions of their own in
+//! assembly, which the tests measure: the moves of the arguments onto the stack or into registers
+//! are the caller's, as they are on the others. Built with
+//! `RUSTFLAGS="--cfg side_channel_toolkit_portable"`, the tests measure the compiled versions of
+//! all three everywhere.
 //!
 //! Each run forks a child that the test traces with `ptrace`. The child stops, then calls a
 //! countermeasure through a pointer, so that it runs the function as compiled, not inlined into the
@@ -61,6 +63,7 @@
         target_arch = "x86_64",
         target_arch = "aarch64",
         target_arch = "x86",
+        target_arch = "arm",
         target_arch = "riscv64",
         target_arch = "powerpc64",
         target_arch = "s390x"
@@ -121,8 +124,19 @@ static EQ: fn(&[u8], &[u8]) -> Verdict = fault::eq_slices;
 const NAMES: [&str; 3] = ["3x869eq_slices", "3x863and", "3x867release"];
 #[cfg(all(target_arch = "x86_64", not(side_channel_toolkit_portable)))]
 const NAMES: [&str; 3] = ["6x86_649eq_slices", "7Verdict3and", "5fault7release"];
+/// On 32-bit Arm all three are functions of their own in assembly since 0.2.6, and on s390x the
+/// release.
+#[cfg(all(target_arch = "arm", not(side_channel_toolkit_portable)))]
+const NAMES: [&str; 3] = ["3arm9eq_slices", "3arm3and", "3arm7release"];
+#[cfg(all(target_arch = "s390x", not(side_channel_toolkit_portable)))]
+const NAMES: [&str; 3] = ["5fault9eq_slices", "7Verdict3and", "5s390x7release"];
 #[cfg(not(all(
-    any(target_arch = "x86", target_arch = "x86_64"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "s390x"
+    ),
     not(side_channel_toolkit_portable)
 )))]
 const NAMES: [&str; 3] = ["5fault9eq_slices", "7Verdict3and", "5fault7release"];
@@ -184,6 +198,15 @@ struct Regs {
     pstate: u64,
 }
 
+/// r0 to r15, the CPSR and the r0 of a system call: the 32-bit view, which an AArch64 kernel gives
+/// a 32-bit process too.
+#[cfg(target_arch = "arm")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Regs {
+    r: [u32; 18],
+}
+
 /// The pc, then x1 to x31.
 #[cfg(target_arch = "riscv64")]
 #[repr(C)]
@@ -241,6 +264,7 @@ fn set_regs(pid: libc::pid_t, regs: &Regs) {
 
 #[cfg(any(
     target_arch = "aarch64",
+    target_arch = "arm",
     target_arch = "riscv64",
     target_arch = "powerpc64",
     target_arch = "s390x"
@@ -265,6 +289,7 @@ fn get_regs(pid: libc::pid_t) -> Regs {
 
 #[cfg(any(
     target_arch = "aarch64",
+    target_arch = "arm",
     target_arch = "riscv64",
     target_arch = "powerpc64",
     target_arch = "s390x"
@@ -340,6 +365,16 @@ fn pc(regs: &Regs) -> u64 {
     regs.pc
 }
 
+#[cfg(target_arch = "arm")]
+fn pc(regs: &Regs) -> u64 {
+    regs.r[15] as u64
+}
+
+#[cfg(target_arch = "arm")]
+fn set_pc(regs: &mut Regs, pc: u64) {
+    regs.r[15] = pc as u32;
+}
+
 #[cfg(target_arch = "aarch64")]
 fn set_pc(regs: &mut Regs, pc: u64) {
     regs.pc = pc;
@@ -350,6 +385,9 @@ fn set_pc(regs: &mut Regs, pc: u64) {
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 const FLAGS: [u32; 6] = [0, 2, 4, 6, 7, 11];
 #[cfg(target_arch = "aarch64")]
+const FLAGS: [u32; 4] = [31, 30, 29, 28];
+/// N, Z, C and V of the CPSR on 32-bit Arm.
+#[cfg(target_arch = "arm")]
 const FLAGS: [u32; 4] = [31, 30, 29, 28];
 /// RISC-V has no flags: its branches compare registers.
 #[cfg(target_arch = "riscv64")]
@@ -397,6 +435,11 @@ fn flip_flag(regs: &mut Regs, bit: u32) {
 #[cfg(target_arch = "aarch64")]
 fn flip_flag(regs: &mut Regs, bit: u32) {
     regs.pstate ^= 1 << bit;
+}
+
+#[cfg(target_arch = "arm")]
+fn flip_flag(regs: &mut Regs, bit: u32) {
+    regs.r[16] ^= 1 << bit;
 }
 
 /// The general-purpose registers that a fault on a result may change.
@@ -493,6 +536,17 @@ fn gprs(regs: &Regs) -> Vec<u64> {
 #[cfg(target_arch = "riscv64")]
 fn set_gpr(regs: &mut Regs, i: usize, value: u64) {
     regs.r[i + 1] = value;
+}
+
+/// r0 to r14: the pc is no result that a fault on one flips.
+#[cfg(target_arch = "arm")]
+fn gprs(regs: &Regs) -> Vec<u64> {
+    regs.r[..15].iter().map(|&r| r as u64).collect()
+}
+
+#[cfg(target_arch = "arm")]
+fn set_gpr(regs: &mut Regs, i: usize, value: u64) {
+    regs.r[i] = value as u32;
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1285,7 +1339,11 @@ fn accesses(at: u64, regs: &Regs) -> Vec<Access> {
     }
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "powerpc64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "powerpc64"
+))]
 fn word(address: u64) -> u32 {
     u32::from_le_bytes(code(address, 4).try_into().expect("4 bytes"))
 }
@@ -1293,6 +1351,7 @@ fn word(address: u64) -> u32 {
 /// The sign extension of the low `bits` bits of `value`.
 #[cfg(any(
     target_arch = "aarch64",
+    target_arch = "arm",
     target_arch = "riscv64",
     target_arch = "powerpc64"
 ))]
@@ -1589,10 +1648,354 @@ fn decode(address: u64) -> (usize, Option<u64>) {
     (4, target)
 }
 
+/// Where a load or a store of A32 finds its first address: the base register plus an offset, an
+/// immediate or a register shifted by a constant, or for a block of registers the base plus a
+/// constant that the mode gives.
+#[cfg(target_arch = "arm")]
+#[derive(Debug)]
+enum A32Offset {
+    Constant(i64),
+    Register {
+        rm: usize,
+        kind: u32,
+        amount: u32,
+        negative: bool,
+    },
+}
+
+/// A load or a store of A32, from the encodings of the Arm Architecture Reference Manual for
+/// ARMv7-A: `count` consecutive accesses of `size` bytes each from the base plus the offset, the
+/// registers that a load writes, and the base if it is written back.
+#[cfg(target_arch = "arm")]
+#[derive(Debug)]
+struct Form {
+    base: usize,
+    offset: A32Offset,
+    size: usize,
+    count: usize,
+    load: bool,
+    store: bool,
+    targets: Vec<usize>,
+    writeback: bool,
+}
+
+/// The load or store that `w` encodes, if it is one that accesses memory. Panics on the forms that
+/// it does not know (exclusives, the unconditional space, coprocessors other than the VFP), so that
+/// no campaign leaves an access out without saying so.
+#[cfg(target_arch = "arm")]
+fn form(w: u32) -> Option<Form> {
+    fn unknown(w: u32) -> ! {
+        panic!("an A32 load or store that the decoder does not know: {w:#010x}")
+    }
+    let bit = |n: u32| (w >> n) & 1 == 1;
+    let rn = ((w >> 16) & 15) as usize;
+    let rt = ((w >> 12) & 15) as usize;
+    // a register that a load writes: not the pc, whose change is a branch
+    let gpr = |r: usize| (r != 15).then_some(r);
+    let (p, u, wb, l) = (bit(24), bit(23), bit(21), bit(20));
+    if w >> 28 == 0b1111 {
+        return match (w >> 24) & 15 {
+            // the loads and stores of elements and structures of Advanced SIMD
+            0b0100 if !bit(20) => unknown(w),
+            // SRS, RFE, LDC2, STC2, MCRR2, MRRC2
+            0b1000 | 0b1001 | 0b1100 | 0b1101 => unknown(w),
+            // data processing of Advanced SIMD, hints, barriers, CPS, SETEND, BLX, CDP2, MCR2,
+            // MRC2: no access
+            _ => None,
+        };
+    }
+    match (w >> 25) & 7 {
+        // LDR, STR, LDRB, STRB with an immediate or a register, unprivileged or not
+        0b010 | 0b011 if (w >> 25) & 7 == 0b010 || !bit(4) => {
+            let offset = if (w >> 25) & 7 == 0b010 {
+                let imm = (w & 0xfff) as i64;
+                A32Offset::Constant(if u { imm } else { -imm })
+            } else {
+                A32Offset::Register {
+                    rm: (w & 15) as usize,
+                    kind: (w >> 5) & 3,
+                    amount: (w >> 7) & 31,
+                    negative: !u,
+                }
+            };
+            Some(Form {
+                base: rn,
+                offset: if p { offset } else { A32Offset::Constant(0) },
+                size: if bit(22) { 1 } else { 4 },
+                count: 1,
+                load: l,
+                store: !l,
+                targets: if l {
+                    gpr(rt).into_iter().collect()
+                } else {
+                    Vec::new()
+                },
+                writeback: !p || wb,
+            })
+        }
+        // the exclusives, SWP and the other synchronization primitives
+        0b000 if (w >> 24) & 15 == 0b0001 && (w >> 4) & 15 == 0b1001 => unknown(w),
+        // the extra loads and stores: LDRH, STRH, LDRSB, LDRSH, LDRD, STRD
+        0b000 if bit(7) && bit(4) && (w >> 5) & 3 != 0 => {
+            let op2 = (w >> 5) & 3;
+            let (size, count, load) = match (op2, l) {
+                (0b01, false) => (2, 1, false),
+                (0b01, true) => (2, 1, true),
+                (0b10, false) => (4, 2, true),
+                (0b10, true) => (1, 1, true),
+                (0b11, false) => (4, 2, false),
+                _ => (2, 1, true),
+            };
+            let offset = if bit(22) {
+                let imm = (((w >> 8) & 15) << 4 | (w & 15)) as i64;
+                A32Offset::Constant(if u { imm } else { -imm })
+            } else {
+                A32Offset::Register {
+                    rm: (w & 15) as usize,
+                    kind: 0,
+                    amount: 0,
+                    negative: !u,
+                }
+            };
+            let targets = match (load, count) {
+                (false, _) => Vec::new(),
+                (true, 2) => [rt, rt + 1].into_iter().filter_map(gpr).collect(),
+                _ => gpr(rt).into_iter().collect(),
+            };
+            Some(Form {
+                base: rn,
+                offset: if p { offset } else { A32Offset::Constant(0) },
+                size,
+                count,
+                load,
+                store: !load,
+                targets,
+                writeback: !p || wb,
+            })
+        }
+        // LDM, STM, PUSH, POP: the registers of the list at consecutive words, from the base
+        // up (IA), up past the base (IB), down to it (DA) or down below it (DB)
+        0b100 => {
+            let list = w & 0xffff;
+            let n = list.count_ones() as i64;
+            let start = match (p, u) {
+                (false, true) => 0,
+                (true, true) => 4,
+                (false, false) => 4 - 4 * n,
+                (true, false) => -4 * n,
+            };
+            let targets = if l {
+                (0..15).filter(|r| list >> r & 1 == 1).collect()
+            } else {
+                Vec::new()
+            };
+            Some(Form {
+                base: rn,
+                offset: A32Offset::Constant(start),
+                size: 4,
+                count: n as usize,
+                load: l,
+                store: !l,
+                targets,
+                writeback: wb,
+            })
+        }
+        // the loads and stores of the coprocessors: VLDR, VSTR, VLDM, VSTM, VPUSH, VPOP of the VFP,
+        // and MCRR, MRRC, which access no memory
+        0b110 => {
+            if !p && !u && !wb {
+                return None;
+            }
+            let coprocessor = (w >> 8) & 15;
+            if coprocessor & 0b1110 != 0b1010 {
+                unknown(w);
+            }
+            let words = (w & 0xff) as i64;
+            let double = coprocessor == 0b1011;
+            if p && !wb {
+                // VLDR, VSTR: one register at the base plus or minus four times the immediate
+                Some(Form {
+                    base: rn,
+                    offset: A32Offset::Constant(if u { 4 * words } else { -4 * words }),
+                    size: if double { 8 } else { 4 },
+                    count: 1,
+                    load: l,
+                    store: !l,
+                    targets: Vec::new(),
+                    writeback: false,
+                })
+            } else {
+                // VLDM, VSTM: `words` words up from the base, or down below it
+                Some(Form {
+                    base: rn,
+                    offset: A32Offset::Constant(if u { 0 } else { -4 * words }),
+                    size: 4,
+                    count: words as usize,
+                    load: l,
+                    store: !l,
+                    targets: Vec::new(),
+                    writeback: wb,
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The registers, by their places in `gprs`, that the A32 instruction at `address` writes, whether
+/// or not their values change: the destinations of loads, data processing, multiplications and
+/// moves from the VFP, a base written back, and the link register of a call. Others are found by
+/// what changes in a run.
+#[cfg(target_arch = "arm")]
+fn writes(address: u64) -> Vec<usize> {
+    let w = word(address);
+    if let Some(form) = form(w) {
+        let mut written = form.targets;
+        if form.writeback && form.base != 15 {
+            written.push(form.base);
+        }
+        return written;
+    }
+    let bit = |n: u32| (w >> n) & 1 == 1;
+    let rd = ((w >> 12) & 15) as usize;
+    let rn = ((w >> 16) & 15) as usize;
+    let some = |rs: &[usize]| rs.iter().copied().filter(|&r| r != 15).collect::<Vec<_>>();
+    if w >> 28 == 0b1111 {
+        // BLX with an immediate writes lr, the rest of the unconditional space no register
+        return if (w >> 25) & 7 == 0b101 {
+            vec![14]
+        } else {
+            Vec::new()
+        };
+    }
+    let op1 = (w >> 20) & 0x1f;
+    match (w >> 25) & 7 {
+        0b000 | 0b001 => {
+            let immediate = bit(25);
+            if immediate && op1 & 0b11011 == 0b10000 {
+                // MOVW, MOVT
+                some(&[rd])
+            } else if immediate && op1 & 0b11011 == 0b10010 {
+                // MSR with an immediate, hints
+                Vec::new()
+            } else if !immediate && op1 & 0b11001 == 0b10000 && !bit(7) {
+                // the miscellaneous instructions
+                match (w >> 4) & 7 {
+                    // MRS
+                    0b000 if !bit(21) => some(&[rd]),
+                    // CLZ
+                    0b001 if (w >> 21) & 3 == 3 => some(&[rd]),
+                    // BLX with a register
+                    0b011 if (w >> 21) & 3 == 1 => vec![14],
+                    // QADD, QSUB, QDADD, QDSUB
+                    0b101 => some(&[rd]),
+                    _ => Vec::new(),
+                }
+            } else if !immediate && op1 & 0b11001 == 0b10000 && bit(7) && !bit(4) {
+                // the multiplications of halfwords: SMLAL<x><y> writes two registers
+                if (w >> 21) & 3 == 0b10 {
+                    some(&[rn, rd])
+                } else {
+                    some(&[rn])
+                }
+            } else if !immediate && (w >> 24) & 15 == 0 && (w >> 4) & 15 == 0b1001 {
+                // MUL, MLA, MLS to the register at 16, UMAAL and the long ones to two
+                match (w >> 21) & 7 {
+                    0b000 | 0b001 | 0b011 => some(&[rn]),
+                    _ => some(&[rn, rd]),
+                }
+            } else if (w >> 21) & 15 >= 0b1000 && (w >> 21) & 15 <= 0b1011 {
+                // TST, TEQ, CMP, CMN: the flags alone
+                Vec::new()
+            } else {
+                some(&[rd])
+            }
+        }
+        // the media instructions: the signed multiplications, the divisions and USAD8 write the
+        // register at 16, UDF none, the others the register at 12
+        0b011 => match op1 {
+            0b11111 if (w >> 5) & 7 == 0b111 => Vec::new(),
+            0b10100 => some(&[rn, rd]),
+            _ if op1 & 0b11000 == 0b10000 || op1 == 0b11000 => some(&[rn]),
+            _ => some(&[rd]),
+        },
+        // BL
+        0b101 if bit(24) => vec![14],
+        // VMOV and VMRS to core registers, VMOV of a double to two
+        0b111 if !bit(24) && bit(20) && bit(4) => some(&[rd]),
+        0b110 if (w >> 21) & 15 == 0b0010 && bit(20) => some(&[rd, rn]),
+        _ => Vec::new(),
+    }
+}
+
+/// The value of an A32 register for an address: the pc reads as the instruction's address plus 8.
+#[cfg(target_arch = "arm")]
+fn a32_register(regs: &Regs, at: u64, r: usize) -> u32 {
+    if r == 15 { at as u32 + 8 } else { regs.r[r] }
+}
+
+/// The memory that the A32 instruction at `at` reads or writes when it runs with `regs`.
+#[cfg(target_arch = "arm")]
+fn accesses(at: u64, regs: &Regs) -> Vec<Access> {
+    let Some(form) = form(word(at)) else {
+        return Vec::new();
+    };
+    let base = a32_register(regs, at, form.base);
+    let offset = match form.offset {
+        A32Offset::Constant(offset) => offset as u32,
+        A32Offset::Register {
+            rm,
+            kind,
+            amount,
+            negative,
+        } => {
+            let x = a32_register(regs, at, rm);
+            let carry = regs.r[16] >> 29 & 1;
+            let shifted = match (kind, amount) {
+                (0, n) => x << n,
+                (1, 0) => 0,
+                (1, n) => x >> n,
+                (2, 0) => ((x as i32) >> 31) as u32,
+                (2, n) => ((x as i32) >> n) as u32,
+                (_, 0) => carry << 31 | x >> 1,
+                (_, n) => x.rotate_right(n),
+            };
+            if negative {
+                shifted.wrapping_neg()
+            } else {
+                shifted
+            }
+        }
+    };
+    let address = base.wrapping_add(offset) as u64;
+    (0..form.count)
+        .map(|i| Access {
+            address: address + (i * form.size) as u64,
+            size: form.size,
+            load: form.load,
+            store: form.store,
+        })
+        .collect()
+}
+
+/// An A32 instruction is 4 bytes, and the target of a conditional B or BL is the instruction's
+/// address plus 8 plus four times the offset.
+#[cfg(target_arch = "arm")]
+fn decode(address: u64) -> (usize, Option<u64>) {
+    let w = word(address);
+    let target = (w >> 28 < 0b1110 && (w >> 25) & 7 == 0b101)
+        .then(|| (address as i64 + 8 + 4 * sign(w & 0xff_ffff, 24)) as u64);
+    (4, target)
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 const BREAKPOINT: &[u8] = &[0xcc];
 #[cfg(target_arch = "aarch64")]
 const BREAKPOINT: &[u8] = &[0x00, 0x00, 0x20, 0xd4];
+/// The undefined A32 instruction 0xe7f001f0, which Linux on 32-bit Arm and on AArch64 both report
+/// to the tracer as a breakpoint.
+#[cfg(target_arch = "arm")]
+const BREAKPOINT: &[u8] = &[0xf0, 0x01, 0xf0, 0xe7];
 /// `c.ebreak`, which fits the place of a compressed instruction too.
 #[cfg(target_arch = "riscv64")]
 const BREAKPOINT: &[u8] = &[0x02, 0x90];
@@ -1768,7 +2171,14 @@ fn stopped_by(status: libc::c_int, signal: libc::c_int) -> bool {
 #[cfg(not(target_arch = "riscv64"))]
 fn single_step(pid: libc::pid_t) -> libc::c_int {
     // SAFETY: steps the traced child.
-    unsafe { libc::ptrace(libc::PTRACE_SINGLESTEP, pid, 0usize, 0usize) };
+    let r = unsafe { libc::ptrace(libc::PTRACE_SINGLESTEP, pid, 0usize, 0usize) };
+    // A kernel for 32-bit Arm has no PTRACE_SINGLESTEP: the test runs there as a 32-bit process on
+    // an AArch64 kernel, whose ptrace steps it.
+    assert!(
+        r == 0 || cfg!(not(target_arch = "arm")),
+        "PTRACE_SINGLESTEP: {}: run the test on an AArch64 kernel",
+        std::io::Error::last_os_error()
+    );
     wait(pid)
 }
 
@@ -1914,6 +2324,29 @@ fn return_address(_pid: libc::pid_t, regs: &Regs) -> u64 {
 #[cfg(target_arch = "aarch64")]
 fn return_address(_pid: libc::pid_t, regs: &Regs) -> u64 {
     regs.x[30]
+}
+
+#[cfg(target_arch = "arm")]
+fn return_address(_pid: libc::pid_t, regs: &Regs) -> u64 {
+    regs.r[14] as u64
+}
+
+/// The stack pointer at the function's first instruction.
+fn stack_pointer(regs: &Regs) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    return regs.rsp;
+    #[cfg(target_arch = "x86")]
+    return regs.esp as u32 as u64;
+    #[cfg(target_arch = "aarch64")]
+    return regs.sp;
+    #[cfg(target_arch = "arm")]
+    return regs.r[13] as u64;
+    #[cfg(target_arch = "riscv64")]
+    return regs.r[2];
+    #[cfg(target_arch = "powerpc64")]
+    return regs.gpr[1];
+    #[cfg(target_arch = "s390x")]
+    return regs.gprs[15];
 }
 
 /// Calls `victim` with the registers that a call preserves set to zero. The child inherits them
@@ -2132,6 +2565,29 @@ unsafe fn call_clean(victim: fn()) {
     }
 }
 
+/// As on x86-64, with r4 to r11.
+#[cfg(target_arch = "arm")]
+unsafe fn call_clean(victim: fn()) {
+    // SAFETY: as on x86-64, with eight pushes, which keep sp aligned to 8 bytes.
+    unsafe {
+        core::arch::asm!(
+            "push {{r4, r5, r6, r7, r8, r9, r10, r11}}",
+            "mov r4, #0",
+            "mov r5, #0",
+            "mov r6, #0",
+            "mov r7, #0",
+            "mov r8, #0",
+            "mov r9, #0",
+            "mov r10, #0",
+            "mov r11, #0",
+            "blx r12",
+            "pop {{r4, r5, r6, r7, r8, r9, r10, r11}}",
+            inout("r12") victim as usize => _,
+            clobber_abi("C"),
+        );
+    }
+}
+
 /// As on x86-64, with x19 to x29.
 #[cfg(target_arch = "aarch64")]
 unsafe fn call_clean(victim: fn()) {
@@ -2181,23 +2637,38 @@ unsafe fn call_clean(victim: fn()) {
 struct Poison {
     /// The arguments in registers, which keep their values.
     args: usize,
-    values: [u64; 4],
+    values: [u64; 5],
     rotation: usize,
     /// Bytes for every floating-point and vector register, the secret of the run for the release:
     /// a caller that copied the secret with vector instructions leaves it there, and a flipped bit
     /// that turns the store of a byte into a store of a vector register, as bit 26 of `strb` on
     /// AArch64 does, writes it out.
     vectors: Option<[u8; 16]>,
+    /// The bytes of each value in the stack below the function's frame (`STACK_POISON`): the
+    /// width of a pointer for pointers and lengths, 4 for a code.
+    unit: usize,
 }
 
+/// How many bytes below the stack pointer at the first instruction of a countermeasure hold the
+/// poison values, in turn: what the caller's earlier calls could leave on the stack, such as the
+/// copies of the pointers and lengths of another comparison or the pass code of another verdict.
+/// A store of a copy of an argument that a flipped bit turns into a load replaces the argument with
+/// what lies there, and the copy keeps it: every check then uses it. Up to 0.2.5 that memory held
+/// what the test's own code had left, mostly zeros, and on 32-bit Arm, where the flipped bit turns
+/// the `push {r0-r3}` of the comparison into a load of all four arguments from below the stack
+/// pointer, those zeros were two empty strings, which passed.
+const STACK_POISON: u64 = 512;
+
 impl Poison {
-    /// The pass code in every register, for the combination and the release.
+    /// The pass code in every register and every word below the stack pointer, for the
+    /// combination and the release.
     fn pass(args: usize) -> Self {
         Self {
             args,
-            values: [u64::from(Verdict::PASS); 4],
+            values: [u64::from(Verdict::PASS); 5],
             rotation: 0,
             vectors: None,
+            unit: 4,
         }
     }
 
@@ -2228,6 +2699,12 @@ fn poisonable(args: usize) -> Vec<usize> {
     (args..30).filter(|&i| i != 18).collect()
 }
 
+/// r0 to r12 but the arguments, of which r0 to r3 hold four at most: not sp, lr or the pc.
+#[cfg(target_arch = "arm")]
+fn poisonable(args: usize) -> Vec<usize> {
+    (args.min(4)..13).collect()
+}
+
 /// x5 to x31 but the arguments from a0: not ra, sp, gp or tp.
 #[cfg(target_arch = "riscv64")]
 fn poisonable(args: usize) -> Vec<usize> {
@@ -2247,8 +2724,24 @@ fn poisonable(args: usize) -> Vec<usize> {
     [0, 1].into_iter().chain(2 + args..14).collect()
 }
 
+/// The arguments of the release in registers: on 32-bit Arm r0 to r3, the fifth on the stack, and
+/// on s390x the four of the function in assembly, r2 to r5.
+const RELEASE_ARGS: usize = if cfg!(any(
+    target_arch = "arm",
+    all(target_arch = "s390x", not(side_channel_toolkit_portable))
+)) {
+    4
+} else {
+    5
+};
+
 /// The register of the result, by its index in `gprs`, which keeps it at the return.
-#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "x86",
+    target_arch = "aarch64",
+    target_arch = "arm"
+))]
 const RESULT_REGISTER: usize = 0;
 #[cfg(target_arch = "riscv64")]
 const RESULT_REGISTER: usize = 9;
@@ -2259,7 +2752,7 @@ const RESULT_REGISTER: usize = 2;
 
 /// Gives back the registers that `poison` set, as they were at the first instruction, but the
 /// result.
-fn unpoison(pid: libc::pid_t, entry: &Regs, vectors: &Option<Vec<u8>>, poison: Poison) {
+fn unpoison(pid: libc::pid_t, entry: &Regs, vectors: &Option<Vec<Vec<u8>>>, poison: Poison) {
     let saved = gprs(entry);
     let mut regs = get_regs(pid);
     for i in poisonable(poison.args) {
@@ -2268,27 +2761,49 @@ fn unpoison(pid: libc::pid_t, entry: &Regs, vectors: &Option<Vec<u8>>, poison: P
         }
     }
     set_regs(pid, &regs);
-    if let Some(bytes) = vectors {
-        set_vectors(pid, bytes);
+    if let Some(notes) = vectors {
+        for (note, bytes) in VECTORS.iter().zip(notes) {
+            set_vectors(pid, note.0, bytes);
+        }
     }
 }
 
-/// The note of `PTRACE_GETREGSET` that holds the floating-point and vector registers, its size,
-/// and the bytes of it that hold their values: the x87 and XMM registers of the layout of FXSAVE on
-/// x86, the V registers on AArch64, and the F registers on RISC-V, PowerPC and s390x.
+/// The notes of `PTRACE_GETREGSET` that hold the floating-point and vector registers, each with
+/// its size and the bytes of it that hold their values: the x87 and XMM registers of the layout of
+/// FXSAVE on x86, the V registers on AArch64, the F registers on RISC-V, on PowerPC the F
+/// registers, the VMX registers and the halves of the VSX registers that neither holds, and on
+/// s390x the F registers and the rest of the 32 vector registers, the lower halves of the first 16,
+/// whose upper halves are the F registers, and the last 16. Up to 0.2.5 the campaigns set the F
+/// registers alone on PowerPC and s390x.
 #[cfg(target_arch = "x86_64")]
-const VECTORS: (u32, usize, Range<usize>) = (2, 512, 32..416);
+const VECTORS: &[(u32, usize, Range<usize>)] = &[(2, 512, 32..416)];
 #[cfg(target_arch = "x86")]
-const VECTORS: (u32, usize, Range<usize>) = (0x46e6_2b7f, 512, 32..288);
+const VECTORS: &[(u32, usize, Range<usize>)] = &[(0x46e6_2b7f, 512, 32..288)];
 #[cfg(target_arch = "aarch64")]
-const VECTORS: (u32, usize, Range<usize>) = (2, 528, 0..512);
-#[cfg(any(target_arch = "riscv64", target_arch = "powerpc64"))]
-const VECTORS: (u32, usize, Range<usize>) = (2, 264, 0..256);
+const VECTORS: &[(u32, usize, Range<usize>)] = &[(2, 528, 0..512)];
+/// NT_ARM_VFP: d0 to d31, then the FPSCR.
+#[cfg(target_arch = "arm")]
+const VECTORS: &[(u32, usize, Range<usize>)] = &[(0x400, 260, 0..256)];
+#[cfg(target_arch = "riscv64")]
+const VECTORS: &[(u32, usize, Range<usize>)] = &[(2, 264, 0..256)];
+#[cfg(target_arch = "powerpc64")]
+const VECTORS: &[(u32, usize, Range<usize>)] = &[
+    (2, 264, 0..256),
+    // NT_PPC_VMX: vr0 to vr31, then VSCR and VRSAVE.
+    (0x100, 544, 0..512),
+    // NT_PPC_VSX: the second doublewords of vs0 to vs31.
+    (0x102, 256, 0..256),
+];
 #[cfg(target_arch = "s390x")]
-const VECTORS: (u32, usize, Range<usize>) = (2, 136, 8..136);
+const VECTORS: &[(u32, usize, Range<usize>)] = &[
+    (2, 136, 8..136),
+    // NT_S390_VXRS_LOW: the lower halves of v0 to v15.
+    (0x309, 128, 0..128),
+    // NT_S390_VXRS_HIGH: v16 to v31.
+    (0x30a, 256, 0..256),
+];
 
-fn get_vectors(pid: libc::pid_t) -> Vec<u8> {
-    let (note, size, _) = VECTORS;
+fn get_vectors(pid: libc::pid_t, note: u32, size: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; size];
     // SAFETY: the call writes at most `size` bytes through the iovec.
     let done = unsafe {
@@ -2306,7 +2821,7 @@ fn get_vectors(pid: libc::pid_t) -> Vec<u8> {
     };
     let len = done.unwrap_or_else(|| {
         panic!(
-            "the floating-point registers: {}",
+            "the floating-point and vector registers of note {note:#x}: {}",
             std::io::Error::last_os_error()
         )
     });
@@ -2314,8 +2829,7 @@ fn get_vectors(pid: libc::pid_t) -> Vec<u8> {
     bytes
 }
 
-fn set_vectors(pid: libc::pid_t, bytes: &[u8]) {
-    let (note, _, _) = VECTORS;
+fn set_vectors(pid: libc::pid_t, note: u32, bytes: &[u8]) {
     // SAFETY: the call reads the bytes through the iovec.
     let r = unsafe {
         let mut iov = libc::iovec {
@@ -2332,7 +2846,7 @@ fn set_vectors(pid: libc::pid_t, bytes: &[u8]) {
     assert_eq!(
         r,
         0,
-        "the floating-point registers: {}",
+        "the floating-point and vector registers of note {note:#x}: {}",
         std::io::Error::last_os_error()
     );
 }
@@ -2416,15 +2930,35 @@ fn run(
         set_gpr(&mut regs, i, poison.value(n));
     }
     set_regs(pid, &regs);
+    // The stack below the frame: the values in turn, from the lowest address up, each in the byte
+    // order of the machine.
+    let below: Vec<u8> = (0..STACK_POISON as usize / poison.unit)
+        .flat_map(|k| match poison.unit {
+            4 => (poison.value(k) as u32).to_ne_bytes().to_vec(),
+            _ => poison.value(k).to_ne_bytes()[..poison.unit].to_vec(),
+        })
+        .collect();
+    write_bytes(pid, stack_pointer(&regs) - STACK_POISON, &below);
     let vectors = poison.vectors.map(|secret| {
-        let saved = get_vectors(pid);
-        let mut filled = saved.clone();
-        for (k, i) in VECTORS.2.enumerate() {
-            if i < filled.len() {
-                filled[i] = secret[k % secret.len()];
+        let mut saved = Vec::new();
+        for (note, size, values) in VECTORS {
+            let bytes = get_vectors(pid, *note, *size);
+            let mut filled = bytes.clone();
+            for (k, i) in values.clone().enumerate() {
+                if i < filled.len() {
+                    filled[i] = secret[k % secret.len()];
+                }
             }
+            set_vectors(pid, *note, &filled);
+            // what the registers hold now, read back, so that a note that the kernel takes only in
+            // part, or not at all, shows
+            let read = get_vectors(pid, *note, *size);
+            assert_eq!(
+                read, filled,
+                "the vector registers of note {note:#x} take the secret"
+            );
+            saved.push(bytes);
         }
-        set_vectors(pid, &filled);
         saved
     });
 
@@ -2576,6 +3110,8 @@ fn finished() {
         core::arch::asm!("int3", options(nomem, nostack));
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!("brk #0", options(nomem, nostack));
+        #[cfg(target_arch = "arm")]
+        core::arch::asm!(".inst 0xe7f001f0", options(nomem, nostack));
         #[cfg(target_arch = "riscv64")]
         core::arch::asm!("ebreak", options(nomem, nostack));
         #[cfg(target_arch = "powerpc64")]
@@ -2630,6 +3166,19 @@ fn apply(pid: libc::pid_t, fault: Fault, here: u64) -> Option<libc::c_int> {
             }
             Some(status)
         }
+        #[cfg(target_arch = "arm")]
+        Fault::Condition { .. } => {
+            // bit 28 of an A32 instruction inverts its condition, from EQ to NE and so on: the
+            // instruction then runs where it would not, and not where it would, a branch included
+            let original = read_bytes(pid, here, 4);
+            let mut flipped = original.clone();
+            flipped[3] ^= 0x10;
+            write_bytes(pid, here, &flipped);
+            let status = single_step(pid);
+            write_bytes(pid, here, &original);
+            Some(status)
+        }
+        #[cfg(not(target_arch = "arm"))]
         Fault::Condition { .. } => {
             let len = decode(here).0;
             let target = branch_target(here, &get_regs(pid));
@@ -2685,9 +3234,21 @@ struct Tally {
 }
 
 /// The target of a conditional branch at `address`, where it does not come from a register.
-#[cfg(not(any(target_arch = "powerpc64", target_arch = "s390x")))]
+#[cfg(not(any(target_arch = "powerpc64", target_arch = "s390x", target_arch = "arm")))]
 fn branch_target(address: u64, _: &Regs) -> Option<u64> {
     decode(address).1
+}
+
+/// On 32-bit Arm, where an instruction of any kind may have a condition: the target of a
+/// conditional branch, and for any other conditional instruction its own address, which marks it
+/// as one that a fault of the condition reaches (`apply`).
+#[cfg(target_arch = "arm")]
+fn branch_target(address: u64, _: &Regs) -> Option<u64> {
+    let w = word(address);
+    if w >> 28 >= 0b1110 {
+        return None;
+    }
+    decode(address).1.or(Some(address))
 }
 
 /// The instruction of the step of `fault` in the run without a fault, and how many times that run
@@ -3019,9 +3580,11 @@ fn no_single_fault_in_the_comparison_makes_it_pass() {
     let range = range_of(NAMES[0]);
     let mut bad = 0;
     let base = [7u8; 16];
-    // The registers that hold no argument hold the pointers and the lengths of both strings in
-    // turn, from another one in each case of 16 bytes, so that each register holds each over the
-    // four, and from each one for 16 bytes against their first 15, whose lengths differ.
+    // The registers that hold no argument, and the words below the stack pointer, hold the
+    // pointers and the lengths of both strings and the pass code in turn, from another one in each
+    // case of 16 bytes, and from each one for 16 bytes against their first 15, whose lengths
+    // differ: a fault that makes the comparison read its result from one finds the pass code of
+    // another verdict, as a caller may leave it (since 0.2.6).
     let poison = |a: &[u8], b: &[u8], rotation| {
         let strings = core::ptr::addr_of!(STRINGS) as u64;
         Poison {
@@ -3031,9 +3594,11 @@ fn no_single_fault_in_the_comparison_makes_it_pass() {
                 strings + B_AT as u64,
                 a.len() as u64,
                 b.len() as u64,
+                u64::from(Verdict::PASS),
             ],
             rotation,
             vectors: None,
+            unit: WORD as usize,
         }
     };
     let random: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(97).wrapping_add(13));
@@ -3063,7 +3628,7 @@ fn no_single_fault_in_the_comparison_makes_it_pass() {
         poison(&base[..3], &[7, 7, 8], 0),
     );
     set_strings(&base, &base[..15]);
-    for rotation in 0..4 {
+    for rotation in 0..5 {
         bad += code_campaign(
             &format!(
                 "fault::eq_slices, 16 bytes against their first 15, registers from {rotation}"
@@ -3124,7 +3689,7 @@ fn no_single_fault_in_a_release_lets_the_secret_out() {
     let mut out = Vec::new();
     let poison = |secret: [u8; 16]| Poison {
         vectors: Some(secret),
-        ..Poison::pass(5)
+        ..Poison::pass(RELEASE_ARGS)
     };
     let (outcome, steps) = run(
         victim_release,

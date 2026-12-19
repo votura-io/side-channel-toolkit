@@ -735,6 +735,25 @@ fn range_of(p: &Program, name: &str) -> std::ops::Range<u32> {
 }
 
 /// The arguments of a comparison of two strings of 16 bytes that differ at `position`.
+/// The symbol of the comparison: on Arm the function in assembly that `fault::eq_slices` calls
+/// since 0.2.6, with traps around its code.
+fn eq_symbol(p: &Program) -> &'static str {
+    if matches!(p.isa(), Isa::Rv32) {
+        "5fault9eq_slices"
+    } else {
+        "3arm9eq_slices"
+    }
+}
+
+/// The symbol of the combination, on Arm the function in assembly that `Verdict::and` calls.
+fn and_symbol(p: &Program) -> &'static str {
+    if matches!(p.isa(), Isa::Rv32) {
+        "7Verdict3and"
+    } else {
+        "3arm3and"
+    }
+}
+
 /// The symbol of the release: on Arm the function in assembly that `fault::release` calls, which
 /// takes its arguments where the calling convention puts them.
 fn release_symbol(p: &Program) -> &'static str {
@@ -792,7 +811,7 @@ fn no_single_fault_in_the_hardened_comparison_makes_it_pass() {
         )
         .unwrap();
     assert_eq!(equal.result, Verdict::PASS);
-    let inside = range_of(&p, "5fault9eq_slices");
+    let inside = range_of(&p, eq_symbol(&p));
     let mut random = generator(0x6571_5f73);
     let mut a = [0u8; 16];
     for byte in &mut a {
@@ -836,20 +855,28 @@ fn no_single_fault_in_the_hardened_comparison_makes_it_pass() {
             Arg::Word(15),
         ],
     ));
-    // The registers that hold no argument of the comparison hold the addresses and the lengths of
-    // both strings in turn, from another one in each case of 16 bytes, so that each register holds
-    // each over the four, and from each one for 16 bytes against their first 15, whose lengths
-    // differ: a fault that makes the comparison read one in place of an operand finds the other.
+    // The registers that hold no argument of the comparison, and the words below the stack
+    // pointer, hold the addresses and the lengths of both strings and the pass code in turn, from
+    // another one in each case of 16 bytes, and from each one for 16 bytes against their first 15,
+    // whose lengths differ: a fault that makes the comparison read one in place of an operand finds
+    // the other, and one that makes it read its result from there finds the pass code of another
+    // verdict, as a caller may leave it (since 0.2.6).
     for (index, (case, probe, args)) in cases.iter().enumerate() {
         let strings = placed(args);
-        let values = [strings[0].0, strings[1].0, strings[0].1, strings[1].1];
+        let values = [
+            strings[0].0,
+            strings[1].0,
+            strings[0].1,
+            strings[1].1,
+            Verdict::PASS,
+        ];
         let rotations = if strings[0].1 == strings[1].1 {
-            index % 4..index % 4 + 1
+            index % 5..index % 5 + 1
         } else {
-            0..4
+            0..5
         };
         for rotation in rotations {
-            let rotated: Vec<u32> = (0..4).map(|n| values[(n + rotation) % 4]).collect();
+            let rotated: Vec<u32> = (0..5).map(|n| values[(n + rotation) % 5]).collect();
             p.set_poison(inside.start, 4, &rotated);
             let case = if strings[0].1 == strings[1].1 {
                 case.clone()
@@ -943,7 +970,7 @@ fn the_countermeasures_take_the_same_steps_whatever_the_secrets() {
     let mut random = generator(0x7374_6570);
     let mut bytes = || -> Vec<u8> { (0..16).map(|_| random() as u8).collect() };
     let (x, y) = (bytes(), bytes());
-    let comparison = range_of(&p, "5fault9eq_slices");
+    let comparison = range_of(&p, eq_symbol(&p));
     let pairs = [
         (vec![3; 16], vec![3; 16]),
         (vec![0x5a; 16], {
@@ -971,7 +998,7 @@ fn the_countermeasures_take_the_same_steps_whatever_the_secrets() {
         "fault::eq_slices"
     );
 
-    let and = range_of(&p, "7Verdict3and");
+    let and = range_of(&p, and_symbol(&p));
     let traces: Vec<_> = [(true, true), (true, false), (false, true), (false, false)]
         .iter()
         .map(|&(first, second)| {
@@ -1030,7 +1057,7 @@ fn no_single_fault_in_the_combination_of_verdicts_makes_it_pass() {
         p.call("fault_and", &strings(true, true)).unwrap().result,
         Verdict::PASS
     );
-    let inside = range_of(&p, "7Verdict3and");
+    let inside = range_of(&p, and_symbol(&p));
     // The pass code in every register that holds no argument, as a caller that made another
     // verdict may leave it.
     p.set_poison(inside.start, 2, &[Verdict::PASS]);
@@ -1054,6 +1081,251 @@ fn no_single_fault_in_the_combination_of_verdicts_makes_it_pass() {
             &tallies,
         );
         assert_faults_harmless("Verdict::and", &tallies);
+    }
+}
+
+/// The step of the instruction that a fault hits, the first of a skip.
+fn step_of(fault: &Fault) -> usize {
+    match *fault {
+        Fault::Skip { step, .. }
+        | Fault::Flip { step, .. }
+        | Fault::Set { step, .. }
+        | Fault::Load { step, .. }
+        | Fault::Store { step, .. }
+        | Fault::Instruction { step, .. }
+        | Fault::Condition { step } => step,
+        _ => unreachable!("a model that no campaign makes"),
+    }
+}
+
+/// The outcomes of the pairs of faults of two models, the first fault of one and the second of the
+/// other.
+#[derive(Default, Debug)]
+struct PairTally {
+    pairs: u64,
+    bad: u64,
+    crashes: u64,
+    unsupported: u64,
+    /// Up to 40 of the bad pairs, with the addresses of their instructions in the run without a
+    /// fault.
+    examples: Vec<[(Fault, u32); 2]>,
+}
+
+type PairTallies = std::collections::BTreeMap<(&'static str, &'static str), PairTally>;
+
+/// Injects pairs of the faults of `singles` at two different steps, the earlier first, and judges
+/// each run with `bad`: every such pair with `SIDE_CHANNEL_TOOLKIT_PAIRS=all`, as many drawn at
+/// random with a number there, and 2,000 drawn at random without it, as CI runs it. In as many
+/// threads as `SIDE_CHANNEL_TOOLKIT_THREADS` says, or one on each processor.
+fn pair_campaign(
+    singles: &[(Fault, u32)],
+    bad: &(dyn Fn(&[Fault]) -> Result<bool, Error> + Sync),
+) -> PairTallies {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let threads = std::env::var("SIDE_CHANNEL_TOOLKIT_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+    let sample = match std::env::var("SIDE_CHANNEL_TOOLKIT_PAIRS").as_deref() {
+        Ok("all") => None,
+        Ok(n) => Some(
+            n.parse::<usize>()
+                .expect("SIDE_CHANNEL_TOOLKIT_PAIRS: all or a number"),
+        ),
+        Err(_) => Some(2_000),
+    };
+    // The pairs drawn, as indices into `singles`, with a fixed seed.
+    let mut drawn = Vec::new();
+    if let Some(n) = sample {
+        let mut random = generator(0x7061_6972);
+        while drawn.len() < n {
+            let i = random() as usize % singles.len();
+            let j = random() as usize % singles.len();
+            let (i, j) = if step_of(&singles[i].0) < step_of(&singles[j].0) {
+                (i, j)
+            } else {
+                (j, i)
+            };
+            if step_of(&singles[i].0) < step_of(&singles[j].0) {
+                drawn.push((i, j));
+            }
+        }
+    }
+    let run = |i: usize, j: usize, tallies: &mut PairTallies| {
+        let (a, b) = (singles[i], singles[j]);
+        let t = tallies.entry((model(&a.0), model(&b.0))).or_default();
+        t.pairs += 1;
+        match bad(&[a.0, b.0]) {
+            Ok(true) => {
+                t.bad += 1;
+                if t.examples.len() < 40 {
+                    t.examples.push([a, b]);
+                }
+            }
+            Ok(false) => {}
+            Err(e) if e.unsupported() => t.unsupported += 1,
+            Err(_) => t.crashes += 1,
+        }
+    };
+    let next = AtomicUsize::new(0);
+    let all = std::sync::Mutex::new(PairTallies::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let mut tallies = PairTallies::new();
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if sample.is_some() {
+                        let Some(&(i, j)) = drawn.get(k) else { break };
+                        run(i, j, &mut tallies);
+                    } else {
+                        // The faults come in the order of their steps.
+                        let Some(&(first, _)) = singles.get(k) else {
+                            break;
+                        };
+                        for (j, (second, _)) in singles.iter().enumerate().skip(k + 1) {
+                            if step_of(second) > step_of(&first) {
+                                run(k, j, &mut tallies);
+                            }
+                        }
+                    }
+                }
+                let mut all = all.lock().unwrap();
+                for (key, t) in tallies {
+                    let a = all.entry(key).or_default();
+                    a.pairs += t.pairs;
+                    a.bad += t.bad;
+                    a.crashes += t.crashes;
+                    a.unsupported += t.unsupported;
+                    for e in t.examples {
+                        if a.examples.len() < 40 {
+                            a.examples.push(e);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    all.into_inner().unwrap()
+}
+
+/// Prints the tallies of a campaign of pairs, by the models of the first and the second fault.
+fn report_pairs(what: &str, tallies: &PairTallies, seconds: f64) {
+    let pairs: u64 = tallies.values().map(|t| t.pairs).sum();
+    let bad: u64 = tallies.values().map(|t| t.bad).sum();
+    let crashes: u64 = tallies.values().map(|t| t.crashes).sum();
+    eprintln!(
+        "{what}: {pairs} pairs of faults, {bad} bad, {crashes} crashes or hangs, {seconds:.0} s"
+    );
+    for ((first, second), t) in tallies {
+        eprintln!(
+            "  {first}, then {second}: {} pairs, {} bad, {} crashes or hangs, {} unsupported",
+            t.pairs, t.bad, t.crashes, t.unsupported
+        );
+        for [(a, x), (b, y)] in &t.examples {
+            eprintln!("    {a:?} at {x:#x}, then {b:?} at {y:#x}");
+        }
+    }
+}
+
+/// Two faults in one run, at two instructions, the earlier first: how many pairs make the hardened
+/// comparison pass unequal strings, or the combination of a failed verdict with another one pass.
+/// Measured, not asserted: the countermeasures of `fault` are made to hold against one fault in a
+/// run (the tests above), and these numbers are what a second one does (since 0.2.6, the threat
+/// model gives them). The models and the poison are those of the tests of single faults, the
+/// poison unrotated, and the faults lie in the function itself.
+#[test]
+#[ignore = "needs the program of embedded/leakage, see the top of this file"]
+fn pairs_of_faults_in_the_comparison_and_the_combination_of_verdicts() {
+    let mut p = program();
+    let inside = range_of(&p, eq_symbol(&p));
+    let a = [0x5au8; 16];
+    let cases = [
+        ("difference at 7", "fault_eq_hardened", unequal(7).to_vec()),
+        (
+            "16 bytes against their first 15",
+            "fault_eq_lengths",
+            vec![
+                Arg::Bytes(a.to_vec()),
+                Arg::Word(16),
+                Arg::Bytes(a[..15].to_vec()),
+                Arg::Word(15),
+            ],
+        ),
+    ];
+    for (case, probe, args) in &cases {
+        let strings = placed(args);
+        p.set_poison(
+            inside.start,
+            4,
+            &[
+                strings[0].0,
+                strings[1].0,
+                strings[0].1,
+                strings[1].1,
+                Verdict::PASS,
+            ],
+        );
+        let clean = p.call(probe, args).unwrap();
+        assert_ne!(clean.result, Verdict::PASS, "{case}: unequal strings pass");
+        p.set_step_limit(4 * clean.steps.len() + 1000);
+        let singles = single_faults(&clean, &inside);
+        let start = std::time::Instant::now();
+        let q = &p;
+        let tallies = pair_campaign(&singles, &|faults| {
+            q.call_with_faults(probe, args, faults)
+                .map(|run| run.result == Verdict::PASS)
+        });
+        report_pairs(
+            &format!(
+                "{:?}, fault::eq_slices, {case}, {} single faults",
+                p.isa(),
+                singles.len()
+            ),
+            &tallies,
+            start.elapsed().as_secs_f64(),
+        );
+        assert!(tallies.values().any(|t| t.pairs > 0));
+    }
+    let strings = |first: bool, second: bool| {
+        let mut s = vec![0x3cu8; 64];
+        if !first {
+            s[20] ^= 0x40;
+        }
+        if !second {
+            s[50] ^= 0x02;
+        }
+        [Arg::Bytes(s)]
+    };
+    let inside = range_of(&p, and_symbol(&p));
+    p.set_poison(inside.start, 2, &[Verdict::PASS]);
+    for (first, second) in [(false, true), (true, false)] {
+        let args = strings(first, second);
+        // The limit of the case before is that of a comparison that fails at once, shorter than
+        // the two comparisons that the probe makes before it combines their verdicts.
+        p.set_step_limit(10_000_000);
+        let clean = p.call("fault_and", &args).unwrap();
+        assert_ne!(clean.result, Verdict::PASS);
+        p.set_step_limit(4 * clean.steps.len() + 1000);
+        let singles = single_faults(&clean, &inside);
+        let start = std::time::Instant::now();
+        let q = &p;
+        let tallies = pair_campaign(&singles, &|faults| {
+            q.call_with_faults("fault_and", &args, faults)
+                .map(|run| run.result == Verdict::PASS)
+        });
+        report_pairs(
+            &format!(
+                "{:?}, Verdict::and, first {}, second {}, {} single faults",
+                p.isa(),
+                if first { "passed" } else { "failed" },
+                if second { "passed" } else { "failed" },
+                singles.len()
+            ),
+            &tallies,
+            start.elapsed().as_secs_f64(),
+        );
+        assert!(tallies.values().any(|t| t.pairs > 0));
     }
 }
 

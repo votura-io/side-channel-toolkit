@@ -203,6 +203,9 @@ pub struct Program {
     poison: Option<Poison>,
 }
 
+/// The words below the stack pointer that [`Program::set_poison`] sets.
+const STACK_POISON_WORDS: usize = 128;
+
 /// What [`Program::set_poison`] sets.
 #[derive(Debug, Clone)]
 struct Poison {
@@ -699,7 +702,10 @@ impl Program {
     /// and gives them back, but the register of the result, when the function returns: what its
     /// caller may have left there, such as the pass code of another check or a pointer to the
     /// other operand, for a campaign of faults that make the function read one of them, which
-    /// the zeros of a fresh call hide. No `values` ends it.
+    /// the zeros of a fresh call hide. The 512 bytes below the stack pointer get `values` in turn
+    /// as well, a word each, from the lowest address up: what the caller's earlier calls may have
+    /// left there, which a store that a fault turns into a load reads (since 0.2.6). No `values`
+    /// ends it.
     pub fn set_poison(&mut self, entry: u32, arguments: usize, values: &[u32]) {
         self.poison = (!values.is_empty()).then(|| Poison {
             entry: entry & !1,
@@ -878,6 +884,16 @@ impl Program {
                     saved = Some((kept, *core.register(link) & !1));
                     for (n, &r) in regs.iter().enumerate() {
                         *core.register(r) = poison.values[n % poison.values.len()];
+                    }
+                    let sp = *core.register(match self.config {
+                        Config::Thumb(_) => 13,
+                        Config::Rv32(_) => 2,
+                    });
+                    for k in 0..STACK_POISON_WORDS {
+                        let address = sp.wrapping_sub(4 * (STACK_POISON_WORDS - k) as u32);
+                        let value = poison.values[k % poison.values.len()];
+                        // below the stack's region nothing is mapped to poison
+                        let _ = bus.memory.write(address, 4, value);
                     }
                 } else if let Some((kept, back)) = &saved
                     && address == *back

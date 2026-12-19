@@ -22,11 +22,11 @@
 //! moves of the arguments into registers are on the other architectures.
 
 /// The code of the comparison of `a_len` bytes at `a` with `b_len` bytes at `b`, as the Arm
-/// version computes it (`fault/arm.rs`): two checks, each with loads of its own of both pointers
+/// version computes it (`fault/arm.rs`): three checks, each with loads of its own of both pointers
 /// and both lengths from their places on the stack, each register that a byte is loaded into
-/// holding all ones just before, the parts of the first check in memory while the second runs.
-/// After its four pushes and its 8 bytes of stack the pointers are at 28 and 32 and the lengths
-/// at 36 and 40, which differ in four and two bits.
+/// holding all ones just before, the parts of the first two checks in memory while the next runs.
+/// After its four pushes and its 16 bytes of stack the pointers are at 36 and 40 and the lengths
+/// at 44 and 48, which differ in two and three bits.
 ///
 /// # Safety
 ///
@@ -44,24 +44,24 @@ pub(super) unsafe extern "C" fn eq_slices(
         "push ebx",
         "push esi",
         "push edi",
-        "sub esp, 8",
+        "sub esp, 16",
         // Each register that an argument is loaded into is zero first: a flipped bit turns a load
-        // from the stack into a store to it, of the register, which both checks would then read
-        // as the argument. With what the caller left in edi, the pointer of the first string,
+        // from the stack into a store to it, of the register, which the checks after it would then
+        // read as the argument. With what the caller left in edi, the pointer of the first string,
         // stored over the pointer of the second, both checks compared the first with itself.
         "xor ecx, ecx",
         "xor esi, esi",
         "xor edi, edi",
         "xor ebp, ebp",
         // Unequal lengths fail at once.
-        "mov ecx, dword ptr [esp + 36]",
-        "cmp ecx, dword ptr [esp + 40]",
+        "mov ecx, dword ptr [esp + 44]",
+        "cmp ecx, dword ptr [esp + 48]",
         "jne 8f",
         // The first check: a in esi, b in edi, the length of a in ebp, the OR of the
         // differences in edx, the index and count in ecx.
-        "mov esi, dword ptr [esp + 28]",
-        "mov edi, dword ptr [esp + 32]",
-        "mov ebp, dword ptr [esp + 36]",
+        "mov esi, dword ptr [esp + 36]",
+        "mov edi, dword ptr [esp + 40]",
+        "mov ebp, dword ptr [esp + 44]",
         "xor edx, edx",
         "xor ecx, ecx",
         "jmp 3f",
@@ -86,7 +86,7 @@ pub(super) unsafe extern "C" fn eq_slices(
         "mov dword ptr [esp], eax",
         // Part 2: the pass part, changed if the count is not the length of b.
         "mov ebx, ecx",
-        "xor ebx, dword ptr [esp + 40]",
+        "xor ebx, dword ptr [esp + 48]",
         "mov eax, ebx",
         "neg eax",
         "or eax, ebx",
@@ -96,9 +96,9 @@ pub(super) unsafe extern "C" fn eq_slices(
         "mov dword ptr [esp + 4], eax",
         // The second check, from loads of its own: b first, over the length of b, the count
         // against the length of a.
-        "mov edi, dword ptr [esp + 32]",
-        "mov esi, dword ptr [esp + 28]",
-        "mov ebp, dword ptr [esp + 40]",
+        "mov edi, dword ptr [esp + 40]",
+        "mov esi, dword ptr [esp + 36]",
+        "mov ebp, dword ptr [esp + 48]",
         "xor edx, edx",
         "xor ecx, ecx",
         "jmp 5f",
@@ -113,32 +113,78 @@ pub(super) unsafe extern "C" fn eq_slices(
         "5:",
         "cmp ecx, ebp",
         "jb 4b",
-        // Part 1 from the differences, part 3 from the count.
+        // Part 1 from the differences, part 3 from the count, both waiting in memory too.
         "mov eax, edx",
         "neg eax",
         "or eax, edx",
         "sar eax, 31",
         "and eax, {failed1}",
         "xor eax, {passed1}",
+        "mov dword ptr [esp + 8], eax",
         "mov ebx, ecx",
-        "xor ebx, dword ptr [esp + 36]",
+        "xor ebx, dword ptr [esp + 44]",
+        "mov eax, ebx",
+        "neg eax",
+        "or eax, ebx",
+        "sar eax, 31",
+        "and eax, {failed3}",
+        "xor eax, {passed3}",
+        "mov dword ptr [esp + 12], eax",
+        // The third check, from loads of its own: a first, over the length of a, the count
+        // against the length of b.
+        "mov esi, dword ptr [esp + 36]",
+        "mov edi, dword ptr [esp + 40]",
+        "mov ebp, dword ptr [esp + 44]",
+        "xor edx, edx",
+        "xor ecx, ecx",
+        "jmp 7f",
+        "6:",
+        "mov eax, -1",
+        "movzx eax, byte ptr [esi + ecx]",
+        "mov ebx, -1",
+        "movzx ebx, byte ptr [edi + ecx]",
+        "xor eax, ebx",
+        "or edx, eax",
+        "inc ecx",
+        "7:",
+        "cmp ecx, ebp",
+        "jb 6b",
+        // Part 4 from the differences, part 5 from the count.
+        "mov eax, edx",
+        "neg eax",
+        "or eax, edx",
+        "sar eax, 31",
+        "and eax, {failed4}",
+        "xor eax, {passed4}",
+        "mov ebx, ecx",
+        "xor ebx, dword ptr [esp + 48]",
         "mov edx, ebx",
         "neg edx",
         "or edx, ebx",
         "sar edx, 31",
-        "and edx, {failed3}",
-        "xor edx, {passed3}",
-        // The code: the four parts, into eax.
+        "and edx, {failed5}",
+        "xor edx, {passed5}",
+        // The code: the six parts, into eax.
         "xor eax, dword ptr [esp]",
         "xor eax, dword ptr [esp + 4]",
+        "xor eax, dword ptr [esp + 8]",
+        "xor eax, dword ptr [esp + 12]",
         "xor eax, edx",
         "jmp 9f",
+        // Unequal lengths: zero, a failure, by an instruction that no flipped bit makes read a
+        // register that the caller left. `mov eax, {failure}` was one bit from `cmp byte ptr
+        // [edx - 0x54], bl`, after which a byte of the failure code made `xchg eax, ebx`, the
+        // pass code of another verdict where the caller left it in ebx (0.2.6).
+        // And ecx and edx, which hold what the caller left, are zero first: `xor ecx, ecx` and
+        // `xor edx, edx` after the code are one bit from `xor eax, ecx` and `xor eax, edx`.
         "8:",
-        "mov eax, {failure}",
+        "xor ecx, ecx",
+        "xor edx, edx",
+        "xor eax, eax",
         "9:",
         "xor ecx, ecx",
         "xor edx, edx",
-        "add esp, 8",
+        "add esp, 16",
         "pop edi",
         "pop esi",
         "pop ebx",
@@ -153,22 +199,27 @@ pub(super) unsafe extern "C" fn eq_slices(
         passed2 = const super::PASSED[2],
         failed3 = const super::FAILED[3],
         passed3 = const super::PASSED[3],
+        failed4 = const super::FAILED[4],
+        passed4 = const super::PASSED[4],
+        failed5 = const super::FAILED[5],
+        passed5 = const super::PASSED[5],
     )
 }
 
 /// The salts of the comparisons of [`and`], each with the code of each verdict once.
-const SALTS: [u32; 2] = [0x5f37_59df, 0x6b2c_e14d];
+const SALTS: [u32; 3] = [0x5f37_59df, 0x6b2c_e14d, 0x2d93_b6e5];
 
 /// The code of [`Verdict::and`](super::Verdict::and) of the codes `a` and `b`, at 4 and 8 on the
-/// stack, which differ in two bits: each code compared with the pass code twice, each time from a
-/// load of its own and salted, each comparison giving a part of the code, which builds up in eax.
+/// stack, which differ in two bits: each code compared with the pass code three times, each time
+/// from a load of its own and salted, each comparison giving a part of the code, which builds up
+/// in eax.
 #[unsafe(naked)]
 pub(super) extern "C" fn and(a: u32, b: u32) -> u32 {
     core::arch::naked_asm!(
         "mov eax, {failure}",
         // Zero in the registers that the codes are loaded into, as in `eq_slices`: a load turned
         // into a store of what the caller left, such as the pass code of another verdict, over a
-        // code, would make both of its parts read that.
+        // code, would make the parts after it read that.
         "xor ecx, ecx",
         "xor edx, edx",
         // Part 0: a, with the first salt, into eax.
@@ -207,6 +258,24 @@ pub(super) extern "C" fn and(a: u32, b: u32) -> u32 {
         "and ecx, {failed3}",
         "xor ecx, {passed3}",
         "xor eax, ecx",
+        // Part 4: a, loaded a third time, with the third salt.
+        "mov edx, dword ptr [esp + 4]",
+        "xor edx, {salt2}",
+        "xor edx, {salted2}",
+        "neg edx",
+        "sbb edx, edx",
+        "and edx, {failed4}",
+        "xor edx, {passed4}",
+        "xor eax, edx",
+        // Part 5: b, loaded a third time, with the third salt.
+        "mov ecx, dword ptr [esp + 8]",
+        "xor ecx, {salt2}",
+        "xor ecx, {salted2}",
+        "neg ecx",
+        "sbb ecx, ecx",
+        "and ecx, {failed5}",
+        "xor ecx, {passed5}",
+        "xor eax, ecx",
         "xor ecx, ecx",
         "xor edx, edx",
         "ret",
@@ -215,6 +284,8 @@ pub(super) extern "C" fn and(a: u32, b: u32) -> u32 {
         salted0 = const super::Verdict::PASS ^ SALTS[0],
         salt1 = const SALTS[1],
         salted1 = const super::Verdict::PASS ^ SALTS[1],
+        salt2 = const SALTS[2],
+        salted2 = const super::Verdict::PASS ^ SALTS[2],
         failed0 = const super::FAILED[0],
         passed0 = const super::PASSED[0],
         failed1 = const super::FAILED[1],
@@ -223,6 +294,10 @@ pub(super) extern "C" fn and(a: u32, b: u32) -> u32 {
         passed2 = const super::PASSED[2],
         failed3 = const super::FAILED[3],
         passed3 = const super::PASSED[3],
+        failed4 = const super::FAILED[4],
+        passed4 = const super::PASSED[4],
+        failed5 = const super::FAILED[5],
+        passed5 = const super::PASSED[5],
     )
 }
 

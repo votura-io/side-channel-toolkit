@@ -4,34 +4,38 @@
 //! which the compiled code did not rule out.
 //!
 //! The comparison is assembly since 0.2.5, as on 32-bit x86 (`fault/x86.rs`), in a function of its
-//! own, which no move of the compiler precedes. Its first instructions push the four arguments, the
-//! copies of the second check, which reads nothing else, while the first reads the registers. The
-//! compiled comparison copied the arguments into registers that held what the caller left there,
-//! and a flipped bit of the opcode turned a copy around, such as `mov r11, rdi` into `mov rdi,
-//! r11`: with the pointer of the second string left in r11, both checks compared it with itself (3
-//! faults, with the registers that hold no argument set to the pointers and lengths of the strings,
-//! which `tests/fault_native.rs` does since 0.2.5).
+//! own, which no move of the compiler precedes. Its first instructions push the four arguments
+//! twice, the copies of the second check and those of the third, which read nothing else, while the
+//! first reads the registers. Since 0.2.6 they save rbx and rbp first, which hold the pointers of
+//! the second and third checks, so that the registers of the arguments keep them to the end, as on
+//! RV32 (`fault/riscv.rs`), whose docs give the reason. The compiled comparison copied the
+//! arguments into registers that held what the caller left there, and a flipped bit of the opcode
+//! turned a copy around, such as `mov r11, rdi` into `mov rdi, r11`: with the pointer of the second
+//! string left in r11, both checks compared it with itself (3 faults, with the registers that hold
+//! no argument set to the pointers and lengths of the strings, which `tests/fault_native.rs` does
+//! since 0.2.5).
 //!
 //! In the compiled code of rustc 1.100 the copy of the second code was made only after the first
 //! comparisons of the first code, and a flipped bit of the register field of a load of the copy of
 //! the first code made it load that copy into the register of the second: when the first verdict
 //! passed, both comparisons of a failed second one then saw the pass code (`tests/fault_native.rs`
-//! found 7 such flips). Here the first two instructions copy both codes, into r8 and r9, and the
-//! code builds up as on 32-bit Arm (`fault/arm.rs`): each code is compared with the pass code
-//! twice, once from its register and once from its copy, each time salted, and each comparison
-//! gives a part of the code. The copies are in registers, not on the stack as on 32-bit Arm: a
-//! block that pushes makes the compiler align the stack with a push of rax, which can hold the code
-//! of the verdict that the caller made last, and a flipped bit turned the pop of the epilogue into
-//! `pop rax`. The codes stay in rdi and rsi, where the calling convention puts them, as 32-bit
-//! values that the block reads only in their low halves, since a move that the compiler makes
-//! before the block is itself a target: a skipped `mov edi, esi`, into other registers, left the
-//! first code in the register of the second, and a flipped bit made `mov esi, edi` of the zero
-//! extension `mov esi, esi`. The block puts a failure in eax before anything else, and loads the
-//! address of its table itself: an instruction that a flipped bit turned into a jump past the
-//! parts, such as `xor edx, [rcx + 4]` into `jae`, returned what the caller had left in eax, the
-//! pass code of the verdict that it made last. At its end the block clears both codes and their
-//! copies, so that a caller that passes the code on, as in `release(a.and(b), ..)`, and whose move
-//! of it into rdi a fault skips, finds no pass code of the first verdict left there.
+//! found 7 such flips). Here the first instructions copy both codes, into r8 and r10 and into r9
+//! and r11, and the code builds up as on 32-bit Arm (`fault/arm.rs`): each code is compared with
+//! the pass code three times, once from its register and once from each of its two copies, each
+//! time salted, and each comparison gives a part of the code. The copies are in registers, not on
+//! the stack as on 32-bit Arm: a block that pushes makes the compiler align the stack with a push
+//! of rax, which can hold the code of the verdict that the caller made last, and a flipped bit
+//! turned the pop of the epilogue into `pop rax`. The codes stay in rdi and rsi, where the calling
+//! convention puts them, as 32-bit values that the block reads only in their low halves, since a
+//! move that the compiler makes before the block is itself a target: a skipped `mov edi, esi`, into
+//! other registers, left the first code in the register of the second, and a flipped bit made
+//! `mov esi, edi` of the zero extension `mov esi, esi`. The block puts a failure in eax before
+//! anything else, and loads the address of its table itself: an instruction that a flipped bit
+//! turned into a jump past the parts, such as `xor edx, [rcx + 4]` into `jae`, returned what the
+//! caller had left in eax, the pass code of the verdict that it made last. Each register of a code
+//! is cleared once its comparison is made, since 0.2.6, and the last at the end, so that a caller
+//! that passes the code on, as in `release(a.and(b), ..)`, and whose move of it into rdi a fault
+//! skips, finds no pass code of the first verdict left there.
 //!
 //! The compiled release made its four masks as four comparisons, but inverted all four with one
 //! constant in one register, and a flipped bit of it, or the register reset to zero, opened all
@@ -65,14 +69,26 @@ pub(super) unsafe extern "sysv64" fn eq_slices(
         // A failure in eax first.
         "mov eax, {failure}",
         // The copies of the second check, on the stack before anything else can change an
-        // argument: a at 8, b at 16, the length of a at 24 and that of b at 32, offsets that differ
-        // in two bits for the two pointers and for the two lengths. The parts of the first check
-        // wait at 0 and 4.
+        // argument, then those of the third, pushed again: the third's a at 24, b at 32, the
+        // length of a at 40 and that of b at 48, the second's at 56, 64, 72 and 80, offsets such
+        // that any two places of pointers, and any two of lengths, differ in two bits or more.
+        // The parts of the first two checks wait at 0 to 12, zero first. rbx and rbp, which the
+        // function preserves, are saved first: the second and third checks hold their pointers
+        // there, so that the registers of the arguments keep the arguments to the end, and a
+        // branch that a fault sends back to the pushes stores them again as they came.
+        "push rbx",
+        "push rbp",
         "push rcx",
         "push rsi",
         "push rdx",
         "push rdi",
-        "sub rsp, 8",
+        "push rcx",
+        "push rsi",
+        "push rdx",
+        "push rdi",
+        "sub rsp, 24",
+        "mov qword ptr [rsp], 0",
+        "mov qword ptr [rsp + 8], 0",
         // Unequal lengths fail at once.
         "cmp rsi, rcx",
         "jne 8f",
@@ -111,51 +127,98 @@ pub(super) unsafe extern "sysv64" fn eq_slices(
         "and eax, {failed2}",
         "xor eax, {passed2}",
         "mov dword ptr [rsp + 4], eax",
-        // The second check, from the copies alone, each loaded into a register that is zero
-        // first, as on 32-bit x86: b in rdx, a in rdi, the length of b in rsi, the count against
-        // the length of a.
-        "xor edx, edx",
-        "xor edi, edi",
-        "xor esi, esi",
-        "mov rdx, qword ptr [rsp + 16]",
-        "mov rdi, qword ptr [rsp + 8]",
-        "mov rsi, qword ptr [rsp + 32]",
+        // The second check, from its copies alone, each pointer loaded into a register that is
+        // zero first, as on 32-bit x86: b in rbx, a in rbp, the count against the length of b in
+        // its copy, and then against the length of a.
+        "xor ebx, ebx",
+        "xor ebp, ebp",
+        "mov rbx, qword ptr [rsp + 64]",
+        "mov rbp, qword ptr [rsp + 56]",
         "xor r8d, r8d",
         "xor r9d, r9d",
         "jmp 5f",
         "4:",
         "mov r11d, -1",
-        "movzx r11d, byte ptr [rdx + r9]",
+        "movzx r11d, byte ptr [rbx + r9]",
         "mov r10d, -1",
-        "movzx r10d, byte ptr [rdi + r9]",
+        "movzx r10d, byte ptr [rbp + r9]",
         "xor r11d, r10d",
         "or r8d, r11d",
         "inc r9",
         "5:",
-        "cmp r9, rsi",
+        "cmp r9, qword ptr [rsp + 80]",
         "jb 4b",
-        // Part 1 from the differences, part 3 from the count.
+        // Part 1 from the differences, part 3 from the count, both waiting in memory too.
         "mov eax, r8d",
         "neg eax",
         "or eax, r8d",
         "sar eax, 31",
         "and eax, {failed1}",
         "xor eax, {passed1}",
+        "mov dword ptr [rsp + 8], eax",
         "mov r10, r9",
-        "xor r10, qword ptr [rsp + 24]",
+        "xor r10, qword ptr [rsp + 72]",
+        "mov rax, r10",
+        "neg rax",
+        "or rax, r10",
+        "sar rax, 63",
+        "and eax, {failed3}",
+        "xor eax, {passed3}",
+        "mov dword ptr [rsp + 12], eax",
+        // The third check, from its copies alone, in rbp and rbx too: a in rbp, b in rbx, the
+        // count against the length of a in its copy, and then against the length of b.
+        "xor ebx, ebx",
+        "xor ebp, ebp",
+        "mov rbp, qword ptr [rsp + 24]",
+        "mov rbx, qword ptr [rsp + 32]",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "jmp 7f",
+        "6:",
+        "mov r10d, -1",
+        "movzx r10d, byte ptr [rbp + r9]",
+        "mov r11d, -1",
+        "movzx r11d, byte ptr [rbx + r9]",
+        "xor r10d, r11d",
+        "or r8d, r10d",
+        "inc r9",
+        "7:",
+        "cmp r9, qword ptr [rsp + 40]",
+        "jb 6b",
+        // Part 4 from the differences, part 5 from the count.
+        "mov eax, r8d",
+        "neg eax",
+        "or eax, r8d",
+        "sar eax, 31",
+        "and eax, {failed4}",
+        "xor eax, {passed4}",
+        "mov r10, r9",
+        "xor r10, qword ptr [rsp + 48]",
         "mov rdx, r10",
         "neg rdx",
         "or rdx, r10",
         "sar rdx, 63",
-        "and edx, {failed3}",
-        "xor edx, {passed3}",
-        // The code: the four parts, into eax.
+        "and edx, {failed5}",
+        "xor edx, {passed5}",
+        // The code: the six parts, into eax.
         "xor eax, dword ptr [rsp]",
         "xor eax, dword ptr [rsp + 4]",
+        "xor eax, dword ptr [rsp + 8]",
+        "xor eax, dword ptr [rsp + 12]",
         "xor eax, edx",
         "jmp 9f",
+        // Unequal lengths: zero, a failure, by an instruction that no flipped bit makes read a
+        // register that the caller left. `mov eax, {failure}` was one bit from `cmp byte ptr
+        // [edx - 0x54], bl`, after which a byte of the failure code made `xchg eax, ebx`, the
+        // pass code of another verdict where the caller left it in ebx (0.2.6).
+        // And r8 to r11, which hold what the caller left, are zero first: `xor r8d, r8d` after
+        // the code is one bit from `xor eax, r8d`.
         "8:",
-        "mov eax, {failure}",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "xor r10d, r10d",
+        "xor r11d, r11d",
+        "xor eax, eax",
         "9:",
         // No pointer or part left, and in the registers of the arguments 0 to 3, two lengths that
         // differ: a flipped bit of the return address, as `ret` loads it, sent control back into
@@ -169,7 +232,9 @@ pub(super) unsafe extern "sysv64" fn eq_slices(
         "xor r9d, r9d",
         "xor r10d, r10d",
         "xor r11d, r11d",
-        "add rsp, 40",
+        "add rsp, 88",
+        "pop rbp",
+        "pop rbx",
         "ret",
         failure = const !super::Verdict::PASS,
         failed0 = const super::FAILED[0],
@@ -180,29 +245,39 @@ pub(super) unsafe extern "sysv64" fn eq_slices(
         passed2 = const super::PASSED[2],
         failed3 = const super::FAILED[3],
         passed3 = const super::PASSED[3],
+        failed4 = const super::FAILED[4],
+        passed4 = const super::PASSED[4],
+        failed5 = const super::FAILED[5],
+        passed5 = const super::PASSED[5],
     )
 }
 
-/// The constants of [`and`], as on 32-bit Arm: two salts with the pass code salted by each, then
-/// the parts of the code, with what a failure changes in them at 4, 7, 9 and 10. The table holds no
-/// pass code itself.
-static AND_CONSTANTS: [u32; 12] = [
+/// The constants of [`and`], as on 32-bit Arm: three salts with the pass code salted by each,
+/// then the parts of the code, with what a failure changes in them at 6, 9, 10, 12, 15 and 17.
+/// The table holds no pass code itself.
+static AND_CONSTANTS: [u32; 18] = [
     SALTS[0],
     super::Verdict::PASS ^ SALTS[0],
     SALTS[1],
     super::Verdict::PASS ^ SALTS[1],
+    SALTS[2],
+    super::Verdict::PASS ^ SALTS[2],
     super::FAILED[0],
     super::PASSED[0],
     super::PASSED[2],
     super::FAILED[2],
-    super::PASSED[1],
     super::FAILED[1],
+    super::PASSED[1],
     super::FAILED[3],
     super::PASSED[3],
+    super::PASSED[4],
+    super::FAILED[4],
+    super::PASSED[5],
+    super::FAILED[5],
 ];
 
 /// The salts of the comparisons of [`and`], each with the code of each verdict once.
-const SALTS: [u32; 2] = [0x5f37_59df, 0x6b2c_e14d];
+const SALTS: [u32; 3] = [0x5f37_59df, 0x6b2c_e14d, 0x2d93_b6e5];
 
 /// The code of [`Verdict::and`](super::Verdict::and) of the codes `a` and `b` (module docs).
 #[inline(always)]
@@ -219,55 +294,87 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // last. No flipped bit of `mov eax, imm32` makes a jump of it.
             "mov eax, {failure}",
             "lea rcx, [rip + {constants}]",
-            // The copies: r8 a and r9 b, each zero first. A flipped bit of the opcode turns
-            // `mov r8d, edi` around, into `mov edi, r8d`, which wrote what the caller left in r8
-            // over a and made no copy: with the pass code there, a failed a passed both of its
-            // parts (one fault each for a and for b, in 0.2.4).
+            // The copies: r8 and r10 a, r9 and r11 b, each zero first. A flipped bit of the opcode
+            // turns `mov r8d, edi` around, into `mov edi, r8d`, which wrote what the caller left
+            // in r8 over a and made no copy: with the pass code there, a failed a passed both of
+            // its parts (one fault each for a and for b, in 0.2.4).
             "xor r8d, r8d",
             "xor r9d, r9d",
+            "xor r10d, r10d",
+            "xor r11d, r11d",
             "mov r8d, edi",
             "mov r9d, esi",
+            "mov r10d, edi",
+            "mov r11d, esi",
             // Part 0: a, from its register, with the first salt.
             "mov edx, dword ptr [rcx]",
             "xor edx, edi",
             "xor edx, dword ptr [rcx + 4]",
             "neg edx",
             "sbb edx, edx",
-            "and edx, dword ptr [rcx + 16]",
-            "xor edx, dword ptr [rcx + 20]",
+            "and edx, dword ptr [rcx + 24]",
+            "xor edx, dword ptr [rcx + 28]",
             "mov eax, edx",
+            // Each register of a code is cleared once its comparison is made: no instruction that
+            // a fault turns into one that reads it then adds that code to a code that another fault
+            // zeroed (0.2.6).
+            "xor edi, edi",
             // Part 2: b, from its register, with the second salt.
             "mov edx, dword ptr [rcx + 8]",
             "xor edx, esi",
             "xor edx, dword ptr [rcx + 12]",
             "neg edx",
             "sbb edx, edx",
-            "and edx, dword ptr [rcx + 28]",
-            "xor edx, dword ptr [rcx + 24]",
+            "and edx, dword ptr [rcx + 36]",
+            "xor edx, dword ptr [rcx + 32]",
             "xor eax, edx",
-            // Part 1: a, from its copy, with the second salt.
+            "xor esi, esi",
+            // Part 1: a, from its first copy, with the second salt.
             "mov edx, dword ptr [rcx + 8]",
             "xor edx, r8d",
             "xor edx, dword ptr [rcx + 12]",
             "neg edx",
             "sbb edx, edx",
-            "and edx, dword ptr [rcx + 36]",
-            "xor edx, dword ptr [rcx + 32]",
+            "and edx, dword ptr [rcx + 40]",
+            "xor edx, dword ptr [rcx + 44]",
             "xor eax, edx",
-            // Part 3: b, from its copy, with the first salt.
+            "xor r8d, r8d",
+            // Part 3: b, from its first copy, with the first salt.
             "mov edx, dword ptr [rcx]",
             "xor edx, r9d",
             "xor edx, dword ptr [rcx + 4]",
             "neg edx",
             "sbb edx, edx",
-            "and edx, dword ptr [rcx + 40]",
-            "xor edx, dword ptr [rcx + 44]",
+            "and edx, dword ptr [rcx + 48]",
+            "xor edx, dword ptr [rcx + 52]",
+            "xor eax, edx",
+            "xor r9d, r9d",
+            // Part 4: a, from its second copy, with the third salt.
+            "mov edx, dword ptr [rcx + 16]",
+            "xor edx, r10d",
+            "xor edx, dword ptr [rcx + 20]",
+            "neg edx",
+            "sbb edx, edx",
+            "and edx, dword ptr [rcx + 60]",
+            "xor edx, dword ptr [rcx + 56]",
+            "xor eax, edx",
+            "xor r10d, r10d",
+            // Part 5: b, from its second copy, with the third salt.
+            "mov edx, dword ptr [rcx + 16]",
+            "xor edx, r11d",
+            "xor edx, dword ptr [rcx + 20]",
+            "neg edx",
+            "sbb edx, edx",
+            "and edx, dword ptr [rcx + 68]",
+            "xor edx, dword ptr [rcx + 64]",
             "xor eax, edx",
             // The codes and their copies cleared (module docs).
             "xor edi, edi",
             "xor esi, esi",
             "xor r8d, r8d",
             "xor r9d, r9d",
+            "xor r10d, r10d",
+            "xor r11d, r11d",
             failure = const !super::Verdict::PASS,
             constants = sym AND_CONSTANTS,
             inout("rdi") a => _,
@@ -277,6 +384,8 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             out("rdx") _,
             out("r8") _,
             out("r9") _,
+            out("r10") _,
+            out("r11") _,
             options(readonly, nostack),
         );
     }

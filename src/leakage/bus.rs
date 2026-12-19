@@ -57,7 +57,7 @@ impl Memory {
         Ok(b.iter().rev().fold(0, |acc, &x| (acc << 8) | u32::from(x)))
     }
 
-    fn write(&mut self, address: u32, width: u32, value: u32) -> Result<(), Stop> {
+    pub(crate) fn write(&mut self, address: u32, width: u32, value: u32) -> Result<(), Stop> {
         let (i, o) = self.find(address, width)?;
         let region = &mut self.regions[i];
         if !region.writable {

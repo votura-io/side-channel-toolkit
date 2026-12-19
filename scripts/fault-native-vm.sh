@@ -6,12 +6,14 @@
 #
 #   scripts/fault-native-vm.sh TARGET [--portable] [TEST ...]
 #
-# TARGET is riscv64gc-unknown-linux-gnu, powerpc64le-unknown-linux-gnu, s390x-unknown-linux-gnu or
-# aarch64-unknown-linux-gnu, which CI runs natively, for a machine of another architecture.
-# --portable measures the compiled code (RUSTFLAGS="--cfg side_channel_toolkit_portable"), TEST
-# names select tests as the test harness does. Runs as root on Debian trixie, with the cross C
-# compiler of TARGET, qemu-system-misc (RISC-V and s390x), qemu-system-ppc or qemu-system-arm
-# (AArch64), cpio and gzip: it adds the architecture to dpkg and downloads its kernel and
+# TARGET is riscv64gc-unknown-linux-gnu, powerpc64le-unknown-linux-gnu, s390x-unknown-linux-gnu,
+# armv7-unknown-linux-gnueabihf or aarch64-unknown-linux-gnu, which CI runs natively, for a machine
+# of another architecture. 32-bit Arm runs as a 32-bit process on the AArch64 kernel, whose ptrace
+# steps it, since a kernel for 32-bit Arm has no PTRACE_SINGLESTEP. --portable measures the
+# compiled code (RUSTFLAGS="--cfg side_channel_toolkit_portable"), TEST names select tests as the
+# test harness does. Runs as root on Debian trixie, with the cross C compiler of TARGET,
+# qemu-system-misc (RISC-V and s390x), qemu-system-ppc or qemu-system-arm (AArch64 and 32-bit
+# Arm), cpio and gzip: it adds the architecture of the kernel to dpkg and downloads its kernel and
 # busybox-static once, into WORK (target/fault-vm). The faults are shared out among SHARDS (1)
 # shards, each every SHARDS-th fault (FAULT_NATIVE_SHARD), and this run boots SHARD_COUNT (all)
 # virtual machines side by side for the shards from SHARD_FROM (0), so that several runs can share a
@@ -47,6 +49,10 @@ workers=${WORKERS:-}
 case $target in
 aarch64-unknown-linux-gnu)
     arch=arm64 flavor=arm64 gcc=aarch64-linux-gnu-gcc console=ttyAMA0
+    qemu="qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nic none"
+    ;;
+armv7-unknown-linux-gnueabihf)
+    arch=arm64 flavor=arm64 gcc=arm-linux-gnueabihf-gcc console=ttyAMA0
     qemu="qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nic none"
     ;;
 riscv64gc-unknown-linux-gnu)
@@ -93,7 +99,7 @@ fi
 kernel=$(ls "$work/$arch"/boot/vmlinu* | head -n 1)
 
 # The initramfs: busybox, the test, and an init that runs it and powers off.
-root="$work/$arch.root"
+root="$work/$target.root"
 rm -rf "$root"
 mkdir -p "$root/bin" "$root/proc" "$root/dev" "$root/sys" "$root/tmp"
 cp "$work/$arch/usr/bin/busybox" "$root/bin/busybox"
@@ -111,7 +117,7 @@ echo "fault-native-vm: exit \$?"
 poweroff -f
 EOF
 chmod +x "$root/init"
-(cd "$root" && find . | cpio -o -H newc 2>/dev/null | gzip -1) > "$work/$arch.initrd"
+(cd "$root" && find . | cpio -o -H newc 2>/dev/null | gzip -1) > "$work/$target.initrd"
 
 # The runs. The test's exit code comes back through the console.
 boot() {
@@ -119,16 +125,16 @@ boot() {
     if [ "$shards" -gt 1 ]; then shard=" FAULT_NATIVE_SHARD=$1/$shards"; fi
     if [ -n "$workers" ]; then shard="$shard FAULT_NATIVE_WORKERS=$workers"; fi
     $qemu -smp "$cpus" -m "$memory" -accel tcg,thread="$tcg" -nographic -no-reboot \
-        -kernel "$kernel" -initrd "$work/$arch.initrd" \
+        -kernel "$kernel" -initrd "$work/$target.initrd" \
         -append "console=$console rdinit=/init quiet loglevel=$loglevel$shard"
 }
 last=$((from + count))
 if [ "$count" -eq 1 ]; then
-    boot "$from" | tee "$work/$arch.$from.log"
+    boot "$from" | tee "$work/$target.$from.log"
 else
     k=$from
     while [ "$k" -lt "$last" ]; do
-        boot "$k" > "$work/$arch.$k.log" 2>&1 &
+        boot "$k" > "$work/$target.$k.log" 2>&1 &
         k=$((k + 1))
     done
     wait
@@ -138,9 +144,9 @@ k=$from
 while [ "$k" -lt "$last" ]; do
     if [ "$count" -gt 1 ]; then
         echo "fault-native-vm: shard $k of $shards"
-        cat "$work/$arch.$k.log"
+        cat "$work/$target.$k.log"
     fi
-    code=$(sed -n 's/.*fault-native-vm: exit \([0-9]*\).*/\1/p' "$work/$arch.$k.log" | tail -n 1)
+    code=$(sed -n 's/.*fault-native-vm: exit \([0-9]*\).*/\1/p' "$work/$target.$k.log" | tail -n 1)
     if [ "${code:-1}" != 0 ]; then status=1; fi
     k=$((k + 1))
 done

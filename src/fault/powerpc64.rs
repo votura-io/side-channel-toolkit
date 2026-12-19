@@ -3,20 +3,23 @@
 //! compiled combination passed under single faults of the native campaign of
 //! `tests/fault_native.rs`, which runs on PowerPC 64 in a virtual machine.
 //!
-//! The comparison is that of RV32 (`fault/riscv.rs`), with the copies of the second check in a
-//! frame of its own. The combination
-//! copies the second code first, then the first twice, into r10, r8 and r9, whose numbers differ
-//! from those of r3 and r4 in two bits or more: with the first copied before the second, a flipped
-//! bit of the destination of a copy of the first, such as `mr 5, 3` made `mr 4, 3`, would give both
-//! comparisons of the second code the first. It then leaves a failure in r3 and builds the code up
-//! there from its first part. The release makes four masks, each from the code with constants of
-//! its own, before the first byte, which is in r8 only: its neighbours by one bit, r9, r10, r12 and
-//! r0, hold the masks, and r24, the fifth, is a clobber, so that the caller gets back its own r24.
-//! The pointers move by an `add` of r7, which holds 1: `addi 4, 4, 1` is one bit from
-//! `lmw 4, 1(4)`, which loads words of the secret into r4 to r31, the pointers among them. A code
-//! arrives as a 32-bit value whose upper half the blocks may not rely on, so each difference
-//! with the pass code is shifted left by 32 before its test for zero. The constants are immediates,
-//! 16 bits at a time.
+//! The comparison is that of RV32 (`fault/riscv.rs`), with the copies of the second check and those
+//! of the third in a frame of its own, which the later checks load into r9, r12 and r0, so that r3
+//! to r6 keep the arguments to the end (0.2.6). The combination copies the second code twice first,
+//! into r10 and r5, then the first three times, into r8, r9 and r6. r8 to r10 differ from r3 and r4
+//! in two bits or more: with the first copied before the second, a flipped bit of the destination
+//! of a copy of the first, such as `mr 5, 3` made `mr 4, 3`, would give the comparisons of the
+//! second code the first. r5 differs from r3 in two bits, and r6 is written after both copies of
+//! the second code, so that a flipped bit of its destination reaches one comparison of the second.
+//! It then leaves a failure in r3 and builds the code up there from its first part, and clears each
+//! register of a code once its comparison is made (0.2.6). The release makes four masks, each from
+//! the code with constants of its own, before the first byte, which is in r8 only: its neighbours
+//! by one bit, r9, r10, r12 and r0, hold the masks, and r24, the fifth, is a clobber, so that the
+//! caller gets back its own r24. The pointers move by an `add` of r7, which holds 1: `addi 4, 4, 1`
+//! is one bit from `lmw 4, 1(4)`, which loads words of the secret into r4 to r31, the pointers
+//! among them. A code arrives as a 32-bit value whose upper half the blocks may not rely on, so
+//! each difference with the pass code is shifted left by 32 before its test for zero. The constants
+//! are immediates, 16 bits at a time.
 
 use super::{FAILED, PASSED, Verdict};
 
@@ -34,19 +37,21 @@ const fn lo(x: u32) -> u32 {
 pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
     let code: u64;
     // SAFETY: the loads read `a` and `b` below their lengths, which are equal when the loops run,
-    // and the block's own frame of 80 bytes, which it frees again. The registers that it writes are
-    // outputs or clobbers.
+    // and the block's own frame of 112 bytes, which it frees again. The registers that it writes
+    // are outputs or clobbers.
     unsafe {
         core::arch::asm!(
-            // A frame of 80 bytes, then the copies of the second check, stored first: a, the length
-            // of a, b, the length of b. Before them, the odd numbers 1 to 15 in the words from 32 to
-            // 60: each `std` of a copy is one bit from `lmw`, which loads its register and every one
-            // after it from memory, and the stores after it then copied what it loaded into the
-            // other places, so that both checks compared what the stack held there, which passed
-            // when it made two equal lengths (one fault in every case on PowerPC 64 in CI). From
-            // these words an `lmw` loads lengths that differ and pointers that fault. `stw` is two
-            // bits from `lmw`, and `li` one bit from an `lmw` from page 0, which faults.
-            "stdu 1, -80(1)",
+            // A frame of 112 bytes, then the copies of the second check and those of the third,
+            // stored first: a, the length of a, b, the length of b, at 32 and at 64. Before them,
+            // the odd numbers 1 to 31 in the words from 32 to 92: each `std` of a copy is one bit
+            // from `lmw`, which loads its register and every one after it from memory, and the
+            // stores after it then copied what it loaded into the other places, so that the checks
+            // compared what the stack held there, which passed when it made two equal lengths (one
+            // fault in every case on PowerPC 64 in CI). From these words an `lmw` loads lengths
+            // that differ and pointers that fault. `stw` is two bits from `lmw`, and `li` one bit
+            // from an `lmw` from page 0, which faults. The parts of the first two checks wait at
+            // 96 to 108, zero first.
+            "stdu 1, -112(1)",
             "li 7, 1",
             "stw 7, 32(1)",
             "li 7, 3",
@@ -63,10 +68,35 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "stw 7, 56(1)",
             "li 7, 15",
             "stw 7, 60(1)",
+            "li 7, 17",
+            "stw 7, 64(1)",
+            "li 7, 19",
+            "stw 7, 68(1)",
+            "li 7, 21",
+            "stw 7, 72(1)",
+            "li 7, 23",
+            "stw 7, 76(1)",
+            "li 7, 25",
+            "stw 7, 80(1)",
+            "li 7, 27",
+            "stw 7, 84(1)",
+            "li 7, 29",
+            "stw 7, 88(1)",
+            "li 7, 31",
+            "stw 7, 92(1)",
+            "li 7, 0",
+            "stw 7, 96(1)",
+            "stw 7, 100(1)",
+            "stw 7, 104(1)",
+            "stw 7, 108(1)",
             "std 3, 32(1)",
             "std 4, 40(1)",
             "std 5, 48(1)",
             "std 6, 56(1)",
+            "std 3, 64(1)",
+            "std 4, 72(1)",
+            "std 5, 80(1)",
+            "std 6, 88(1)",
             // Unequal lengths fail at once.
             "cmpld 4, 6",
             "bne 8f",
@@ -107,27 +137,29 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "and 12, 12, 11",
             "xoris 12, 12, {passed2_hi}",
             "xori 12, 12, {passed2_lo}",
-            // Both wait in memory while the second check runs.
-            "stw 10, 64(1)",
-            "stw 12, 68(1)",
-            // The second check, from the copies: over the length of b, b loaded first, the count
-            // against the length of a.
-            "ld 5, 48(1)",
-            "ld 3, 32(1)",
-            "ld 4, 56(1)",
+            // Both wait in memory while the other checks run.
+            "stw 10, 96(1)",
+            "stw 12, 100(1)",
+            // The second check, from its copies, b in r9, a in r12 and the length of b in r0, so
+            // that the registers of the arguments keep them to the end (module docs): over the
+            // length of b, b loaded first, the count against the length of a. All ones from `li`,
+            // since r9 holds a pointer here.
+            "ld 9, 48(1)",
+            "ld 12, 32(1)",
+            "ld 0, 56(1)",
             "li 7, 0",
             "li 8, 0",
             "b 4f",
             "3:",
-            "mr 10, 9",
-            "lbzx 10, 5, 8",
-            "mr 11, 9",
-            "lbzx 11, 3, 8",
+            "li 10, -1",
+            "lbzx 10, 9, 8",
+            "li 11, -1",
+            "lbzx 11, 12, 8",
             "xor 10, 10, 11",
             "or 7, 7, 10",
             "addi 8, 8, 1",
             "4:",
-            "cmpld 8, 4",
+            "cmpld 8, 0",
             "blt 3b",
             // Part 1 from the differences, part 3 from the count.
             "neg 10, 7",
@@ -148,18 +180,63 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "and 12, 12, 11",
             "xoris 12, 12, {passed3_hi}",
             "xori 12, 12, {passed3_lo}",
-            // The code: the four parts, into r3.
-            "lwz 3, 64(1)",
-            "lwz 11, 68(1)",
+            // Both wait in memory too.
+            "stw 10, 104(1)",
+            "stw 12, 108(1)",
+            // The third check, from its copies, a in r12, b in r9 and the length of a in r0 too:
+            // over the length of a, a loaded first, the count against the length of b.
+            "ld 12, 64(1)",
+            "ld 9, 80(1)",
+            "ld 0, 72(1)",
+            "li 7, 0",
+            "li 8, 0",
+            "b 6f",
+            "5:",
+            "li 10, -1",
+            "lbzx 10, 12, 8",
+            "li 11, -1",
+            "lbzx 11, 9, 8",
+            "xor 10, 10, 11",
+            "or 7, 7, 10",
+            "addi 8, 8, 1",
+            "6:",
+            "cmpld 8, 0",
+            "blt 5b",
+            // Part 4 from the differences, part 5 from the count.
+            "neg 10, 7",
+            "or 10, 10, 7",
+            "sradi 10, 10, 63",
+            "lis 11, {failed4_hi}",
+            "ori 11, 11, {failed4_lo}",
+            "and 10, 10, 11",
+            "xoris 10, 10, {passed4_hi}",
+            "xori 10, 10, {passed4_lo}",
+            "ld 11, 88(1)",
+            "xor 11, 11, 8",
+            "neg 12, 11",
+            "or 12, 12, 11",
+            "sradi 12, 12, 63",
+            "lis 11, {failed5_hi}",
+            "ori 11, 11, {failed5_lo}",
+            "and 12, 12, 11",
+            "xoris 12, 12, {passed5_hi}",
+            "xori 12, 12, {passed5_lo}",
+            // The code: the six parts, into r3.
+            "lwz 3, 96(1)",
+            "lwz 11, 100(1)",
             "xor 3, 3, 11",
             "xor 3, 3, 10",
             "xor 3, 3, 12",
+            "lwz 11, 104(1)",
+            "xor 3, 3, 11",
+            "lwz 11, 108(1)",
+            "xor 3, 3, 11",
             "b 9f",
             "8:",
             "lis 3, {failure_hi}",
             "ori 3, 3, {failure_lo}",
             "9:",
-            "addi 1, 1, 80",
+            "addi 1, 1, 112",
             failure_hi = const hi(!Verdict::PASS),
             failure_lo = const lo(!Verdict::PASS),
             failed0_hi = const hi(FAILED[0]),
@@ -178,6 +255,14 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             failed3_lo = const lo(FAILED[3]),
             passed3_hi = const hi(PASSED[3]),
             passed3_lo = const lo(PASSED[3]),
+            failed4_hi = const hi(FAILED[4]),
+            failed4_lo = const lo(FAILED[4]),
+            passed4_hi = const hi(PASSED[4]),
+            passed4_lo = const lo(PASSED[4]),
+            failed5_hi = const hi(FAILED[5]),
+            failed5_lo = const lo(FAILED[5]),
+            passed5_hi = const hi(PASSED[5]),
+            passed5_lo = const lo(PASSED[5]),
             inout("r3") a.as_ptr() => code,
             inout("r4") a.len() => _,
             inout("r5") b.as_ptr() => _,
@@ -188,6 +273,7 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             out("r10") _,
             out("r11") _,
             out("r12") _,
+            out("r0") _,
             out("cr0") _,
             options(readonly),
         );
@@ -196,7 +282,7 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
 }
 
 /// The salts of the comparisons of [`and`], each with the code of each verdict once.
-const SALTS: [u32; 2] = [0x5f37_59df, 0x6b2c_e14d];
+const SALTS: [u32; 3] = [0x5f37_59df, 0x6b2c_e14d, 0x2d93_b6e5];
 
 /// The code of [`Verdict::and`](super::Verdict::and) of the codes `a` and `b`, which arrive in r3
 /// and r4 (module docs).
@@ -206,15 +292,22 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
     // SAFETY: the block reads and writes registers only, outputs or clobbers.
     unsafe {
         core::arch::asm!(
-            // b in r10, then a in r8 and r9, each register zero first, then a failure in r3: both
-            // comparisons of a read copies, and with a skip of both moves they read what the
-            // caller left there, which passed with the pass code of another verdict.
+            // b in r10 and r5, then a in r8, r9 and r6, each register zero first, then a failure
+            // in r3: the comparisons of a read copies, and with a skip of the moves they read what
+            // the caller left there, which passed with the pass code of another verdict. The
+            // copies of b come first, into registers whose numbers differ from that of r3 in two
+            // bits or more, so that no flipped bit of their destination writes b over a before the
+            // copies of a are made.
             "li 10, 0",
+            "li 5, 0",
             "li 8, 0",
             "li 9, 0",
+            "li 6, 0",
             "mr 10, 4",
+            "mr 5, 4",
             "mr 8, 3",
             "mr 9, 3",
+            "mr 6, 3",
             "li 3, 0",
             // Part 0: a, from r8, with the first salt, into r3.
             "xori 11, 8, {salt0_lo}",
@@ -230,6 +323,10 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "and 12, 12, 11",
             "xoris 12, 12, {passed0_hi}",
             "xori 3, 12, {passed0_lo}",
+            // Each register of a code is cleared once its comparison is made: no instruction that
+            // a fault turns into one that reads it then adds that code to a code that another fault
+            // zeroed (0.2.6).
+            "li 8, 0",
             // Part 2: b, from r4, with the second salt.
             "xori 11, 4, {salt1_lo}",
             "xoris 11, 11, {salt1_hi}",
@@ -245,6 +342,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "xoris 12, 12, {passed2_hi}",
             "xori 12, 12, {passed2_lo}",
             "xor 3, 3, 12",
+            "li 4, 0",
             // Part 1: a, from r9, with the second salt.
             "xori 11, 9, {salt1_lo}",
             "xoris 11, 11, {salt1_hi}",
@@ -260,6 +358,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "xoris 12, 12, {passed1_hi}",
             "xori 12, 12, {passed1_lo}",
             "xor 3, 3, 12",
+            "li 9, 0",
             // Part 3: b, from r10, with the first salt.
             "xori 11, 10, {salt0_lo}",
             "xoris 11, 11, {salt0_hi}",
@@ -275,8 +374,42 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "xoris 12, 12, {passed3_hi}",
             "xori 12, 12, {passed3_lo}",
             "xor 3, 3, 12",
+            "li 10, 0",
+            // Part 4: a, from r6, with the third salt.
+            "xori 11, 6, {salt2_lo}",
+            "xoris 11, 11, {salt2_hi}",
+            "xori 11, 11, {salted2_lo}",
+            "xoris 11, 11, {salted2_hi}",
+            "sldi 11, 11, 32",
+            "neg 12, 11",
+            "or 12, 12, 11",
+            "sradi 12, 12, 63",
+            "lis 11, {failed4_hi}",
+            "ori 11, 11, {failed4_lo}",
+            "and 12, 12, 11",
+            "xoris 12, 12, {passed4_hi}",
+            "xori 12, 12, {passed4_lo}",
+            "xor 3, 3, 12",
+            "li 6, 0",
+            // Part 5: b, from r5, with the third salt.
+            "xori 11, 5, {salt2_lo}",
+            "xoris 11, 11, {salt2_hi}",
+            "xori 11, 11, {salted2_lo}",
+            "xoris 11, 11, {salted2_hi}",
+            "sldi 11, 11, 32",
+            "neg 12, 11",
+            "or 12, 12, 11",
+            "sradi 12, 12, 63",
+            "lis 11, {failed5_hi}",
+            "ori 11, 11, {failed5_lo}",
+            "and 12, 12, 11",
+            "xoris 12, 12, {passed5_hi}",
+            "xori 12, 12, {passed5_lo}",
+            "xor 3, 3, 12",
             // Neither code nor a copy left in a register.
             "li 4, 0",
+            "li 5, 0",
+            "li 6, 0",
             "li 8, 0",
             "li 9, 0",
             "li 10, 0",
@@ -290,6 +423,10 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             salt1_lo = const lo(SALTS[1]),
             salted1_hi = const hi(Verdict::PASS ^ SALTS[1]),
             salted1_lo = const lo(Verdict::PASS ^ SALTS[1]),
+            salt2_hi = const hi(SALTS[2]),
+            salt2_lo = const lo(SALTS[2]),
+            salted2_hi = const hi(Verdict::PASS ^ SALTS[2]),
+            salted2_lo = const lo(Verdict::PASS ^ SALTS[2]),
             failed0_hi = const hi(FAILED[0]),
             failed0_lo = const lo(FAILED[0]),
             passed0_hi = const hi(PASSED[0]),
@@ -306,8 +443,18 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             failed3_lo = const lo(FAILED[3]),
             passed3_hi = const hi(PASSED[3]),
             passed3_lo = const lo(PASSED[3]),
+            failed4_hi = const hi(FAILED[4]),
+            failed4_lo = const lo(FAILED[4]),
+            passed4_hi = const hi(PASSED[4]),
+            passed4_lo = const lo(PASSED[4]),
+            failed5_hi = const hi(FAILED[5]),
+            failed5_lo = const lo(FAILED[5]),
+            passed5_hi = const hi(PASSED[5]),
+            passed5_lo = const lo(PASSED[5]),
             inout("r3") a => code,
             inout("r4") b => _,
+            out("r5") _,
+            out("r6") _,
             out("r8") _,
             out("r9") _,
             out("r10") _,
