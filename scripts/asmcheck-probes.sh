@@ -18,6 +18,7 @@ targets=("$@")
     riscv32imc-unknown-none-elf riscv64gc-unknown-linux-gnu
 )
 cargo build --quiet --locked --release --features asmcheck --bin ct-asmcheck || exit 2
+checker="${CARGO_TARGET_DIR:-target}/release/ct-asmcheck"
 status=0
 for target in "${targets[@]}"; do
     dir="embedded/probes/target/obj-$target"
@@ -26,7 +27,7 @@ for target in "${targets[@]}"; do
         cargo rustc --quiet --release --target "$target" --lib \
         --manifest-path embedded/probes/Cargo.toml -- --emit obj || { status=1; continue; }
     object="$(find "$dir/$target/release" -name 'side_channel_toolkit_probes*.o' | head -1)"
-    if output="$(target/release/ct-asmcheck "$object" --clean p_ --clean c_ --leaky l_)"; then
+    if output="$("$checker" "$object" --clean p_ --clean c_ --leaky l_)"; then
         echo "ok: $target: $(printf '%s\n' "$output" | tail -1)"
     else
         echo "FAIL: $target"

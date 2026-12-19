@@ -133,16 +133,22 @@ jobs:
 
   # The assembly checker on a probe of every primitive of `ct`, which must have no finding, and on
   # probes with a planted leak, which must each have one, with both back ends, on x86-64 and arm64
-  # Linux and on macOS, whose Apple builds Memcheck cannot check.
+  # Linux, on macOS, whose Apple builds Memcheck cannot check, and on Windows, a library of MSVC
+  # that names its functions only in its exports and its table of exceptions.
   asmcheck:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     env:
       # The runner context is not available here, the matrix is.
-      PROBES: target/release/examples/libasmcheck_probes.${{ matrix.os == 'macos-latest' && 'dylib' || 'so' }}
+      PROBES: >-
+        target/release/examples/${{ matrix.os == 'macos-latest' && 'libasmcheck_probes.dylib'
+        || matrix.os == 'windows-latest' && 'asmcheck_probes.dll' || 'libasmcheck_probes.so' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -154,6 +160,12 @@ jobs:
       - run: cargo build --locked --release --example asmcheck_probes
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
+      - run: target/release/ct-asmcheck "$PROBES" --clean ct_probe_ --leaky ct_leaky_
+      # With the marks that `ctgrind::declassify` leaves for the checker, and a probe that branches
+      # on a declassified comparison, which must have no finding.
+      - run: cargo build --locked --release --example asmcheck_probes
+        env:
+          RUSTFLAGS: --cfg side_channel_toolkit_asmcheck
       - run: target/release/ct-asmcheck "$PROBES" --clean ct_probe_ --leaky ct_leaky_
 
   timing:
@@ -222,6 +234,8 @@ jobs:
             --default-toolchain stable -t ${{ matrix.target }}
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - run: scripts/cross-test.sh ${{ matrix.target }}
+      # The checker on the probes linked into a library, on 32-bit Arm and RISC-V 64.
+      - run: scripts/asmcheck-library.sh ${{ matrix.target }}
 
   # The Valgrind self-test on x86, natively, and with the Valgrind of PowerPC 64, RISC-V 64 and
   # 32-bit Arm under QEMU (scripts/valgrind-emulated.sh), for want of hardware. s390x is left
@@ -412,6 +426,19 @@ jobs:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
       - run: scripts/asmcheck-probes.sh $TARGETS
       - run: scripts/asmcheck-probes.sh $TARGETS
+        env:
+          RUSTFLAGS: --cfg side_channel_toolkit_portable
+      # The same probes on RISC-V 64 with the vector extension, which the SpacemiT X60 has, and as
+      # COFF objects of Windows on x86-64 and AArch64.
+      - run: scripts/asmcheck-probes.sh riscv64gc-unknown-linux-gnu
+        env:
+          RUSTFLAGS: -C target-cpu=spacemit-x60
+      - run: scripts/asmcheck-probes.sh riscv64gc-unknown-linux-gnu
+        env:
+          RUSTFLAGS: -C target-cpu=spacemit-x60 --cfg side_channel_toolkit_portable
+      - run: rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+      - run: scripts/asmcheck-probes.sh x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+      - run: scripts/asmcheck-probes.sh x86_64-pc-windows-msvc aarch64-pc-windows-msvc
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
       # No call while `wipe_stack` writes the stack, called from a crate of its own, so that no
