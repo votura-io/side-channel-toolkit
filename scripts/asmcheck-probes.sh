@@ -17,7 +17,10 @@ targets=("$@")
     thumbv7neon-unknown-linux-gnueabihf armv7-unknown-linux-gnueabihf
     riscv32imc-unknown-none-elf riscv64gc-unknown-linux-gnu
 )
-cargo build --quiet --locked --release --features asmcheck --bin ct-asmcheck || exit 2
+# The checker runs on the host, and RUSTFLAGS is for the probes: `-C target-cpu=spacemit-x60` made
+# rustc on x86-64 fail on the dependencies of the checker.
+env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+    cargo build --quiet --locked --release --features asmcheck --bin ct-asmcheck || exit 2
 checker="${CARGO_TARGET_DIR:-target}/release/ct-asmcheck"
 status=0
 for target in "${targets[@]}"; do

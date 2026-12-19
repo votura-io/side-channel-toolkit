@@ -31,7 +31,9 @@ case "$target" in
         exit 0
         ;;
 esac
-cargo build --quiet --locked --release --features asmcheck --bin ct-asmcheck || exit 2
+# The checker runs on the host, and RUSTFLAGS is for the probes of TARGET.
+env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+    cargo build --quiet --locked --release --features asmcheck --bin ct-asmcheck || exit 2
 built="${CARGO_TARGET_DIR:-target}"
 status=0
 for backend in asm portable; do
