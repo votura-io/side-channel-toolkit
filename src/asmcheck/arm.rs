@@ -537,6 +537,9 @@ enum Flow {
     Indirect,
     /// A jump to a known address, conditional or not.
     Jump(u64),
+    /// A permanently undefined instruction, `udf`, which traps: the path ends there, as no code
+    /// of the function runs after it (0.2.7).
+    Trap,
 }
 
 /// How `inst` moves control, given its class and whether it writes the program counter.
@@ -549,6 +552,7 @@ fn flow(inst: &Instruction, name: &str, pc: u64, len: u64, thumb: bool, far: boo
         // function with `bl`, which writes `lr` and does not return.
         "BL" if far => branch_target(inst, pc, len, thumb).map_or(Flow::Indirect, Flow::Jump),
         "CBZ" | "CBNZ" => branch_target(inst, pc, len, thumb).map_or(Flow::Indirect, Flow::Jump),
+        "UDF" => Flow::Trap,
         "BX" if registers(&ops[0]) == [LR] => Flow::Return,
         "BX" | "BXJ" | "TBB" | "TBH" => Flow::Indirect,
         "POP" | "LDM"
@@ -1880,6 +1884,9 @@ fn a32_fallback(word: u32) -> Option<Instruction> {
                 ],
             ),
             0b11100 | 0b11101 if op2 & 0b011 == 0 => (Opcode::BFI, [rd, rm, n, n]),
+            // `udf`, permanently undefined, which yaxpeax-arm does not decode in A32: the traps
+            // of `fault::arm` and LLVM's own, 0xe7ffdefe.
+            0b11111 if op2 == 0b111 => (Opcode::UDF, [n; 4]),
             _ => return None,
         }
     } else {
@@ -2559,7 +2566,7 @@ pub(super) fn analyze(
                     }
                     match flow {
                         Flow::Next => successors.extend(next),
-                        Flow::Return | Flow::Indirect => {
+                        Flow::Return | Flow::Indirect | Flow::Trap => {
                             if conditional {
                                 successors.extend(next);
                             }

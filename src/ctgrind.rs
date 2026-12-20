@@ -176,9 +176,29 @@ pub fn public<T: Plain + ?Sized>(x: &mut T) {
 /// assembly checker (`asmcheck`) reads by its name as marking the `len` bytes at `address` public,
 /// or secret. The hooks take a mutable reference, so that the compiler keeps the value in memory
 /// across the call and loads it again after it. Not to be called directly.
+///
+/// On Windows and Apple's systems its symbol is exported, as `side_channel_toolkit_asmcheck_mark_`
+/// and the major and minor version, so that a file that names only its exports, a library of MSVC
+/// or one stripped of its local symbols, names it too: up to 0.2.6 the checker saw no mark there,
+/// and a declassified value stayed secret (0.2.7). Both call an exported function of the same
+/// library directly. An ELF library calls an exported function through the global offset table,
+/// since another library could take its place, and with two marks LLVM loaded its address into a
+/// register once and called it through that, which the checker does not follow, so there the
+/// symbol stays the crate's own, which a strip removes. It keeps the ABI of Rust: as `extern "C"`
+/// the same happened in an ELF library even unexported. The version in the name keeps two versions
+/// of the crate that cargo does not unify apart in one build.
 #[cfg(side_channel_toolkit_asmcheck)]
 #[doc(hidden)]
 #[inline(never)]
+#[cfg_attr(
+    any(windows, target_vendor = "apple"),
+    unsafe(export_name = concat!(
+        "side_channel_toolkit_asmcheck_mark_",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        "_",
+        env!("CARGO_PKG_VERSION_MINOR")
+    ))
+)]
 pub fn asmcheck_mark(address: *mut u8, len: usize, public: bool) {
     core::hint::black_box((address, len, public));
 }

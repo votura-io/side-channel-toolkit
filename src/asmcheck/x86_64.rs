@@ -1428,7 +1428,11 @@ fn call_helper(st: &mut State, h: Helper, abi: &Abi) {
     }
     forget_flags(st);
     let inputs = (0..4).any(|i| st.secret(arg(i)));
-    // A mark of `ctgrind`: its bytes on the stack public or secret, and no secret left.
+    // A mark of `ctgrind`: its bytes on the stack public or secret, and no secret left. `public`
+    // is a `bool`, which both calling conventions pass in the low byte of its register alone: on
+    // Windows LLVM sets it by `mov r8b, 1`, which leaves the rest of r8 as it was, so that the
+    // register as a whole held no known value and the mark made the bytes secret (0.2.7, before
+    // release, in a library of MinGW).
     if let Helper::Mark {
         address,
         len,
@@ -1436,7 +1440,7 @@ fn call_helper(st: &mut State, h: Helper, abi: &Abi) {
     } = h
     {
         let n = values::one(st.values.get(&arg(len)));
-        let public = values::one(st.values.get(&arg(public))) == Some(1);
+        let public = values::one(st.value_of(low_byte(arg(public))).as_ref()) == Some(1);
         st.stack.mark(st.place(arg(address)), n, public, 8);
     }
     // The secret that the helper may leave in its results and scratch registers.
@@ -1471,6 +1475,29 @@ fn call_helper(st: &mut State, h: Helper, abi: &Abi) {
         st.set_values(r, None);
         st.unchanged.remove(&r.full_register());
         st.set_place(r, None);
+    }
+}
+
+/// The low byte of a general register, where an argument of type `bool` lies.
+fn low_byte(r: Register) -> Register {
+    match r {
+        Register::RAX => Register::AL,
+        Register::RCX => Register::CL,
+        Register::RDX => Register::DL,
+        Register::RBX => Register::BL,
+        Register::RSP => Register::SPL,
+        Register::RBP => Register::BPL,
+        Register::RSI => Register::SIL,
+        Register::RDI => Register::DIL,
+        Register::R8 => Register::R8L,
+        Register::R9 => Register::R9L,
+        Register::R10 => Register::R10L,
+        Register::R11 => Register::R11L,
+        Register::R12 => Register::R12L,
+        Register::R13 => Register::R13L,
+        Register::R14 => Register::R14L,
+        Register::R15 => Register::R15L,
+        other => other,
     }
 }
 

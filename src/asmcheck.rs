@@ -72,9 +72,12 @@
 //! they lie on the stack at an address that the checker knows. A value revealed on purpose, such
 //! as the verdict of a comparison of a tag, is then public after `ctgrind::declassify`, and a
 //! branch on it no finding. In other builds, or for bytes away from the stack, the mark is missing
-//! or changes nothing, and such a branch is a finding. The checker knows the mark by its name, so
-//! it sees none in a file that does not name it: a library of MSVC, which names only its exports,
-//! or a stripped one, where a declassified value stays secret.
+//! or changes nothing, and such a branch is a finding. The checker knows the mark by its name,
+//! which `ctgrind` exports on Windows and Apple's systems, so that a file that names only its
+//! exports, a library of MSVC or one stripped of its local symbols, names it too (0.2.7). An ELF
+//! file stripped of its symbols names no mark, since there the mark is not exported (an exported
+//! function is called through the global offset table, by a register), and a declassified value
+//! stays secret there.
 //!
 //! [`ctgrind::declassify`]: crate::ctgrind::declassify
 //! [`ctgrind::public`]: crate::ctgrind::public
@@ -152,7 +155,7 @@ use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use object::{Object, ObjectSection, ObjectSymbol, ObjectSymbolTable, SymbolKind};
+use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, SymbolKind};
 
 mod aarch64;
 mod arm;
@@ -333,8 +336,9 @@ enum Helper {
     /// AArch64: the size that it gets stays for the subtraction from the stack pointer after it.
     Probe,
     /// A mark of `ctgrind` in a build with `--cfg side_channel_toolkit_asmcheck`
-    /// (`ctgrind::asmcheck_mark`): the `len` bytes at `address` are public if `public` holds 1, and
-    /// secret otherwise, by argument register.
+    /// (`ctgrind::asmcheck_mark`, exported as `side_channel_toolkit_asmcheck_mark_` and the major
+    /// and minor version since 0.2.7): the `len` bytes at `address` are public if `public` holds 1,
+    /// and secret otherwise, by argument register.
     Mark {
         address: usize,
         len: usize,
@@ -378,11 +382,15 @@ impl Helper {
                 len: 2,
             },
             "__chkstk" | "___chkstk_ms" | "__chkstk_ms" => Helper::Probe,
-            _ if demangle(name) == "side_channel_toolkit::ctgrind::asmcheck_mark" => Helper::Mark {
-                address: 0,
-                len: 1,
-                public: 2,
-            },
+            _ if name.starts_with("side_channel_toolkit_asmcheck_mark_")
+                || demangle(name) == "side_channel_toolkit::ctgrind::asmcheck_mark" =>
+            {
+                Helper::Mark {
+                    address: 0,
+                    len: 1,
+                    public: 2,
+                }
+            }
             _ => return None,
         })
     }
@@ -704,6 +712,41 @@ fn check_object_in(
         }
     }
 
+    // In an ELF file: the functions of its descriptions of frames for unwinding (`.eh_frame`), which
+    // a strip of its symbols keeps, from their first byte to their end, named by their addresses
+    // where no symbol names them, so that a call of one finds its code (0.2.7). Not on 32-bit Arm,
+    // whose table (`.ARM.exidx`) gives no length, and whose mapping symbols, which tell A32 from
+    // Thumb, a strip removes.
+    if file.format() == object::BinaryFormat::Elf && !arm {
+        for (begin, end) in frame_functions(&file) {
+            let section = file.sections().find(|s| {
+                s.kind() == object::SectionKind::Text
+                    && (s.address()..s.address() + s.size()).contains(&begin)
+            });
+            let Some(section) = section else { continue };
+            let entry = symbols
+                .entry((section.index().0, begin))
+                .or_insert_with(|| (std::vec![format!("<function at {begin:#x}>")], 0));
+            entry.1 = entry.1.max(end - begin);
+        }
+    }
+
+    // In a Mach-O file: the functions that its load command `LC_FUNCTION_STARTS` lists, which a
+    // strip of its local symbols keeps, named by their addresses where no symbol names them, so
+    // that a call of one finds its code. Up to 0.2.6 such a call was not followed, a finding.
+    if macho {
+        for begin in function_starts(&file) {
+            let section = file.sections().find(|s| {
+                s.kind() == object::SectionKind::Text
+                    && (s.address()..s.address() + s.size()).contains(&begin)
+            });
+            let Some(section) = section else { continue };
+            symbols
+                .entry((section.index().0, begin))
+                .or_insert_with(|| (std::vec![format!("<function at {begin:#x}>")], 0));
+        }
+    }
+
     // Each function's code: (section, address) to its names and bytes.
     let mut code: Functions<'_> = BTreeMap::new();
     let keys: Vec<(usize, u64)> = symbols.keys().copied().collect();
@@ -741,9 +784,11 @@ fn check_object_in(
             (base(section) + address, (names[0].as_str(), bytes))
         })
         .collect();
-    // In a Windows image, a call into code that no symbol, export or entry of the table of
-    // exceptions names, as a leaf function may be: its code up to the next function that one does.
-    let image_text: Vec<(u64, &[u8])> = if file.format() == object::BinaryFormat::Pe {
+    // In a linked file, a call into code that no symbol, export, entry of the table of exceptions
+    // or description of frames names, as a leaf of a Windows image may be, or a naked function of
+    // a stripped ELF file, which has no description of its frame: its code up to the next function
+    // that one does (ELF and Mach-O since 0.2.7).
+    let image_text: Vec<(u64, &[u8])> = if linked {
         file.sections()
             .filter(|s| s.kind() == object::SectionKind::Text)
             .filter_map(|s| Some((s.address(), s.data().ok()?)))
@@ -1124,6 +1169,177 @@ fn imports(file: &object::File<'_>, data: &[u8]) -> Vec<(u64, String)> {
         _ => {}
     }
     found
+}
+
+/// The functions that the descriptions of frames of an ELF file (`.eh_frame`) cover, from their
+/// first byte to their end: each description (FDE) gives the first byte in the encoding that its
+/// common entry (CIE) names after `R` in its augmentation, and the length in the same format. The
+/// encodings that compilers write are read, absolute or relative to the place of the value, of 4
+/// or 8 bytes. A description of another encoding, or one whose common entry did not come first, is
+/// left out.
+fn frame_functions(file: &object::File<'_>) -> Vec<(u64, u64)> {
+    let Some(section) = file.section_by_name(".eh_frame") else {
+        return Vec::new();
+    };
+    let Ok(data) = section.data() else {
+        return Vec::new();
+    };
+    let (base, little, wide) = (section.address(), file.is_little_endian(), file.is_64());
+    let u32_at = |o: usize| -> Option<u32> {
+        let b: [u8; 4] = data.get(o..o + 4)?.try_into().ok()?;
+        Some(if little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    };
+    let u64_at = |o: usize| -> Option<u64> {
+        let b: [u8; 8] = data.get(o..o + 8)?.try_into().ok()?;
+        Some(if little {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        })
+    };
+    let uleb = |o: &mut usize| -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *data.get(*o)?;
+            *o += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    };
+    // A value of `encoding` at `o`, and the offset after it. Absolute (0x00) or relative to the
+    // place of the value (0x10), of the native size (0x00), 4 bytes (0x03, 0x0b) or 8 (0x04, 0x0c).
+    let encoded = |encoding: u8, o: usize, relative: bool| -> Option<(u64, usize)> {
+        let (value, size) = match encoding & 0x0f {
+            0x00 if wide => (u64_at(o)?, 8),
+            0x00 => (u64::from(u32_at(o)?), 4),
+            0x03 => (u64::from(u32_at(o)?), 4),
+            0x0b => (i64::from(u32_at(o)? as i32) as u64, 4),
+            0x04 | 0x0c => (u64_at(o)?, 8),
+            _ => return None,
+        };
+        let value = match (encoding & 0x70, relative) {
+            (0x00, _) | (_, false) => value,
+            (0x10, true) => (base + o as u64).wrapping_add(value),
+            _ => return None,
+        };
+        Some((value, o + size))
+    };
+    let mut cies: BTreeMap<usize, u8> = BTreeMap::new();
+    let mut functions = Vec::new();
+    let mut o = 0;
+    while let Some(length) = u32_at(o) {
+        // A zero length ends the table, and an extended length of 64 bits is left out.
+        if length == 0 || length == u32::MAX {
+            break;
+        }
+        let (id_at, end) = (o + 4, o + 4 + length as usize);
+        if end > data.len() {
+            break;
+        }
+        let Some(id) = u32_at(id_at) else { break };
+        if id == 0 {
+            // A common entry: version, augmentation, alignments, return register, and after `z`
+            // the length of the augmentation data, in which `R` names the encoding.
+            if end < id_at + 6 {
+                o = end;
+                continue;
+            }
+            let mut p = id_at + 5;
+            let augmentation_end = data[p..end].iter().position(|&b| b == 0).map(|n| p + n);
+            let Some(augmentation_end) = augmentation_end else {
+                o = end;
+                continue;
+            };
+            let augmentation = &data[p..augmentation_end];
+            p = augmentation_end + 1;
+            let mut encoding = 0x00;
+            let parsed = (|| -> Option<()> {
+                uleb(&mut p)?;
+                uleb(&mut p)?;
+                if data[id_at + 4] == 1 {
+                    p += 1;
+                } else {
+                    uleb(&mut p)?;
+                }
+                if augmentation.first() == Some(&b'z') {
+                    uleb(&mut p)?;
+                    for &c in &augmentation[1..] {
+                        match c {
+                            b'R' => {
+                                encoding = *data.get(p)?;
+                                p += 1;
+                            }
+                            b'P' => {
+                                let personality = *data.get(p)?;
+                                p = encoded(personality, p + 1, false)?.1;
+                            }
+                            b'L' => p += 1,
+                            b'S' | b'B' => {}
+                            _ => return None,
+                        }
+                    }
+                }
+                Some(())
+            })();
+            // Known by where it starts, its length, which is what a description points back to.
+            if parsed.is_some() {
+                cies.insert(o, encoding);
+            }
+        } else if let Some(&encoding) = id_at.checked_sub(id as usize).and_then(|c| cies.get(&c)) {
+            // A description, whose second word is how far back from it its common entry starts:
+            // the first byte, then the length in the same format, absolute.
+            if let Some((begin, p)) = encoded(encoding, id_at + 4, true)
+                && let Some((length, _)) = encoded(encoding & 0x0f, p, false)
+                && length > 0
+            {
+                functions.push((begin, begin + length));
+            }
+        }
+        o = end;
+    }
+    functions
+}
+
+/// The first bytes of the functions that a Mach-O file lists in its load command
+/// `LC_FUNCTION_STARTS`, every function, leaves too, as offsets from its segment `__TEXT`.
+fn function_starts(file: &object::File<'_>) -> Vec<u64> {
+    fn of<'data, Mach: object::read::macho::MachHeader, R: object::ReadRef<'data>>(
+        file: &object::read::macho::MachOFile<'data, Mach, R>,
+    ) -> Vec<u64> {
+        let text = file
+            .segments()
+            .find(|s| s.name() == Ok(Some("__TEXT")))
+            .map(|s| s.address());
+        let (Some(text), Ok(mut commands)) = (text, file.macho_load_commands()) else {
+            return Vec::new();
+        };
+        let mut starts = Vec::new();
+        while let Ok(Some(command)) = commands.next() {
+            let Ok(object::read::macho::LoadCommandVariant::LinkeditData(data)) = command.variant()
+            else {
+                continue;
+            };
+            let Ok(mut iter) = data.function_starts(file.endian(), file.data(), text) else {
+                continue;
+            };
+            while let Ok(Some(start)) = iter.next() {
+                starts.push(start);
+            }
+        }
+        starts
+    }
+    match file {
+        object::File::MachO32(file) => of(file),
+        object::File::MachO64(file) => of(file),
+        _ => Vec::new(),
+    }
 }
 
 /// The functions of the table of exceptions of a Windows image (`.pdata`), from their first byte to
@@ -1516,6 +1732,96 @@ mod tests {
                 assert_eq!(found, expected, "{arch:?} {name}");
             }
         }
+    }
+
+    /// The mark is known by the name that `ctgrind` exports it under since 0.2.7, built from this
+    /// crate's version as `ctgrind` builds it, and from other versions, and by the mangled name of
+    /// 0.2.6, and a name that only starts like it is no mark.
+    #[test]
+    fn the_mark_is_known_by_its_exported_name() {
+        let is_mark = |name: &str| matches!(Helper::named(name), Some(Helper::Mark { .. }));
+        assert!(is_mark(concat!(
+            "side_channel_toolkit_asmcheck_mark_",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            "_",
+            env!("CARGO_PKG_VERSION_MINOR")
+        )));
+        assert!(is_mark("side_channel_toolkit_asmcheck_mark_1_0"));
+        assert!(is_mark(
+            "_ZN20side_channel_toolkit7ctgrind13asmcheck_mark17h0123456789abcdefE"
+        ));
+        assert!(!is_mark("side_channel_toolkit_asmcheck_marker"));
+    }
+
+    /// A `udf` of 32-bit Arm traps: the path ends there, in A32, where yaxpeax-arm decodes no
+    /// `udf`, and in Thumb, so that a branch after it on a secret is no finding, and the trap
+    /// itself no undecodable bytes (0.2.7: the checks of `fault::arm::eq_slices` skip a `udf`).
+    #[test]
+    fn a_udf_of_arm_ends_the_path() {
+        let words: [u32; 6] = [
+            0xe5d0_1000, // 0: ldrb r1, [r0]
+            0xe351_0000, // 4: cmp r1, #0
+            0xe7f0_00f0, // 8: udf #0
+            0x0a00_0000, // c: beq 0x14
+            0xe1a0_0000, // 10: mov r0, r0
+            0xe12f_ff1e, // 14: bx lr
+        ];
+        let a32: std::vec::Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let thumb = [
+            0x01, 0x78, // 0: ldrb r1, [r0]
+            0x00, 0x29, // 2: cmp r1, #0
+            0x00, 0xde, // 4: udf #0
+            0x00, 0xd0, // 6: beq 0xa
+            0x00, 0xbf, // 8: nop
+            0x70, 0x47, // a: bx lr
+        ];
+        for (arch, code) in [(Arch::Arm, &a32[..]), (Arch::Thumb, &thumb[..])] {
+            let found: std::vec::Vec<Kind> =
+                check_with(arch, code, 0, &|_| None, &|_| None, &|_, _| None)
+                    .iter()
+                    .map(|f| f.kind)
+                    .collect();
+            assert_eq!(found, [], "{arch:?}");
+        }
+    }
+
+    /// The same on Windows, whose convention passes `public` in r8, where LLVM writes its low
+    /// byte alone, `mov r8b, 1`, over the third argument: the mark reads that byte (0.2.7).
+    #[test]
+    fn a_mark_of_ctgrind_reads_its_flag_in_the_low_byte() {
+        let code = |byte: [u8; 3], public: u8| {
+            let mut code = std::vec![0x48, 0x83, 0xec, 0x08]; // 0: sub rsp, 0x8
+            code.extend(byte); // 4: mov al, byte ptr [rcx], or mov al, 0x5 with a nop
+            code.extend([
+                0x88, 0x04, 0x24, // 7: mov byte ptr [rsp], al
+                0x48, 0x8d, 0x0c, 0x24, // a: lea rcx, [rsp]
+                0xba, 0x01, 0x00, 0x00, 0x00, // e: mov edx, 0x1
+                0x41, 0xb0, public, // 13: mov r8b, public
+                0xe8, 0x00, 0x00, 0x00, 0x00, // 16: call the mark
+                0x80, 0x3c, 0x24, 0x00, // 1b: cmp byte ptr [rsp], 0x0
+                0x74, 0x01, // 1f: je 0x22
+                0x90, // 21: nop
+                0x48, 0x83, 0xc4, 0x08, // 22: add rsp, 0x8
+                0xc3, // 26: ret
+            ]);
+            code
+        };
+        let mark = |at: u64, _: u64| {
+            (at == 0x16)
+                .then(|| Helper::named("side_channel_toolkit_asmcheck_mark_0_2"))
+                .flatten()
+                .map(Site::Helper)
+        };
+        let run = |code: &[u8]| -> Vec<(u64, Kind)> {
+            check_with(Arch::X86_64Windows, code, 0, &|_| None, &|_| None, &mark)
+                .iter()
+                .map(|f| (f.address, f.kind))
+                .collect()
+        };
+        let secret_byte = [0x8a, 0x01, 0x90];
+        let constant = [0xb0, 0x05, 0x90];
+        assert_eq!(run(&code(secret_byte, 1)), []);
+        assert_eq!(run(&code(constant, 0)), [(0x1f, Kind::Branch)]);
     }
 
     /// The marks of `ctgrind` in a build with `--cfg side_channel_toolkit_asmcheck`: a byte of
