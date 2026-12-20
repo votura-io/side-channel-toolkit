@@ -23,6 +23,17 @@
 //! `ic %r3, 1(%r3)`, which put the next byte of the secret into the pointer, so that the loop ran
 //! on for a number of bytes that depends on it and wrote zeros past the output (15 faults of the
 //! campaign), and `aghi` is one bit from the vector instructions ([`release`]).
+//!
+//! Since 0.2.7 the combination XORs each copy of a code, and then the register that the code came
+//! in, with a constant, ENTRY, so that no register holds a code as it came and no comparison takes
+//! a pass code that a caller left for a pass, and makes each difference by subtraction, and both
+//! functions XOR their code with another constant, EXIT, last, by `xilf`, which reads r2 alone: a
+//! pass code that two faults put into the code by an XOR, after making it zero or all ones, comes
+//! out XORed with EXIT. Part 0 holds EXIT, so that the code of a failure stays the pass code XORed
+//! with what its failures change. These follow the pairs of faults that the simulation found on
+//! 32-bit Arm and RISC-V (`fault/arm.rs`), which it does not run here, so that pairs of faults are
+//! not measured on this architecture: the native campaign of `tests/fault_native.rs` injects single
+//! faults alone.
 
 use super::{FAILED, PASSED, Verdict};
 
@@ -153,21 +164,24 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "srag %r10, %r10, 63",
             "nilf %r10, {failed5}",
             "xilf %r10, {passed5}",
-            // The code: the six parts, into r2.
+            // The code: the six parts, into r2, then XORed with EXIT, which part 0 holds, by
+            // `xilf`, which reads r2 alone, as on the other architectures (0.2.7).
             "l %r2, 64(%r15)",
             "x %r2, 68(%r15)",
             "xr %r2, %r8",
             "xr %r2, %r10",
             "x %r2, 72(%r15)",
             "x %r2, 76(%r15)",
+            "xilf %r2, {exit}",
             "j 9f",
             "8:",
             "iilf %r2, {failure}",
             "9:",
             "aghi %r15, 80",
             failure = const !Verdict::PASS,
+            exit = const EXIT,
             failed0 = const FAILED[0],
-            passed0 = const PASSED[0],
+            passed0 = const PASSED[0] ^ EXIT,
             failed1 = const FAILED[1],
             passed1 = const PASSED[1],
             failed2 = const FAILED[2],
@@ -200,6 +214,16 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
 /// The salts of the comparisons of [`and`], each with the code of each verdict once.
 const SALTS: [u32; 3] = [0x5f37_59df, 0x6b2c_e14d, 0x2d93_b6e5];
 
+/// What [`and`] XORs both codes with first, so that no register holds a code as it came (0.2.7, as
+/// on 32-bit Arm, whose constant it is, checked also against a flipped bit of the opcode, which
+/// makes `xilf` an OR or an AND).
+const ENTRY: u32 = 0x3d59_a24d;
+
+/// What [`eq_slices`] and [`and`] XOR their code with last, by `xilf`, which reads r2 alone. Part
+/// 0 holds it, so that their passing parts XOR to the pass code XORed with it, and the code of a
+/// failure stays the pass code XORed with what its failures change (0.2.7).
+const EXIT: u32 = 0xac27_35c6;
+
 /// The code of [`Verdict::and`](super::Verdict::and) of the codes `a` and `b`, which arrive in r2
 /// and r3 (module docs).
 #[inline(always)]
@@ -216,16 +240,29 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "lghi %r8, 0",
             "lghi %r12, 0",
             "lghi %r9, 0",
+            // Since 0.2.7 each copy is XORed with ENTRY by an `xilf` of its own after its move,
+            // and r3, the second code, last, so that no register holds a code as it came and no
+            // comparison takes a pass code that the caller left for a pass, and a fault on one
+            // reaches one comparison (as on 32-bit Arm and RISC-V, whose docs give the pairs of
+            // faults behind it).
             "lr %r4, %r2",
+            "xilf %r4, {entry}",
             "lr %r5, %r2",
+            "xilf %r5, {entry}",
             "lr %r12, %r3",
+            "xilf %r12, {entry}",
             "lr %r9, %r3",
+            "xilf %r9, {entry}",
             "lr %r8, %r2",
+            "xilf %r8, {entry}",
+            "xilf %r3, {entry}",
             "lhi %r2, 0",
-            // Part 0: a, from r4, with the first salt, into r2.
+            // Part 0: a, from r4, with the first salt, into r2. The difference is a subtraction of
+            // the pass code, salted and XORed with ENTRY, so that the difference of a failed code
+            // is not the XOR of what its failures change in the parts (0.2.7).
             "lr %r0, %r4",
             "xilf %r0, {salt0}",
-            "xilf %r0, {salted0}",
+            "slfi %r0, {salted0}",
             "lcr %r1, %r0",
             "or %r1, %r0",
             "sra %r1, 31",
@@ -239,7 +276,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 2: b, from r3, with the second salt.
             "lr %r0, %r3",
             "xilf %r0, {salt1}",
-            "xilf %r0, {salted1}",
+            "slfi %r0, {salted1}",
             "lcr %r1, %r0",
             "or %r1, %r0",
             "sra %r1, 31",
@@ -250,7 +287,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 1: a, from r5, with the second salt.
             "lr %r0, %r5",
             "xilf %r0, {salt1}",
-            "xilf %r0, {salted1}",
+            "slfi %r0, {salted1}",
             "lcr %r1, %r0",
             "or %r1, %r0",
             "sra %r1, 31",
@@ -261,7 +298,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 3: b, from r12, with the first salt.
             "lr %r0, %r12",
             "xilf %r0, {salt0}",
-            "xilf %r0, {salted0}",
+            "slfi %r0, {salted0}",
             "lcr %r1, %r0",
             "or %r1, %r0",
             "sra %r1, 31",
@@ -272,7 +309,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 4: a, from r8, with the third salt.
             "lr %r0, %r8",
             "xilf %r0, {salt2}",
-            "xilf %r0, {salted2}",
+            "slfi %r0, {salted2}",
             "lcr %r1, %r0",
             "or %r1, %r0",
             "sra %r1, 31",
@@ -283,13 +320,15 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 5: b, from r9, with the third salt.
             "lr %r0, %r9",
             "xilf %r0, {salt2}",
-            "xilf %r0, {salted2}",
+            "slfi %r0, {salted2}",
             "lcr %r1, %r0",
             "or %r1, %r0",
             "sra %r1, 31",
             "nilf %r1, {failed5}",
             "xilf %r1, {passed5}",
             "xr %r2, %r1",
+            // The code XORed with EXIT last, as in the comparison.
+            "xilf %r2, {exit}",
             // Neither code nor a copy left in a register.
             "lhi %r0, 0",
             "lhi %r1, 0",
@@ -299,14 +338,16 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "lhi %r8, 0",
             "lhi %r9, 0",
             "lhi %r12, 0",
+            entry = const ENTRY,
+            exit = const EXIT,
             salt0 = const SALTS[0],
-            salted0 = const Verdict::PASS ^ SALTS[0],
+            salted0 = const Verdict::PASS ^ ENTRY ^ SALTS[0],
             salt1 = const SALTS[1],
-            salted1 = const Verdict::PASS ^ SALTS[1],
+            salted1 = const Verdict::PASS ^ ENTRY ^ SALTS[1],
             salt2 = const SALTS[2],
-            salted2 = const Verdict::PASS ^ SALTS[2],
+            salted2 = const Verdict::PASS ^ ENTRY ^ SALTS[2],
             failed0 = const FAILED[0],
-            passed0 = const PASSED[0],
+            passed0 = const PASSED[0] ^ EXIT,
             failed1 = const FAILED[1],
             passed1 = const PASSED[1],
             failed2 = const FAILED[2],

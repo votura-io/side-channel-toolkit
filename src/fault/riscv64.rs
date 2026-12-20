@@ -174,7 +174,10 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "xor t3, t3, t5",
             "sw t4, 80(sp)",
             "sw t3, 84(sp)",
-            // The code: the six parts, from the frame alone, into a0.
+            // The code: the six parts, from the frame alone, into a0, then XORed with EXIT: the
+            // passing parts XOR to the pass code XORed with EXIT, which part 0 holds, so that a
+            // pass code that two faults put into the code by an XOR, after zeroing what was built,
+            // comes out XORed with EXIT, and the instruction reads no other register (0.2.7).
             "7:",
             "lw a0, 64(sp)",
             "lw t4, 68(sp)",
@@ -187,10 +190,11 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "xor a0, a0, t4",
             "lw t4, 84(sp)",
             "xor a0, a0, t4",
+            "xori a0, a0, {exit}",
             "addi sp, sp, 96",
             f0 = const super::FAILED[0] as i32,
-            p0 = const super::PASSED[0] as i32,
-            x0 = const (super::PASSED[0] ^ super::FAILED[0]) as i32,
+            p0 = const (super::PASSED[0] ^ EXIT as u32) as i32,
+            x0 = const (super::PASSED[0] ^ EXIT as u32 ^ super::FAILED[0]) as i32,
             f1 = const super::FAILED[1] as i32,
             p1 = const super::PASSED[1] as i32,
             x1 = const (super::PASSED[1] ^ super::FAILED[1]) as i32,
@@ -206,6 +210,7 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             f5 = const super::FAILED[5] as i32,
             p5 = const super::PASSED[5] as i32,
             x5 = const (super::PASSED[5] ^ super::FAILED[5]) as i32,
+            exit = const EXIT,
             inout("a0") a.as_ptr() => code,
             inout("a1") a.len() => _,
             inout("a2") b.as_ptr() => _,
@@ -229,9 +234,19 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
 /// The salts of the comparisons of [`and`], each with the code of each verdict once.
 const SALTS: [u32; 3] = [0x5f37_59df, 0x6b2c_e14d, 0x2d93_b6e5];
 
+/// What [`and`] XORs both codes with first, the immediate of `xori`, so that no register or word of
+/// the frame holds a code as it came (0.2.7, [`and`]).
+const ENTRY: i32 = -2048;
+
+/// What [`eq_slices`] and [`and`] XOR their code with last, the immediate of `xori`. Part 0 holds
+/// it, so that their passing parts XOR to the pass code XORed with it (0.2.7, [`and`]).
+const EXIT: i32 = 817;
+
 /// The code of [`Verdict::and`](super::Verdict::and) of the codes `a` and `b`, which arrive in a0
-/// and a1, as on RV32: `a` copied three times first, a failure in a0, the comparisons from a
-/// register and from two copies in memory, each difference shifted left by 32 before its test.
+/// and a1, as on RV32: both codes copied three times first, each copy by an XOR of its own with
+/// [`ENTRY`], a failure in a0, the comparisons from a register and from two copies in memory, each
+/// difference a subtraction, shifted left by 32 before its test, and the code XORed with [`EXIT`]
+/// last (0.2.7).
 #[inline(always)]
 pub(super) fn and(a: u32, b: u32) -> u32 {
     let code: u32;
@@ -239,15 +254,26 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
     // that it writes are outputs or clobbers.
     unsafe {
         core::arch::asm!(
-            // The copies of a, each register zero first: the comparisons of a read copies, and
-            // with a skip of the moves they read what the caller left there, which passed with
-            // the pass code of another verdict.
+            // The copies of a, in t2 to t4, and those of b, in t5, t6 and its own register last,
+            // each register zero first and each copy made by an XOR of its own with ENTRY: no
+            // register and no word of the frame holds a code as it came from then on, nor does a
+            // comparison take one for a pass, so that what a caller left, such as the pass code of
+            // another verdict, passes none, after a skip of the zeroing and one of the XORs as well
+            // (0.2.7: all three comparisons of a passed with the caller's pass code after two skips
+            // of moves). A flipped bit of the register that an XOR reads reaches one copy: b's
+            // copies made after the XOR of a1 itself were a1 read once, which a flip that made it
+            // read a0 made a's for all three (0.2.7, before release).
             "li t2, 0",
             "li t3, 0",
             "li t4, 0",
-            "mv t2, a0",
-            "mv t3, a0",
-            "mv t4, a0",
+            "li t5, 0",
+            "li t6, 0",
+            "xori t2, a0, {entry}",
+            "xori t3, a0, {entry}",
+            "xori t4, a0, {entry}",
+            "xori t5, a1, {entry}",
+            "xori t6, a1, {entry}",
+            "xori a1, a1, {entry}",
             "li a0, 0",
             // A frame of 144 bytes: the copies of the second comparisons, 0(sp) a and 4(sp) b, and
             // of the third, 8(sp) a and 16(sp) b, each place holding zero first, and 12(sp) zero,
@@ -262,12 +288,12 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "sw zero, 0(sp)",
             "sw t3, 0(sp)",
             "sw zero, 4(sp)",
-            "sw a1, 4(sp)",
+            "sw t5, 4(sp)",
             "sw zero, 8(sp)",
             "sw t4, 8(sp)",
             "sw zero, 12(sp)",
             "sw zero, 16(sp)",
-            "sw a1, 16(sp)",
+            "sw t6, 16(sp)",
             "sw zero, 20(sp)",
             "sw zero, 24(sp)",
             "sw zero, 28(sp)",
@@ -276,11 +302,16 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // code that another fault zeroed (0.2.6).
             "li t3, 0",
             "li t4, 0",
-            // Part 0: a, from t2, with the first salt, into a0.
+            "li t5, 0",
+            "li t6, 0",
+            // Part 0: a, from t2, with the first salt, into a0. Each difference is a
+            // subtraction: as an XOR it was the difference of the codes themselves, which a
+            // fault that moved it into another part made cancel the failures of a verdict, whose
+            // changes those of a failed code are (0.2.7).
             "li t0, {s0}",
             "xor t0, t0, t2",
             "li t1, {q0}",
-            "xor t0, t0, t1",
+            "sub t0, t0, t1",
             "slli t0, t0, 32",
             "neg t1, t0",
             "or t0, t0, t1",
@@ -294,7 +325,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "li t0, {s1}",
             "xor t0, t0, a1",
             "li t1, {q1}",
-            "xor t0, t0, t1",
+            "sub t0, t0, t1",
             "slli t0, t0, 32",
             "neg t1, t0",
             "or t0, t0, t1",
@@ -310,7 +341,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "li t0, {s1}",
             "xor t0, t0, t4",
             "li t1, {q1}",
-            "xor t0, t0, t1",
+            "sub t0, t0, t1",
             "slli t0, t0, 32",
             "neg t1, t0",
             "or t0, t0, t1",
@@ -325,7 +356,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "li t0, {s0}",
             "xor t0, t0, t4",
             "li t1, {q0}",
-            "xor t0, t0, t1",
+            "sub t0, t0, t1",
             "slli t0, t0, 32",
             "neg t1, t0",
             "or t0, t0, t1",
@@ -340,7 +371,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "li t0, {s2}",
             "xor t0, t0, t4",
             "li t1, {q2}",
-            "xor t0, t0, t1",
+            "sub t0, t0, t1",
             "slli t0, t0, 32",
             "neg t1, t0",
             "or t0, t0, t1",
@@ -355,7 +386,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "li t0, {s2}",
             "xor t0, t0, t4",
             "li t1, {q2}",
-            "xor t0, t0, t1",
+            "sub t0, t0, t1",
             "slli t0, t0, 32",
             "neg t1, t0",
             "or t0, t0, t1",
@@ -365,20 +396,22 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "li t1, {p5}",
             "xor t0, t0, t1",
             "xor a0, t0, a0",
-            // Neither code nor a copy left in a register.
+            // XORed with EXIT last, as in the comparison, then neither code nor a copy left in a
+            // register.
+            "xori a0, a0, {exit}",
             "li a1, 0",
             "li t2, 0",
             "li t3, 0",
             "li t4, 0",
             "addi sp, sp, 144",
             s0 = const SALTS[0] as i32,
-            q0 = const (super::Verdict::PASS ^ SALTS[0]) as i32,
+            q0 = const (super::Verdict::PASS ^ ENTRY as u32 ^ SALTS[0]) as i32,
             s1 = const SALTS[1] as i32,
-            q1 = const (super::Verdict::PASS ^ SALTS[1]) as i32,
+            q1 = const (super::Verdict::PASS ^ ENTRY as u32 ^ SALTS[1]) as i32,
             s2 = const SALTS[2] as i32,
-            q2 = const (super::Verdict::PASS ^ SALTS[2]) as i32,
+            q2 = const (super::Verdict::PASS ^ ENTRY as u32 ^ SALTS[2]) as i32,
             f0 = const super::FAILED[0] as i32,
-            p0 = const super::PASSED[0] as i32,
+            p0 = const (super::PASSED[0] ^ EXIT as u32) as i32,
             f1 = const super::FAILED[1] as i32,
             p1 = const super::PASSED[1] as i32,
             f2 = const super::FAILED[2] as i32,
@@ -389,6 +422,8 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             p4 = const super::PASSED[4] as i32,
             f5 = const super::FAILED[5] as i32,
             p5 = const super::PASSED[5] as i32,
+            entry = const ENTRY,
+            exit = const EXIT,
             inout("a0") a => code,
             inout("a1") b => _,
             out("t0") _,
@@ -396,6 +431,8 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             out("t2") _,
             out("t3") _,
             out("t4") _,
+            out("t5") _,
+            out("t6") _,
             options(nomem),
         );
     }

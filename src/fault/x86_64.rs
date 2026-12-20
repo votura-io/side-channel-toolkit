@@ -49,6 +49,17 @@
 //! [rsi]`, is one bit from `lfs` and `lss`, which load a segment register from the secret, so that
 //! whether the run faulted depended on its bytes, which a secret whose bytes are an address showed
 //! (0.2.5).
+//!
+//! Since 0.2.7 the combination XORs each copy of a code, and then the register that the code came
+//! in, with a constant, ENTRY, so that no register holds a code as it came and no comparison takes
+//! a pass code that a caller left for a pass, and makes each difference by subtraction, and both
+//! functions XOR their code with another constant, EXIT, last, by `xor eax, imm32`, which reads eax
+//! alone: a pass code that two faults put into the code by an XOR, after making it zero or all
+//! ones, comes out XORed with EXIT. Part 0 holds EXIT, so that the code of a failure stays the pass
+//! code XORed with what its failures change. These follow the pairs of faults that the simulation
+//! found on 32-bit Arm and RISC-V (`fault/arm.rs`), which it does not run here, so that pairs of
+//! faults are not measured on this architecture: the native campaign of `tests/fault_native.rs`
+//! injects single faults alone.
 
 /// The code of [`eq_slices`](super::eq_slices) of `a` and `b`, of `a_len` and `b_len` bytes, in
 /// the registers where the slices arrive on Linux and macOS, so that no move precedes it there:
@@ -200,12 +211,16 @@ pub(super) unsafe extern "sysv64" fn eq_slices(
         "sar rdx, 63",
         "and edx, {failed5}",
         "xor edx, {passed5}",
-        // The code: the six parts, into eax.
+        // The code: the six parts, into eax, then XORed with EXIT: the passing parts XOR to the
+        // pass code XORed with EXIT, which part 0 holds, so that a pass code that two faults put
+        // into the code by an XOR, after making it zero or all ones, comes out XORed with EXIT,
+        // and the instruction reads eax alone (0.2.7, as on RISC-V).
         "xor eax, dword ptr [rsp]",
         "xor eax, dword ptr [rsp + 4]",
         "xor eax, dword ptr [rsp + 8]",
         "xor eax, dword ptr [rsp + 12]",
         "xor eax, edx",
+        "xor eax, {exit}",
         "jmp 9f",
         // Unequal lengths: zero, a failure, by an instruction that no flipped bit makes read a
         // register that the caller left. `mov eax, {failure}` was one bit from `cmp byte ptr
@@ -237,8 +252,9 @@ pub(super) unsafe extern "sysv64" fn eq_slices(
         "pop rbx",
         "ret",
         failure = const !super::Verdict::PASS,
+        exit = const EXIT,
         failed0 = const super::FAILED[0],
-        passed0 = const super::PASSED[0],
+        passed0 = const super::PASSED[0] ^ EXIT,
         failed1 = const super::FAILED[1],
         passed1 = const super::PASSED[1],
         failed2 = const super::FAILED[2],
@@ -252,18 +268,18 @@ pub(super) unsafe extern "sysv64" fn eq_slices(
     )
 }
 
-/// The constants of [`and`], as on 32-bit Arm: three salts with the pass code salted by each,
-/// then the parts of the code, with what a failure changes in them at 6, 9, 10, 12, 15 and 17.
-/// The table holds no pass code itself.
+/// The constants of [`and`], as on 32-bit Arm: three salts with the pass code salted by each and
+/// XORed with [`ENTRY`], then the parts of the code, part 0 XORed with [`EXIT`], with what a
+/// failure changes in them at 6, 9, 10, 12, 15 and 17. The table holds no pass code itself.
 static AND_CONSTANTS: [u32; 18] = [
     SALTS[0],
-    super::Verdict::PASS ^ SALTS[0],
+    super::Verdict::PASS ^ ENTRY ^ SALTS[0],
     SALTS[1],
-    super::Verdict::PASS ^ SALTS[1],
+    super::Verdict::PASS ^ ENTRY ^ SALTS[1],
     SALTS[2],
-    super::Verdict::PASS ^ SALTS[2],
+    super::Verdict::PASS ^ ENTRY ^ SALTS[2],
     super::FAILED[0],
-    super::PASSED[0],
+    super::PASSED[0] ^ EXIT,
     super::PASSED[2],
     super::FAILED[2],
     super::FAILED[1],
@@ -278,6 +294,15 @@ static AND_CONSTANTS: [u32; 18] = [
 
 /// The salts of the comparisons of [`and`], each with the code of each verdict once.
 const SALTS: [u32; 3] = [0x5f37_59df, 0x6b2c_e14d, 0x2d93_b6e5];
+
+/// What [`and`] XORs both codes with first, so that no register holds a code as it came (0.2.7, as
+/// on 32-bit Arm, whose constant it is).
+const ENTRY: u32 = 0x3d59_a24d;
+
+/// What [`eq_slices`] and [`and`] XOR their code with last, by `xor eax, imm32`, which reads eax
+/// alone. Part 0 holds it, so that their passing parts XOR to the pass code XORed with it, and the
+/// code of a failure stays the pass code XORed with what its failures change (0.2.7).
+const EXIT: u32 = 0xac27_35c6;
 
 /// The code of [`Verdict::and`](super::Verdict::and) of the codes `a` and `b` (module docs).
 #[inline(always)]
@@ -298,18 +323,31 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // turns `mov r8d, edi` around, into `mov edi, r8d`, which wrote what the caller left
             // in r8 over a and made no copy: with the pass code there, a failed a passed both of
             // its parts (one fault each for a and for b, in 0.2.4).
+            // Since 0.2.7 each copy is XORed with ENTRY by an instruction of its own after its
+            // move, and the registers of the codes last, so that no register holds a code as it
+            // came and no comparison takes a pass code that the caller left for a pass, and a fault
+            // on one move or XOR reaches one comparison (as on 32-bit Arm and RISC-V, whose docs
+            // give the pairs of faults behind it).
             "xor r8d, r8d",
             "xor r9d, r9d",
             "xor r10d, r10d",
             "xor r11d, r11d",
             "mov r8d, edi",
+            "xor r8d, {entry}",
             "mov r9d, esi",
+            "xor r9d, {entry}",
             "mov r10d, edi",
+            "xor r10d, {entry}",
             "mov r11d, esi",
-            // Part 0: a, from its register, with the first salt.
+            "xor r11d, {entry}",
+            "xor edi, {entry}",
+            "xor esi, {entry}",
+            // Part 0: a, from its register, with the first salt. The difference is a subtraction
+            // of the pass code, salted and XORed with ENTRY, so that the difference of a failed
+            // code is not the XOR of what its failures change in the parts (0.2.7).
             "mov edx, dword ptr [rcx]",
             "xor edx, edi",
-            "xor edx, dword ptr [rcx + 4]",
+            "sub edx, dword ptr [rcx + 4]",
             "neg edx",
             "sbb edx, edx",
             "and edx, dword ptr [rcx + 24]",
@@ -322,7 +360,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 2: b, from its register, with the second salt.
             "mov edx, dword ptr [rcx + 8]",
             "xor edx, esi",
-            "xor edx, dword ptr [rcx + 12]",
+            "sub edx, dword ptr [rcx + 12]",
             "neg edx",
             "sbb edx, edx",
             "and edx, dword ptr [rcx + 36]",
@@ -332,7 +370,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 1: a, from its first copy, with the second salt.
             "mov edx, dword ptr [rcx + 8]",
             "xor edx, r8d",
-            "xor edx, dword ptr [rcx + 12]",
+            "sub edx, dword ptr [rcx + 12]",
             "neg edx",
             "sbb edx, edx",
             "and edx, dword ptr [rcx + 40]",
@@ -342,7 +380,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 3: b, from its first copy, with the first salt.
             "mov edx, dword ptr [rcx]",
             "xor edx, r9d",
-            "xor edx, dword ptr [rcx + 4]",
+            "sub edx, dword ptr [rcx + 4]",
             "neg edx",
             "sbb edx, edx",
             "and edx, dword ptr [rcx + 48]",
@@ -352,7 +390,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 4: a, from its second copy, with the third salt.
             "mov edx, dword ptr [rcx + 16]",
             "xor edx, r10d",
-            "xor edx, dword ptr [rcx + 20]",
+            "sub edx, dword ptr [rcx + 20]",
             "neg edx",
             "sbb edx, edx",
             "and edx, dword ptr [rcx + 60]",
@@ -362,12 +400,14 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 5: b, from its second copy, with the third salt.
             "mov edx, dword ptr [rcx + 16]",
             "xor edx, r11d",
-            "xor edx, dword ptr [rcx + 20]",
+            "sub edx, dword ptr [rcx + 20]",
             "neg edx",
             "sbb edx, edx",
             "and edx, dword ptr [rcx + 68]",
             "xor edx, dword ptr [rcx + 64]",
             "xor eax, edx",
+            // The code XORed with EXIT last, as in the comparison.
+            "xor eax, {exit}",
             // The codes and their copies cleared (module docs).
             "xor edi, edi",
             "xor esi, esi",
@@ -376,6 +416,8 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "xor r10d, r10d",
             "xor r11d, r11d",
             failure = const !super::Verdict::PASS,
+            entry = const ENTRY,
+            exit = const EXIT,
             constants = sym AND_CONSTANTS,
             inout("rdi") a => _,
             inout("rsi") b => _,

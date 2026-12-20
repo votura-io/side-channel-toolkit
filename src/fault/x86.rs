@@ -20,6 +20,17 @@
 //! Functions whose code is all assembly, with no instruction of the compiler around it, need Rust
 //! 1.88 (naked functions). The callers' moves of the arguments onto the stack are outside, as the
 //! moves of the arguments into registers are on the other architectures.
+//!
+//! Since 0.2.7 the combination XORs both codes with a constant, ENTRY, where they lie on the stack,
+//! in the caller's argument slots, which the function owns, so that no word holds a code as it came
+//! and a load that a fault sends to a word where the caller left a pass code makes no comparison
+//! pass, and makes each difference by subtraction, and both functions XOR their code with another
+//! constant, EXIT, last, by `xor eax, imm32`, which reads eax alone: a pass code that two faults
+//! put into the code by an XOR, after making it zero or all ones, comes out XORed with EXIT. Part 0
+//! holds EXIT, so that the code of a failure stays the pass code XORed with what its failures
+//! change. These follow the pairs of faults that the simulation found on 32-bit Arm and RISC-V
+//! (`fault/arm.rs`), which it does not run here, so that pairs of faults are not measured on this
+//! architecture: the native campaign of `tests/fault_native.rs` injects single faults alone.
 
 /// The code of the comparison of `a_len` bytes at `a` with `b_len` bytes at `b`, as the Arm
 /// version computes it (`fault/arm.rs`): three checks, each with loads of its own of both pointers
@@ -164,12 +175,14 @@ pub(super) unsafe extern "C" fn eq_slices(
         "sar edx, 31",
         "and edx, {failed5}",
         "xor edx, {passed5}",
-        // The code: the six parts, into eax.
+        // The code: the six parts, into eax, then XORed with EXIT, which part 0 holds, by an
+        // instruction that reads eax alone, as on x86-64 (0.2.7).
         "xor eax, dword ptr [esp]",
         "xor eax, dword ptr [esp + 4]",
         "xor eax, dword ptr [esp + 8]",
         "xor eax, dword ptr [esp + 12]",
         "xor eax, edx",
+        "xor eax, {exit}",
         "jmp 9f",
         // Unequal lengths: zero, a failure, by an instruction that no flipped bit makes read a
         // register that the caller left. `mov eax, {failure}` was one bit from `cmp byte ptr
@@ -191,8 +204,9 @@ pub(super) unsafe extern "C" fn eq_slices(
         "pop ebp",
         "ret",
         failure = const !super::Verdict::PASS,
+        exit = const EXIT,
         failed0 = const super::FAILED[0],
-        passed0 = const super::PASSED[0],
+        passed0 = const super::PASSED[0] ^ EXIT,
         failed1 = const super::FAILED[1],
         passed1 = const super::PASSED[1],
         failed2 = const super::FAILED[2],
@@ -209,6 +223,12 @@ pub(super) unsafe extern "C" fn eq_slices(
 /// The salts of the comparisons of [`and`], each with the code of each verdict once.
 const SALTS: [u32; 3] = [0x5f37_59df, 0x6b2c_e14d, 0x2d93_b6e5];
 
+/// What [`and`] XORs both codes with first, where they lie on the stack, as on x86-64 (0.2.7).
+const ENTRY: u32 = 0x3d59_a24d;
+
+/// What [`eq_slices`] and [`and`] XOR their code with last, by `xor eax, imm32`, as on x86-64.
+const EXIT: u32 = 0xac27_35c6;
+
 /// The code of [`Verdict::and`](super::Verdict::and) of the codes `a` and `b`, at 4 and 8 on the
 /// stack, which differ in two bits: each code compared with the pass code three times, each time
 /// from a load of its own and salted, each comparison giving a part of the code, which builds up
@@ -222,10 +242,19 @@ pub(super) extern "C" fn and(a: u32, b: u32) -> u32 {
         // code, would make the parts after it read that.
         "xor ecx, ecx",
         "xor edx, edx",
+        // Since 0.2.7 both codes are XORed with ENTRY where they lie, the caller's argument
+        // slots, which the function owns, so that no word holds a code as it came: a load that
+        // a fault sends to another word, where the caller left a pass code, makes no comparison
+        // pass, as it would if the code were XORed with ENTRY after each load. A skipped XOR
+        // fails every comparison of that code. The differences are subtractions of the pass code,
+        // salted and XORed with ENTRY, as on 32-bit Arm, whose docs give the pairs of faults
+        // behind both.
+        "xor dword ptr [esp + 4], {entry}",
+        "xor dword ptr [esp + 8], {entry}",
         // Part 0: a, with the first salt, into eax.
         "mov edx, dword ptr [esp + 4]",
         "xor edx, {salt0}",
-        "xor edx, {salted0}",
+        "sub edx, {salted0}",
         "neg edx",
         "sbb edx, edx",
         "and edx, {failed0}",
@@ -234,7 +263,7 @@ pub(super) extern "C" fn and(a: u32, b: u32) -> u32 {
         // Part 2: b, with the second salt.
         "mov edx, dword ptr [esp + 8]",
         "xor edx, {salt1}",
-        "xor edx, {salted1}",
+        "sub edx, {salted1}",
         "neg edx",
         "sbb edx, edx",
         "and edx, {failed2}",
@@ -243,7 +272,7 @@ pub(super) extern "C" fn and(a: u32, b: u32) -> u32 {
         // Part 1: a, loaded again, with the second salt.
         "mov ecx, dword ptr [esp + 4]",
         "xor ecx, {salt1}",
-        "xor ecx, {salted1}",
+        "sub ecx, {salted1}",
         "neg ecx",
         "sbb ecx, ecx",
         "and ecx, {failed1}",
@@ -252,7 +281,7 @@ pub(super) extern "C" fn and(a: u32, b: u32) -> u32 {
         // Part 3: b, loaded again, with the first salt.
         "mov ecx, dword ptr [esp + 8]",
         "xor ecx, {salt0}",
-        "xor ecx, {salted0}",
+        "sub ecx, {salted0}",
         "neg ecx",
         "sbb ecx, ecx",
         "and ecx, {failed3}",
@@ -261,7 +290,7 @@ pub(super) extern "C" fn and(a: u32, b: u32) -> u32 {
         // Part 4: a, loaded a third time, with the third salt.
         "mov edx, dword ptr [esp + 4]",
         "xor edx, {salt2}",
-        "xor edx, {salted2}",
+        "sub edx, {salted2}",
         "neg edx",
         "sbb edx, edx",
         "and edx, {failed4}",
@@ -270,24 +299,28 @@ pub(super) extern "C" fn and(a: u32, b: u32) -> u32 {
         // Part 5: b, loaded a third time, with the third salt.
         "mov ecx, dword ptr [esp + 8]",
         "xor ecx, {salt2}",
-        "xor ecx, {salted2}",
+        "sub ecx, {salted2}",
         "neg ecx",
         "sbb ecx, ecx",
         "and ecx, {failed5}",
         "xor ecx, {passed5}",
         "xor eax, ecx",
+        // The code XORed with EXIT last, as in the comparison.
+        "xor eax, {exit}",
         "xor ecx, ecx",
         "xor edx, edx",
         "ret",
         failure = const !super::Verdict::PASS,
+        entry = const ENTRY,
+        exit = const EXIT,
         salt0 = const SALTS[0],
-        salted0 = const super::Verdict::PASS ^ SALTS[0],
+        salted0 = const super::Verdict::PASS ^ ENTRY ^ SALTS[0],
         salt1 = const SALTS[1],
-        salted1 = const super::Verdict::PASS ^ SALTS[1],
+        salted1 = const super::Verdict::PASS ^ ENTRY ^ SALTS[1],
         salt2 = const SALTS[2],
-        salted2 = const super::Verdict::PASS ^ SALTS[2],
+        salted2 = const super::Verdict::PASS ^ ENTRY ^ SALTS[2],
         failed0 = const super::FAILED[0],
-        passed0 = const super::PASSED[0],
+        passed0 = const super::PASSED[0] ^ EXIT,
         failed1 = const super::FAILED[1],
         passed1 = const super::PASSED[1],
         failed2 = const super::FAILED[2],

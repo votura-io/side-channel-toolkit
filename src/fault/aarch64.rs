@@ -38,6 +38,17 @@
 //! clear what they leave in registers. The blocks use only registers that a call may clobber, and
 //! none is x18, which Apple's platforms reserve, and only the comparison uses the stack, 80 bytes
 //! of its own.
+//!
+//! Since 0.2.7 the combination XORs each copy of a code, and then the register that the code came
+//! in, with a constant, ENTRY, so that no register holds a code as it came and no comparison takes
+//! a pass code that a caller left for a pass, and makes each difference by subtraction, and both
+//! functions XOR their code with another constant, EXIT, last, by `eor w0, w0, #imm`, which reads
+//! w0 alone, with both constants logical immediates of `eor`: a pass code that two faults put into
+//! the code by an XOR, after making it zero or all ones, comes out XORed with EXIT. Part 0 holds
+//! EXIT, so that the code of a failure stays the pass code XORed with what its failures change.
+//! These follow the pairs of faults that the simulation found on 32-bit Arm and RISC-V
+//! (`fault/arm.rs`), which it does not run here, so that pairs of faults are not measured on this
+//! architecture: the native campaign of `tests/fault_native.rs` injects single faults alone.
 
 /// The code of [`eq_slices`](super::eq_slices) of `a` and `b` (module docs).
 #[inline(always)]
@@ -184,7 +195,10 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "movz w12, #{p5l}",
             "movk w12, #{p5h}, lsl #16",
             "eor w13, w13, w12",
-            // The code: the six parts, into w0.
+            // The code: the six parts, into w0, then XORed with EXIT, which part 0 holds, by an
+            // instruction that reads w0 alone, so that a pass code that two faults put into the
+            // code by an XOR, after making it zero or all ones, comes out XORed with EXIT (0.2.7,
+            // as on RISC-V and x86-64).
             "ldr w0, [sp, #64]",
             "eor w0, w0, w11",
             "ldr w12, [sp, #68]",
@@ -194,6 +208,7 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "eor w0, w0, w12",
             "ldr w12, [sp, #76]",
             "eor w0, w0, w12",
+            "eor w0, w0, #{exit}",
             "b 9f",
             "8:",
             "movz w0, #{xl}",
@@ -215,8 +230,8 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "add sp, sp, #80",
             f0l = const super::FAILED[0] & 0xffff,
             f0h = const super::FAILED[0] >> 16,
-            p0l = const super::PASSED[0] & 0xffff,
-            p0h = const super::PASSED[0] >> 16,
+            p0l = const (super::PASSED[0] ^ EXIT) & 0xffff,
+            p0h = const (super::PASSED[0] ^ EXIT) >> 16,
             f1l = const super::FAILED[1] & 0xffff,
             f1h = const super::FAILED[1] >> 16,
             p1l = const super::PASSED[1] & 0xffff,
@@ -239,6 +254,7 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             p5h = const super::PASSED[5] >> 16,
             xl = const !super::Verdict::PASS & 0xffff,
             xh = const !super::Verdict::PASS >> 16,
+            exit = const EXIT,
             inout("x0") a.as_ptr() => code,
             inout("x1") a.len() => _,
             inout("x2") b.as_ptr() => _,
@@ -257,18 +273,19 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
     code as u32
 }
 
-/// The constants of [`and`]: three salts with the pass code salted by each, then the parts of the
-/// code, with what a failure changes in them, at the places of the table of the Arm version
-/// (`fault/arm.rs`). The table holds no pass code itself.
+/// The constants of [`and`]: three salts with the pass code salted by each and XORed with
+/// [`ENTRY`], then the parts of the code, part 0 XORed with [`EXIT`], with what a failure changes
+/// in them, at the places of the table of the x86-64 version (`fault/x86_64.rs`). The table holds
+/// no pass code itself.
 static AND_CONSTANTS: [u32; 18] = [
     SALTS[0],
-    super::Verdict::PASS ^ SALTS[0],
+    super::Verdict::PASS ^ ENTRY ^ SALTS[0],
     SALTS[1],
-    super::Verdict::PASS ^ SALTS[1],
+    super::Verdict::PASS ^ ENTRY ^ SALTS[1],
     SALTS[2],
-    super::Verdict::PASS ^ SALTS[2],
+    super::Verdict::PASS ^ ENTRY ^ SALTS[2],
     super::FAILED[0],
-    super::PASSED[0],
+    super::PASSED[0] ^ EXIT,
     super::PASSED[2],
     super::FAILED[2],
     super::FAILED[1],
@@ -284,6 +301,16 @@ static AND_CONSTANTS: [u32; 18] = [
 /// The salts of the comparisons of [`and`], each with the code of each verdict once.
 const SALTS: [u32; 3] = [0x5f37_59df, 0x6b2c_e14d, 0x2d93_b6e5];
 
+/// What [`and`] XORs both codes with first, so that no register holds a code as it came (0.2.7):
+/// a logical immediate of `eor`, which encodes repeated patterns alone, chosen as 32-bit Arm's and
+/// RISC-V's were, so that no comparison passes a code of a failure or what a fault makes of one.
+const ENTRY: u32 = 0x5555_5555;
+
+/// What [`eq_slices`] and [`and`] XOR their code with last, by `eor w0, w0, #imm`, which reads w0
+/// alone. Part 0 holds it, so that their passing parts XOR to the pass code XORed with it, and the
+/// code of a failure stays the pass code XORed with what its failures change (0.2.7).
+const EXIT: u32 = 0x0f0f_0f0f;
+
 /// The code of [`Verdict::and`](super::Verdict::and) of the codes `a` and `b` (module docs).
 #[inline(always)]
 pub(super) fn and(a: u32, b: u32) -> u32 {
@@ -295,16 +322,25 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // The copies: w10 and w14 a, w11 and w15 b, registers whose numbers differ from those
             // of w0 and w1 in two bits or more, so that no flipped bit of the destination of a
             // copy writes the first code over the second before its copies (`mov w9, w0` is one
-            // bit from `mov w1, w0`).
-            "mov w10, w0",
-            "mov w11, w1",
-            "mov w14, w0",
-            "mov w15, w1",
-            // Part 0: a, from its register, with the first salt, into w0.
+            // bit from `mov w1, w0`). Since 0.2.7 each copy is the code XORed with ENTRY, by an
+            // instruction of its own from the register that the code came in, and those registers
+            // are XORed with it last, so that no register holds a code as it came and no
+            // comparison takes a pass code that the caller left for a pass, and a fault on one
+            // reaches one comparison (as on 32-bit Arm and RISC-V, whose docs give the pairs of
+            // faults behind it).
+            "eor w10, w0, #{entry}",
+            "eor w11, w1, #{entry}",
+            "eor w14, w0, #{entry}",
+            "eor w15, w1, #{entry}",
+            "eor w0, w0, #{entry}",
+            "eor w1, w1, #{entry}",
+            // Part 0: a, from its register, with the first salt, into w0. The difference is a
+            // subtraction of the pass code, salted and XORed with ENTRY, so that the difference of
+            // a failed code is not the XOR of what its failures change in the parts (0.2.7).
             "ldr w12, [x2]",
             "eor w12, w12, w0",
             "ldr w13, [x2, #4]",
-            "eor w12, w12, w13",
+            "sub w12, w12, w13",
             "cmp w12, #0",
             "csetm w12, ne",
             "ldr w13, [x2, #24]",
@@ -317,7 +353,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "ldr w12, [x2, #8]",
             "eor w12, w12, w1",
             "ldr w13, [x2, #12]",
-            "eor w12, w12, w13",
+            "sub w12, w12, w13",
             "cmp w12, #0",
             "csetm w12, ne",
             "ldr w13, [x2, #36]",
@@ -330,7 +366,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "ldr w12, [x2, #8]",
             "eor w12, w12, w10",
             "ldr w13, [x2, #12]",
-            "eor w12, w12, w13",
+            "sub w12, w12, w13",
             "cmp w12, #0",
             "csetm w12, ne",
             "ldr w13, [x2, #40]",
@@ -343,7 +379,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "ldr w12, [x2]",
             "eor w12, w12, w11",
             "ldr w13, [x2, #4]",
-            "eor w12, w12, w13",
+            "sub w12, w12, w13",
             "cmp w12, #0",
             "csetm w12, ne",
             "ldr w13, [x2, #48]",
@@ -356,7 +392,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "ldr w12, [x2, #16]",
             "eor w12, w12, w14",
             "ldr w13, [x2, #20]",
-            "eor w12, w12, w13",
+            "sub w12, w12, w13",
             "cmp w12, #0",
             "csetm w12, ne",
             "ldr w13, [x2, #60]",
@@ -369,7 +405,7 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "ldr w12, [x2, #16]",
             "eor w12, w12, w15",
             "ldr w13, [x2, #20]",
-            "eor w12, w12, w13",
+            "sub w12, w12, w13",
             "cmp w12, #0",
             "csetm w12, ne",
             "ldr w13, [x2, #68]",
@@ -377,12 +413,16 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "ldr w13, [x2, #64]",
             "eor w12, w12, w13",
             "eor w0, w0, w12",
+            // The code XORed with EXIT last, as in the comparison.
+            "eor w0, w0, #{exit}",
             // The second code and the copies cleared, as on x86-64.
             "mov w1, #0",
             "mov w10, #0",
             "mov w11, #0",
             "mov w14, #0",
             "mov w15, #0",
+            entry = const ENTRY,
+            exit = const EXIT,
             inout("x0") a => code,
             inout("x1") b => _,
             in("x2") AND_CONSTANTS.as_ptr(),

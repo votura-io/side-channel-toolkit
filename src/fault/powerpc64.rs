@@ -20,6 +20,17 @@
 //! among them. A code arrives as a 32-bit value whose upper half the blocks may not rely on, so
 //! each difference with the pass code is shifted left by 32 before its test for zero. The constants
 //! are immediates, 16 bits at a time.
+//!
+//! Since 0.2.7 the combination XORs each copy of a code, and then the register that the code came
+//! in, with a constant, ENTRY, so that no register holds a code as it came and no comparison takes
+//! a pass code that a caller left for a pass, and makes each difference by subtraction, and both
+//! functions XOR their code with another constant, EXIT, last, by `xori` and `xoris`, which read r3
+//! alone: a pass code that two faults put into the code by an XOR, after making it zero or all
+//! ones, comes out XORed with EXIT. Part 0 holds EXIT, so that the code of a failure stays the pass
+//! code XORed with what its failures change. These follow the pairs of faults that the simulation
+//! found on 32-bit Arm and RISC-V (`fault/arm.rs`), which it does not run here, so that pairs of
+//! faults are not measured on this architecture: the native campaign of `tests/fault_native.rs`
+//! injects single faults alone.
 
 use super::{FAILED, PASSED, Verdict};
 
@@ -221,7 +232,8 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "and 12, 12, 11",
             "xoris 12, 12, {passed5_hi}",
             "xori 12, 12, {passed5_lo}",
-            // The code: the six parts, into r3.
+            // The code: the six parts, into r3, then XORed with EXIT, which part 0 holds, by
+            // `xori` and `xoris`, which read r3 alone, as on the other architectures (0.2.7).
             "lwz 3, 96(1)",
             "lwz 11, 100(1)",
             "xor 3, 3, 11",
@@ -231,6 +243,8 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "xor 3, 3, 11",
             "lwz 11, 108(1)",
             "xor 3, 3, 11",
+            "xori 3, 3, {exit_lo}",
+            "xoris 3, 3, {exit_hi}",
             "b 9f",
             "8:",
             "lis 3, {failure_hi}",
@@ -239,10 +253,12 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
             "addi 1, 1, 112",
             failure_hi = const hi(!Verdict::PASS),
             failure_lo = const lo(!Verdict::PASS),
+            exit_hi = const hi(EXIT),
+            exit_lo = const lo(EXIT),
             failed0_hi = const hi(FAILED[0]),
             failed0_lo = const lo(FAILED[0]),
-            passed0_hi = const hi(PASSED[0]),
-            passed0_lo = const lo(PASSED[0]),
+            passed0_hi = const hi(PASSED[0] ^ EXIT),
+            passed0_lo = const lo(PASSED[0] ^ EXIT),
             failed1_hi = const hi(FAILED[1]),
             failed1_lo = const lo(FAILED[1]),
             passed1_hi = const hi(PASSED[1]),
@@ -284,6 +300,16 @@ pub(super) fn eq_slices(a: &[u8], b: &[u8]) -> u32 {
 /// The salts of the comparisons of [`and`], each with the code of each verdict once.
 const SALTS: [u32; 3] = [0x5f37_59df, 0x6b2c_e14d, 0x2d93_b6e5];
 
+/// What [`and`] XORs both codes with first, so that no register holds a code as it came (0.2.7, as
+/// on 32-bit Arm, whose constant it is, checked also against a flipped bit of the opcode, which
+/// makes `xori` of `xoris` and the reverse, or an OR of either).
+const ENTRY: u32 = 0x3d59_a24d;
+
+/// What [`eq_slices`] and [`and`] XOR their code with last, by `xori` and `xoris`, which read r3
+/// alone. Part 0 holds it, so that their passing parts XOR to the pass code XORed with it, and the
+/// code of a failure stays the pass code XORed with what its failures change (0.2.7).
+const EXIT: u32 = 0xac27_35c6;
+
 /// The code of [`Verdict::and`](super::Verdict::and) of the codes `a` and `b`, which arrive in r3
 /// and r4 (module docs).
 #[inline(always)]
@@ -303,17 +329,32 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "li 8, 0",
             "li 9, 0",
             "li 6, 0",
-            "mr 10, 4",
-            "mr 5, 4",
-            "mr 8, 3",
-            "mr 9, 3",
-            "mr 6, 3",
+            // Since 0.2.7 each copy is the code XORed with ENTRY, by an `xori` of its own from the
+            // register that the code came in, and r4, the second code, is XORed with it last, so
+            // that no register holds a code as it came and no comparison takes a pass code that
+            // the caller left for a pass, and a fault on one reaches one comparison (as on 32-bit
+            // Arm and RISC-V, whose docs give the pairs of faults behind it).
+            "xori 10, 4, {entry_lo}",
+            "xoris 10, 10, {entry_hi}",
+            "xori 5, 4, {entry_lo}",
+            "xoris 5, 5, {entry_hi}",
+            "xori 8, 3, {entry_lo}",
+            "xoris 8, 8, {entry_hi}",
+            "xori 9, 3, {entry_lo}",
+            "xoris 9, 9, {entry_hi}",
+            "xori 6, 3, {entry_lo}",
+            "xoris 6, 6, {entry_hi}",
+            "xori 4, 4, {entry_lo}",
+            "xoris 4, 4, {entry_hi}",
             "li 3, 0",
-            // Part 0: a, from r8, with the first salt, into r3.
+            // Part 0: a, from r8, with the first salt, into r3. The difference is a subtraction of
+            // the pass code, salted and XORed with ENTRY, so that the difference of a failed code
+            // is not the XOR of what its failures change in the parts (0.2.7).
             "xori 11, 8, {salt0_lo}",
             "xoris 11, 11, {salt0_hi}",
-            "xori 11, 11, {salted0_lo}",
-            "xoris 11, 11, {salted0_hi}",
+            "lis 12, {salted0_hi}",
+            "ori 12, 12, {salted0_lo}",
+            "subf 11, 12, 11",
             "sldi 11, 11, 32",
             "neg 12, 11",
             "or 12, 12, 11",
@@ -330,8 +371,9 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 2: b, from r4, with the second salt.
             "xori 11, 4, {salt1_lo}",
             "xoris 11, 11, {salt1_hi}",
-            "xori 11, 11, {salted1_lo}",
-            "xoris 11, 11, {salted1_hi}",
+            "lis 12, {salted1_hi}",
+            "ori 12, 12, {salted1_lo}",
+            "subf 11, 12, 11",
             "sldi 11, 11, 32",
             "neg 12, 11",
             "or 12, 12, 11",
@@ -346,8 +388,9 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 1: a, from r9, with the second salt.
             "xori 11, 9, {salt1_lo}",
             "xoris 11, 11, {salt1_hi}",
-            "xori 11, 11, {salted1_lo}",
-            "xoris 11, 11, {salted1_hi}",
+            "lis 12, {salted1_hi}",
+            "ori 12, 12, {salted1_lo}",
+            "subf 11, 12, 11",
             "sldi 11, 11, 32",
             "neg 12, 11",
             "or 12, 12, 11",
@@ -362,8 +405,9 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 3: b, from r10, with the first salt.
             "xori 11, 10, {salt0_lo}",
             "xoris 11, 11, {salt0_hi}",
-            "xori 11, 11, {salted0_lo}",
-            "xoris 11, 11, {salted0_hi}",
+            "lis 12, {salted0_hi}",
+            "ori 12, 12, {salted0_lo}",
+            "subf 11, 12, 11",
             "sldi 11, 11, 32",
             "neg 12, 11",
             "or 12, 12, 11",
@@ -378,8 +422,9 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 4: a, from r6, with the third salt.
             "xori 11, 6, {salt2_lo}",
             "xoris 11, 11, {salt2_hi}",
-            "xori 11, 11, {salted2_lo}",
-            "xoris 11, 11, {salted2_hi}",
+            "lis 12, {salted2_hi}",
+            "ori 12, 12, {salted2_lo}",
+            "subf 11, 12, 11",
             "sldi 11, 11, 32",
             "neg 12, 11",
             "or 12, 12, 11",
@@ -394,8 +439,9 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             // Part 5: b, from r5, with the third salt.
             "xori 11, 5, {salt2_lo}",
             "xoris 11, 11, {salt2_hi}",
-            "xori 11, 11, {salted2_lo}",
-            "xoris 11, 11, {salted2_hi}",
+            "lis 12, {salted2_hi}",
+            "ori 12, 12, {salted2_lo}",
+            "subf 11, 12, 11",
             "sldi 11, 11, 32",
             "neg 12, 11",
             "or 12, 12, 11",
@@ -406,6 +452,9 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "xoris 12, 12, {passed5_hi}",
             "xori 12, 12, {passed5_lo}",
             "xor 3, 3, 12",
+            // The code XORed with EXIT last, as in the comparison.
+            "xori 3, 3, {exit_lo}",
+            "xoris 3, 3, {exit_hi}",
             // Neither code nor a copy left in a register.
             "li 4, 0",
             "li 5, 0",
@@ -417,20 +466,24 @@ pub(super) fn and(a: u32, b: u32) -> u32 {
             "li 12, 0",
             salt0_hi = const hi(SALTS[0]),
             salt0_lo = const lo(SALTS[0]),
-            salted0_hi = const hi(Verdict::PASS ^ SALTS[0]),
-            salted0_lo = const lo(Verdict::PASS ^ SALTS[0]),
+            salted0_hi = const hi(Verdict::PASS ^ ENTRY ^ SALTS[0]),
+            salted0_lo = const lo(Verdict::PASS ^ ENTRY ^ SALTS[0]),
             salt1_hi = const hi(SALTS[1]),
             salt1_lo = const lo(SALTS[1]),
-            salted1_hi = const hi(Verdict::PASS ^ SALTS[1]),
-            salted1_lo = const lo(Verdict::PASS ^ SALTS[1]),
+            salted1_hi = const hi(Verdict::PASS ^ ENTRY ^ SALTS[1]),
+            salted1_lo = const lo(Verdict::PASS ^ ENTRY ^ SALTS[1]),
             salt2_hi = const hi(SALTS[2]),
             salt2_lo = const lo(SALTS[2]),
-            salted2_hi = const hi(Verdict::PASS ^ SALTS[2]),
-            salted2_lo = const lo(Verdict::PASS ^ SALTS[2]),
+            salted2_hi = const hi(Verdict::PASS ^ ENTRY ^ SALTS[2]),
+            salted2_lo = const lo(Verdict::PASS ^ ENTRY ^ SALTS[2]),
+            entry_hi = const hi(ENTRY),
+            entry_lo = const lo(ENTRY),
+            exit_hi = const hi(EXIT),
+            exit_lo = const lo(EXIT),
             failed0_hi = const hi(FAILED[0]),
             failed0_lo = const lo(FAILED[0]),
-            passed0_hi = const hi(PASSED[0]),
-            passed0_lo = const lo(PASSED[0]),
+            passed0_hi = const hi(PASSED[0] ^ EXIT),
+            passed0_lo = const lo(PASSED[0] ^ EXIT),
             failed1_hi = const hi(FAILED[1]),
             failed1_lo = const lo(FAILED[1]),
             passed1_hi = const hi(PASSED[1]),

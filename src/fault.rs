@@ -33,18 +33,17 @@
 //! enough, act on the code itself where the code allows it, such as by mixing it into a key, or let
 //! [`release`] act on it. The comparison takes the time of the full length whatever the bytes, as
 //! [`ct::Mask::eq_slices`](crate::ct::Mask::eq_slices) does, and its operands are only as safe from
-//! faults as the code that computed them. And it is made for one fault in a run: against two, the
-//! third check of 0.2.6 leaves 21 of the 362,784,995 pairs of faults at two instructions of the
-//! comparison that make it pass in the simulation of the Cortex-M0, where the two checks of 0.2.5
-//! left about one in 10,000 and two skips were enough. Two faults that send the return back into
-//! the caller, or that make a load of the first loop a store over a string, still can
-//! (docs/testing.md).
+//! faults as the code that computed them. And it is made for one fault in a run: against two, no
+//! pair of faults at two instructions makes it pass in the simulation of the Cortex-M and RV32
+//! since 0.2.7, of 422,990,482 on each Cortex-M, where the two checks of 0.2.5 left about one in
+//! 10,000 and two skips were enough, but two faults at one instruction, three faults and pairs on
+//! the architectures that the simulation does not run are not measured (docs/testing.md).
 //!
 //! The simulation (`leakage`, `tests/leakage.rs`), on the Cortex-M0, M3, M4 and M33 and on RV32,
 //! plain and for the Hazard3, injects every single fault of its models into each function: skips of
 //! one to three instructions in a row, a flip of each bit of each register, load and store of each
 //! instruction, its results reset to zero and set to all ones, its condition taken the other way,
-//! and a flip of each bit of each instruction as it is fetched, 27,000 to 39,000 faults in a
+//! and a flip of each bit of each instruction as it is fetched, 29,000 to 39,000 faults in a
 //! comparison of unequal 16-byte strings. Since 0.2.5 every register that holds no argument starts
 //! each function with what a caller could leave there, the pass code of another verdict or the
 //! addresses and lengths of the strings, and the release runs with a third secret, whose first 8
@@ -906,6 +905,24 @@ mod tests {
             ^ part(5, second)
     }
 
+    /// What the combination returns for the code of its parts: the code itself, but in the
+    /// assembly of 32-bit Arm, which reverses the bytes of what the parts change in the pass code
+    /// (0.2.7, `arm::and`), so that a failure stays exactly as far from the pass code.
+    fn returned(code: u32) -> u32 {
+        if cfg!(all(
+            target_arch = "arm",
+            not(any(
+                miri,
+                side_channel_toolkit_msan,
+                side_channel_toolkit_portable
+            ))
+        )) {
+            Verdict::PASS ^ (code ^ Verdict::PASS).swap_bytes()
+        } else {
+            code
+        }
+    }
+
     /// In assembly or compiled, the combination of any two codes is the code of its parts, which
     /// is the pass code only for two passes.
     #[test]
@@ -914,8 +931,13 @@ mod tests {
             for &b in &codes() {
                 let code = Verdict(a).and(Verdict(b)).code();
                 let (first, second) = (a == Verdict::PASS, b == Verdict::PASS);
-                assert_eq!(code, combined(first, second), "{a:#010x} and {b:#010x}");
+                let parts = combined(first, second);
+                assert_eq!(code, returned(parts), "{a:#010x} and {b:#010x}");
                 assert_eq!(code == Verdict::PASS, first && second);
+                assert_eq!(
+                    (code ^ Verdict::PASS).count_ones(),
+                    (parts ^ Verdict::PASS).count_ones()
+                );
             }
         }
     }

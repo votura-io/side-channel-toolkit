@@ -1233,10 +1233,17 @@ fn report_pairs(what: &str, tallies: &PairTallies, seconds: f64) {
 /// Measured, not asserted: the countermeasures of `fault` are made to hold against one fault in a
 /// run (the tests above), and these numbers are what a second one does (since 0.2.6, the threat
 /// model gives them). The models and the poison are those of the tests of single faults, the
-/// poison unrotated, and the faults lie in the function itself.
+/// poison unrotated, and the faults lie in the function itself. `SIDE_CHANNEL_TOOLKIT_PAIRS_OF`
+/// set to `eq_slices` or `and` measures one of the two functions alone.
 #[test]
 #[ignore = "needs the program of embedded/leakage, see the top of this file"]
 fn pairs_of_faults_in_the_comparison_and_the_combination_of_verdicts() {
+    let of = std::env::var("SIDE_CHANNEL_TOOLKIT_PAIRS_OF").ok();
+    assert!(
+        matches!(of.as_deref(), None | Some("eq_slices" | "and")),
+        "SIDE_CHANNEL_TOOLKIT_PAIRS_OF: eq_slices or and"
+    );
+    let measures = |function: &str| of.as_deref().is_none_or(|of| of == function);
     let mut p = program();
     let inside = range_of(&p, eq_symbol(&p));
     let a = [0x5au8; 16];
@@ -1253,7 +1260,7 @@ fn pairs_of_faults_in_the_comparison_and_the_combination_of_verdicts() {
             ],
         ),
     ];
-    for (case, probe, args) in &cases {
+    for (case, probe, args) in cases.iter().filter(|_| measures("eq_slices")) {
         let strings = placed(args);
         p.set_poison(
             inside.start,
@@ -1286,6 +1293,9 @@ fn pairs_of_faults_in_the_comparison_and_the_combination_of_verdicts() {
             start.elapsed().as_secs_f64(),
         );
         assert!(tallies.values().any(|t| t.pairs > 0));
+    }
+    if !measures("and") {
+        return;
     }
     let strings = |first: bool, second: bool| {
         let mut s = vec![0x3cu8; 64];
