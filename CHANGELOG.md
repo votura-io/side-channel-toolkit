@@ -4,6 +4,91 @@ All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API. Dates are those
 of the maintainer's local time zone.
 
+## [0.2.7] - 2026-12-21
+
+The comparison and the combination of 32-bit Arm and RISC-V close what pairs of faults still found
+in the simulation of 0.2.6, and those of the other architectures follow them by analogy: the
+combination holds no code as it came, compares by subtraction and changes the code last by a step
+that reads no other register, on 32-bit Arm it saves no register and stores no return address, and
+the comparison of 32-bit Arm checks what it leaves for its caller before it returns. No pair of
+faults at two instructions makes either pass on the Cortex-M or RV32 now, where 0.2.6 left 21 of
+362,784,995 in the comparison and 38 and 18 of 17,675,253 in the combination on the Cortex-M0, and
+10 of 751,960,956 and 67 and 8 of 35,093,176 on RV32. `asmcheck` reads the declassification of
+`ctgrind` in a library of MSVC and in libraries stripped of their symbols, follows the calls of a
+stripped ELF or Mach-O file into its own functions, and reads A32's `udf`.
+
+### Changed
+
+- `Verdict::and` XORs both codes with a constant first, on every architecture with assembly, so that
+  no register and no word of the stack holds a code as it came and no comparison takes a pass code
+  that a caller left for a pass, and makes each difference by subtraction, so that the difference of
+  a failed code is no XOR of what failures change in the parts. It changes the code last by an
+  instruction that reads no other register, so that a pass code that comes into a code made zero or
+  all ones by an XOR comes out changed: on RISC-V it XORs it with a constant, by `xori`, on x86-64
+  and 32-bit x86 by `xor eax, imm32`, on AArch64 by `eor w0, w0, #imm`, on PowerPC 64 by `xori` and
+  `xoris` and on s390x by `xilf`, and on 32-bit Arm, where an XOR with a constant needs a register,
+  which a flipped bit makes one that the caller left, it reverses its bytes, by `rev r0, r0`. Part 0
+  holds the constant or the reverse. So on 32-bit Arm the code of a failure is now the pass code
+  XORed with what its failures change with its bytes reversed, as many bits from the pass code as
+  before, where the other architectures return the pass code XORed with what they change. Each
+  comparison of a code takes a copy made by an XOR of its own from the register that the code came
+  in, so that a fault on one reaches one comparison (32-bit x86, which compares each code from its
+  argument slot three times, XORs the slots in place), and on 32-bit Arm it uses r0 to r3 alone and
+  calls nothing, so that it saves no register of the caller and pops nothing. The simulation runs
+  32-bit Arm and RISC-V alone, so the other architectures follow by analogy, with the native
+  campaign's single faults as their check. What the pairs of faults found in 0.2.6, on the Cortex-M
+  and RV32: what was built made zero and a register of a later XOR turned into one that held a pass
+  code (26 of the 56 pairs on the Cortex-M, most on RV32), a `push` that saved a register more and a
+  `pop` that loaded it into r0 (24 on the Cortex-M), a skipped mask with its AND turned into an XOR,
+  and on RV32 the difference of a failed code moved into a part of the other, both of which
+  cancelled the failures of a verdict, and two skips that left the caller's pass code in the copies
+  of the first code.
+- `eq_slices` on 32-bit Arm leaves in r1 to r3, before its return, three values that are no length
+  or address that a caller would pass, each checked against a bound, keeps the return address in r12
+  as well and compares it with the one that its prologue stored, and traps on a failed check, with
+  no branch of its end taken when nothing failed: a flipped bit of the return address, where the
+  prologue stored it or where the `pop` loads it, sent the return back into the caller, before its
+  call, and a second fault in its moves into r1 to r3, or in the `movs r0, #0` of unequal lengths,
+  made that call again with two empty strings or with one string twice (16 of the 21 pairs that
+  passed it on the Cortex-M0). Before release a check of equality was one flipped bit from a
+  subtraction that zeroed its register and passed it, and a branch over a trap, taken when a check
+  held, one flipped bit from a jump back into the loops. Its loops load the bytes of the two strings
+  into registers that hold two different values that no byte is, so that two loads that faults turn
+  into stores write two different bytes, and its first loop writes them again at the end of each
+  pass, so that a skip leaves no byte of the pass before there. On 32-bit Arm its code is
+  complemented last, by `mvns r0, r0`, which reads r0 alone and suffices here, since its later XORs
+  read its own registers and not those that the caller left, and on the other architectures it is
+  XORed with a constant, as the combination's. The spare words of its pool hold zero, where they
+  held the complement of the pass code, which the complement would make the pass code after an XOR
+  that a flipped bit makes a load. On RV32 it zeroes the words of its frame that a flipped bit 15
+  makes a compressed store of zero load into the pointer of `b` twice. The pairs that pass it fell
+  from 21 of 362,784,995 on the Cortex-M0, 5 on the M3, M4 and M33 and 10 of 751,960,956 on RV32 to
+  none of 422,990,482 and of 758,607,618, and those of unequal lengths from 16 on the Cortex-M0 and
+  8 on RV32 to none.
+- `ctgrind::asmcheck_mark`, which the hooks call in a build with
+  `--cfg side_channel_toolkit_asmcheck`, is exported on Windows and Apple's systems, as
+  `side_channel_toolkit_asmcheck_mark_` and the major and minor version, and `asmcheck` knows it by
+  that name: a library of MSVC, which names only its exports, and one stripped of its local symbols
+  name it too, where up to 0.2.6 a declassified value stayed secret. An ELF library would call an
+  exported function through its global offset table, so there the mark keeps the crate's own symbol,
+  which a strip removes. The checker reads the mark's flag, a `bool`, in the low byte of its
+  register, as both calling conventions of x86-64 pass it: on Windows LLVM wrote `mov r8b, 1` over
+  the third argument, and the mark, which looked at the whole register, made the declassified bytes
+  secret (found in a library of MinGW, before release). CI checks the declassification on Windows
+  again.
+- `asmcheck` finds the functions of a Mach-O file in its load command `LC_FUNCTION_STARTS` and those
+  of an ELF file in its descriptions of frames (`.eh_frame`), which a strip of the symbols keeps,
+  and follows a call into code that nothing names, such as a naked function of a stripped ELF file,
+  to the next function that something does, as in a Windows image. Up to 0.2.6 the checker did not
+  follow the calls of a stripped file into its own functions, and missed what those leaked. Not on
+  32-bit Arm, whose stripped files keep no mark of A32 or Thumb. CI checks a stripped copy of the
+  probes on Linux and macOS.
+- `asmcheck` ends a path at a `udf` of 32-bit Arm, which traps, and decodes it in A32, where
+  yaxpeax-arm does not: a reachable `udf` was bytes that do not decode in A32, such as the trap that
+  each check of the epilogue of `fault::arm::eq_slices` skips, or LLVM's own trap, `0xe7ffdefe`
+  (found by CI's check of the probes library of A32, run before the push), and in Thumb the path
+  went on past it.
+
 ## [0.2.6] - 2026-12-20
 
 `asmcheck` reads the PE and COFF files of Windows, the vector extension of RISC-V, the calls of the

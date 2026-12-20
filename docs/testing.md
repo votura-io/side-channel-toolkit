@@ -26,16 +26,16 @@ pass.
   of the array must not be, on every target of both sets. The checker of 0.2.4 flagged that probe,
   since it took the stack above the array as written by the callee, and with the old rule for
   followed calls put back it fails again on AArch64, Cortex-M0 and RISC-V 64, as do the probes of
-  the masking modulo q on 32-bit Arm, which run there now. The probes of `ct` hold the drawings
-  of shuffled orders of 64 and 128, and a copy and a fill through the C library of a public
-  length, whose twins of a secret length must be found, through the stubs of Mach-O on macOS, the
-  global offset table on x86-64 Linux and the procedure linkage table on arm64 Linux. The checker
-  of 0.2.4 fails all four on macOS on both architectures, and the drawings of 64 and 128 as object
-  files on Cortex-M0 and Cortex-M4. Outside CI the drawing of 128 has no finding as an object file
-  on Cortex-M0, Cortex-M4, RV32 and RV64 either. Its decoding of RISC-V matched
-  llvm-objdump on 143 instructions of every kind it reads, and its tests run machine code that LLVM
-  assembled for each case: conditional execution in an `IT` block and in A32, the stack, loops,
-  table branches, and the vector unit.
+  the masking modulo q on 32-bit Arm, which run there now. The probes of `ct` hold the drawings of
+  shuffled orders of 64 and 128, and a copy and a fill through the C library of a public length,
+  whose twins of a secret length must be found, through the stubs of Mach-O on macOS, the global
+  offset table on x86-64 Linux and the procedure linkage table on arm64 Linux. The checker of 0.2.4
+  fails all four on macOS on both architectures, and the drawings of 64 and 128 as object files on
+  Cortex-M0 and Cortex-M4. Outside CI the drawing of 128 has no finding as an object file on
+  Cortex-M0, Cortex-M4, RV32 and RV64 either. Its decoding of RISC-V matched llvm-objdump on 143
+  instructions of every kind it reads, and its tests run machine code that LLVM assembled for each
+  case: conditional execution in an `IT` block and in A32, the stack, loops, table branches, and the
+  vector unit.
 
   Since 0.2.6 CI's cross job checks the probes of `ct` and `mask` as libraries of 32-bit Arm, A32
   and Thumb-2, and of RISC-V 64 Linux, linked by the GNU cross linkers, with both back ends
@@ -53,10 +53,15 @@ pass.
   target-cpu=spacemit-x60`), whose vector extension LLVM then uses, 19 and 24 times with the two
   back ends, the probes of `embedded/probes` for RISC-V 64 pass as well, three of which the checker
   of 0.2.5 failed. And with `--cfg side_channel_toolkit_asmcheck` a probe that branches on a
-  comparison that `ctgrind::declassify` revealed must have no finding, on Linux and macOS, which
-  the checker of 0.2.5 reports. The checker knows the mark by its name: the DLL of MSVC, which
-  names only its exports, gives it no name, and the probe has its finding there (CI, 19 December
-  2026), as it does in the library of macOS stripped of its local symbols (`strip -x`).
+  comparison that `ctgrind::declassify` revealed must have no finding, which the checker of 0.2.5
+  reports. The checker knows the mark by its name, which the DLL of MSVC, naming only its exports,
+  gave it no name in 0.2.6, where the probe had its finding (CI, 19 December 2026), as it did in the
+  library of macOS stripped of its local symbols (`strip -x`). Since 0.2.7 the mark is exported on
+  Windows and Apple's systems: the probe passes in the library of macOS stripped of its local
+  symbols, and CI checks it in the DLL of MSVC again. An ELF library stripped of its symbols (`strip
+  --strip-all`) still names no mark: the probe has its finding there (x86-64, 20 December 2026), and
+  nothing else. CI checks a stripped copy of the probes on Linux and macOS, all of which pass (since
+  0.2.7, x86-64 and AArch64 Linux and macOS checked by hand before).
 - **Microcontrollers.** A bare-metal test runs every primitive on every integer type against
   plain Rust under qemu-system on a Cortex-M0, M3, M4 and M33 and on RV32, with both back ends
   (`scripts/qemu-system-test.sh`). On RV32 it also counts the instructions each primitive retires
@@ -366,12 +371,12 @@ architectures run the gadgets in Rust, which no simulation checks.
   the interpreter does not run, apart: its outcome is not known.
 - **`eq_slices`.** On unequal 16-byte strings, differing in the first, the eighth or the last byte
   or in one byte of random strings, on 3 bytes differing in the last, and on 16 bytes against their
-  first 15: for each case of 16 bytes 26,967 faults inside the comparison on each Cortex-M, which
-  run the same code since 0.2.6, and 38,813 on RV32, plain and for the Hazard3, 52 of them a
-  condition taken the other way (0.2.6, with the third check, below). Since 0.2.5 every register
-  that holds no argument starts the comparison with the address or the length of one of the strings,
-  in turn, from another register in each case of 16 bytes and from each for 16 bytes against their
-  first 15 (`Program::set_poison`): what a caller may have left there, which a fault that makes the
+  first 15: for each case of 16 bytes 29,116 faults inside the comparison on each Cortex-M, which
+  run the same code since 0.2.6, and 38,984 on RV32, plain and for the Hazard3, 52 of them a
+  condition taken the other way (0.2.7, below). Since 0.2.5 every register that holds no argument
+  starts the comparison with the address or the length of one of the strings, in turn, from another
+  register in each case of 16 bytes and from each for 16 bytes against their first 15
+  (`Program::set_poison`): what a caller may have left there, which a fault that makes the
   comparison read such a register then finds, where the zeros of a fresh call hid it. Since 0.2.6
   the pass code of another verdict is one of those values, and the 128 words below the stack pointer
   hold them too, which a store that a fault turns into a load reads. With them the comparison of
@@ -398,14 +403,17 @@ architectures run the gadgets in Rust, which no simulation checks.
   its first instruction, `push {r0, r1, r2, r3}`, made them at once, and in A32 a flipped bit makes
   that a load of all four arguments from below the stack pointer (the native campaign, below). RV32
   stores them before anything else, into a frame that it zeroes first since 0.2.6. Each register
-  that a byte is loaded into holds all ones just before, and the checks compare whole registers, so
-  that a load turned into a store leaves its check a value that no byte equals. The second and third
-  checks take their copies from memory, so that an instruction of the first whose register a flipped
-  bit changes cannot reach them: on random strings the compiled code of the Hazard3 build wrote a
-  difference into a pointer of the second check that way. And what a failure changes in the part of
-  each check lies at places of the table of constants that differ in two bits or more, so that a
-  flipped bit in the offset of a load cannot make the change of one check cancel that of another,
-  which the first version of the assembly allowed.
+  that a byte is loaded into holds what no byte is just before, all ones, and on 32-bit Arm since
+  0.2.7 two values that differ, written before each pass of the first loop and again at its end (the
+  pairs, below), and the checks compare whole registers, so that a load turned into a store leaves
+  its check a value that no byte equals. On RV32 a flipped bit makes `lbu` no store but an
+  instruction that does not exist. The second and third checks take their copies from memory, so
+  that an instruction of the first whose register a flipped bit changes cannot reach them: on random
+  strings the compiled code of the Hazard3 build wrote a difference into a pointer of the second
+  check that way. And what a failure changes in the part of each check lies at places of the table
+  of constants that differ in two bits or more, so that a flipped bit in the offset of a load cannot
+  make the change of one check cancel that of another, which the first version of the assembly
+  allowed.
 
   The first hardened comparison, that of 0.1.8 to 0.1.11, withstood the skip of one instruction and
   the flip of a bit of a result, the two models of its campaign then, but 13 of these faults made it
@@ -418,8 +426,8 @@ architectures run the gadgets in Rust, which no simulation checks.
   code of each check wait in memory, written volatile before the next loop, so that no value of one
   check is in a register while another runs. A unit test checks that no XOR of some of the parts,
   with any checks failed, comes within 10 bits of the pass code, against a fault that drops a term.
-- **`Verdict::and`.** Two verdicts of comparisons of 16 bytes, one or both failed: 5,987 faults
-  inside on each Cortex-M and 8,411 on RV32, plain and for the Hazard3, none a condition since it
+- **`Verdict::and`.** Two verdicts of comparisons of 16 bytes, one or both failed: 6,429 faults
+  inside on each Cortex-M and 8,947 on RV32, plain and for the Hazard3, none a condition since it
   has none, with the pass code in every register that holds no argument since 0.2.5 and in the 128
   words below the stack pointer since 0.2.6. No fault of any model makes it pass. With the pass code
   below the stack pointer the combination of 0.2.5 passed under one flipped bit on RV32: bit 0 made
@@ -443,7 +451,9 @@ architectures run the gadgets in Rust, which no simulation checks.
   end. All comparisons of the first code read copies, and each register of a copy is zero before the
   copy: on RISC-V 64, PowerPC 64 and s390x, whose combinations are made the same way, a skip of both
   moves left what the caller had in those registers, and with the pass code there 2 or 3 skips made
-  a failed first verdict pass.
+  a failed first verdict pass. Since 0.2.7 the combination of 32-bit Arm and RISC-V XORs both codes
+  with a constant first, each copy by an XOR of its own, subtracts where it XORed, and changes the
+  code last, and on 32-bit Arm it calls nothing and saves no register (the pairs, below).
 - **`release`.** On a failed verdict, each fault runs with three secrets, two that differ in every
   bit and, since 0.2.5, one whose first 8 bytes are the address of the middle of the guard and whose
   last 8 are zero, and the outputs must be the same, and so must the 512 bytes after the output, a
@@ -513,10 +523,10 @@ architectures run the gadgets in Rust, which no simulation checks.
   combination, and two skips were enough: on the Cortex-M0, for one, the skip of the instruction at
   0x132c2 and then of the one at 0x132d0. The first fault took out one check, or one part of the
   code, and the second the other. So since 0.2.6 the comparison makes a third check, a third loop
-  over the strings with copies of its own, and the combination compares each code a third time,
-  from a copy of its own with a salt of its own: no pair of faults that each take out one check
-  takes out three. The pairs that make the function pass, of all of them, and of the pairs of two
-  skips in the comparison, with the two checks of 0.2.5:
+  over the strings with copies of its own, and the combination compares each code a third time, from
+  a copy of its own with a salt of its own: no pair of faults that each take out one check takes out
+  three. The pairs that make the function pass, of all of them, and of the pairs of two skips in the
+  comparison, with the two checks of 0.2.5:
 
   | | `eq_slices`, 16 bytes | two skips | 16 against 15 | `and`, first failed | second failed |
   |---|---|---|---|---|---|
@@ -579,7 +589,7 @@ architectures run the gadgets in Rust, which no simulation checks.
     odd one: with the code first, a skip of the store that zeroes 12(sp) and the load of what lay
     there before, a pass code, made the combination pass.
 
-  And as released:
+  And as 0.2.6 was released:
 
   | | `eq_slices`, 16 bytes | two skips | 16 against 15 | `and`, first failed | second failed |
   |---|---|---|---|---|---|
@@ -590,57 +600,148 @@ architectures run the gadgets in Rust, which no simulation checks.
   | RV32 | 10 of 751,960,956 | 0 of 1,732,590 | 8 of 5,587,142 | 67 of 35,093,176 | 8 of 35,093,176 |
   | Hazard3 | 10 of 751,960,956 | 0 of 1,732,590 | 8 of 5,587,142 | 67 of 35,093,176 | 8 of 35,093,176 |
 
-  Unequal strings pass now under one pair in about 17 million on the Cortex-M0, 73 million on
-  Thumb-2 and 75 million on RV32, and no pair of two skips makes them pass. On the Cortex-M0 the
-  comparison passes under the same 21 pairs as with the third check alone. 16 flip bit 3 of the
-  return address, where the prologue pushes it or the epilogue pops it, which sends the return 8
-  bytes back into the caller, before its call, and the second fault keeps the last instruction from
-  writing 3 into r3, which holds zero then: the caller's moves made again put that zero in both
-  lengths, and the call made again compares two empty strings, which pass. The other 5, and the 5 of
-  Thumb-2, fault the first loop at the byte where the strings differ, and make the load of that byte
-  of the second string a store of what its register holds, all ones when the first load is made a
-  store too, or the byte before when a fault keeps `mvns r7, r4` from writing all ones: the strings
-  become equal in memory, and every check reads them so. A store in a later loop changes the string
+  In 0.2.6 unequal strings passed under one pair in about 17 million on the Cortex-M0, 73 million on
+  Thumb-2 and 75 million on RV32, and no pair of two skips made them pass. On the Cortex-M0 the
+  comparison passed under the same 21 pairs as with the third check alone. 16 flipped bit 3 of the
+  return address, where the prologue pushed it or the epilogue popped it, which sent the return 8
+  bytes back into the caller, before its call, and the second fault kept the last instruction from
+  writing 3 into r3, which held zero then: the caller's moves made again put that zero in both
+  lengths, and the call made again compared two empty strings, which pass. The other 5, and the 5 of
+  Thumb-2, faulted the first loop at the byte where the strings differ, and made the load of that
+  byte of the second string a store of what its register held, all ones when the first load was made
+  a store too, or the byte before when a fault kept `mvns r7, r4` from writing all ones: the strings
+  became equal in memory, and every check read them so. A store in a later loop changes the string
   too late, after the first loop saw the difference. The 16 pairs of unequal lengths on the
-  Cortex-M0 flip bit 4 of the return address, which sends the return 16 bytes back, into the call of
-  the probe before it in memory, and a fault in the failure's `movs r0, #0` or in the epilogue's
-  moves into r2 and r3 makes both pointers equal or both lengths zero there. On RV32, plain and for
-  the Hazard3, the 10 pairs of the comparison keep a store that zeroes a word of the frame, 32(sp),
-  from writing it, and flip bit 15 of a later one, `sw zero, 44(sp)`, which makes it
-  `c.lwsp a2, 32(sp)`, a load of the second pointer from that word, which holds the first pointer,
-  as the test fills the words below the stack pointer: all three checks compare the first string
-  with itself. The 8 of unequal lengths fault the end, which XORs the parts of the failure, or the
-  branch to it, and 5 of them make the end take what the caller left in a register, directly or
+  Cortex-M0 flipped bit 4 of the return address, which sent the return 16 bytes back, into the call
+  of the probe before it in memory, and a fault in the failure's `movs r0, #0` or in the epilogue's
+  moves into r2 and r3 made both pointers equal or both lengths zero there. On RV32, plain and for
+  the Hazard3, the 10 pairs of the comparison kept a store that zeroed a word of the frame, 32(sp),
+  from writing it, and flipped bit 15 of a later one, `sw zero, 44(sp)`, which made it
+  `c.lwsp a2, 32(sp)`, a load of the second pointer from that word, which held the first pointer, as
+  the test fills the words below the stack pointer: all three checks compared the first string with
+  itself. The 8 of unequal lengths faulted the end, which XORed the parts of the failure, or the
+  branch to it, and 5 of them made the end take what the caller left in a register, directly or
   through a word of the frame, in place of the code built so far.
 
-  In the combination 38 and 18 pairs pass on every Cortex-M, one in about 470,000 and 980,000. Of
-  the 38 with the first verdict failed, 17 change the registers of a push of the prologue, so that
-  it saves one word more, and flip bit 0 of the epilogue's `pop {r4, r5, r7, pc}`, which then loads
-  r0 as well, with the second code, a copy of it, or what the caller left in a register. 15 make the
-  code built so far zero, by a fault of an instruction that writes r0 or of the load of the last
-  part's constant, which a flipped bit 14 makes `lsrs r0, r3, #16`, and make the last XOR take a
-  register that holds a pass code: r5, which holds the copy of the second code that the last part
-  compared, or what the caller left in r2, r6, r7, r11 or r12. And 6 skip the making of a mask and
-  flip bit 6 of the AND with its constant, which makes it an XOR, so that the part takes the
-  difference of the failed code with the pass code XORed with its own change, which cancels the
-  other two failures of that verdict. Of the 18 with the second verdict failed, 7 are of a push and
-  a pop, one of them through a load that a flipped bit 13 makes `pop {r0, r1, pc}`, and 11 make the
-  code zero, or cancel it with itself, and take what the caller left in a register.
+  In the combination 38 and 18 pairs passed on every Cortex-M, one in about 470,000 and 980,000. Of
+  the 38 with the first verdict failed, 17 changed the registers of a push of the prologue, so that
+  it saved one word more, and flipped bit 0 of the epilogue's `pop {r4, r5, r7, pc}`, which then
+  loaded r0 as well, with the second code, a copy of it, or what the caller left in a register. 15
+  made the code built so far zero, by a fault of an instruction that wrote r0 or of the load of the
+  last part's constant, which a flipped bit 14 made `lsrs r0, r3, #16`, and made the last XOR take a
+  register that held a pass code: r5, which held the copy of the second code that the last part
+  compared, or what the caller left in r2, r6, r7, r11 or r12. And 6 skipped the making of a mask
+  and flipped bit 6 of the AND with its constant, which made it an XOR, so that the part took the
+  difference of the failed code with the pass code XORed with its own change, which cancelled the
+  other two failures of that verdict. Of the 18 with the second verdict failed, 7 were of a push and
+  a pop, one of them through a load that a flipped bit 13 made `pop {r0, r1, pc}`, and 11 made the
+  code zero, or cancelled it with itself, and took what the caller left in a register.
 
-  On RV32, plain and for the Hazard3, 67 and 8 of 35,093,176 pairs pass, one in about 520,000 and
-  4.4 million, where the five changes before the last left 87 and 24. Of the 60 that the log shows
-  with the first verdict failed, 41 make the last part, or the code built so far, zero, and flip a
-  bit of a source of a later XOR, which then takes what the caller left in a register (s0, a3, a4,
-  s5, s6 or s10). 18 send the difference of the failed first code with the pass code, which a part
-  of that code computes, into another register, by a flipped bit of the destination of its XOR, and
+  On RV32, plain and for the Hazard3, 67 and 8 of 35,093,176 pairs passed, one in about 520,000 and
+  4.4 million, where the five changes before the last left 87 and 24. Of the 60 that the log showed
+  with the first verdict failed, 41 made the last part, or the code built so far, zero, and flipped
+  a bit of a source of a later XOR, which then took what the caller left in a register (s0, a3, a4,
+  s5, s6 or s10). 18 sent the difference of the failed first code with the pass code, which a part
+  of that code computed, into another register, by a flipped bit of the destination of its XOR, and
   read it into a part of the second code, by a flipped bit of a source of a later XOR: that
-  difference is what the failures of the first verdict change in the code, and the two cancel. And
-  one pair of two skips passes: it skips the zeroing of the three registers of the copies of the
-  first code and then the moves into them, so that all three comparisons of that code read what the
-  caller left there, a pass code. All 8 with the second verdict failed make the last part, or the
-  code built so far, zero, and take what the caller left in a register. The counts depend on the
+  difference is what the failures of the first verdict change in the code, and the two cancelled.
+  And one pair of two skips passed: it skipped the zeroing of the three registers of the copies of
+  the first code and then the moves into them, so that all three comparisons of that code read what
+  the caller left there, a pass code. All 8 with the second verdict failed made the last part, or
+  the code built so far, zero, and took what the caller left in a register. The counts depend on the
   code around a function too: the combination of 0.2.5 after the comparison of 0.2.6 passed under
   617 and 599 of 8,433,207 pairs on the Cortex-M0, where 0.2.5 itself had 1,177 and 1,055.
+
+  Seven changes followed in 0.2.7, on 32-bit Arm and RISC-V:
+
+  - In the combination no register and no word of the stack holds a code as it came. Each code is
+    XORed with a constant first, and each of its three copies is made by an XOR of its own from the
+    register that the code came in, that register last, so that a pass code that the caller left in
+    a register or a word is no copy that a comparison passes, and a fault on one XOR reaches one
+    comparison. XORed in place and copied from there, as in a first version, one flipped bit of that
+    XOR gave all three comparisons of a code another value, a single fault: of its source register
+    on RV32, and on A32, where Thumb's `eors r0, r2` is `eors r0, r0, r2`, of its first source (the
+    native campaign, below).
+  - Each comparison of the combination subtracts the pass code, salted and XORed with that constant,
+    from its salted copy, where it XORed them, so that the difference of a failed code is not the
+    XOR of what its failures change in the parts, for any code that a comparison fails with and any
+    salt, and a difference that faults move into a part of the other code, or into its own through
+    an AND made an XOR, cancels no failure.
+  - Both functions change the code last by an instruction that reads no other register, and part 0
+    holds what undoes it: on RISC-V an XOR with a constant, `xori`, and on 32-bit Arm a complement
+    in the comparison, `mvns r0, r0`, and a reverse of the bytes in the combination, `rev r0, r0`.
+    So a pass code that two faults put into the code by an XOR, after making what was built zero or
+    all ones, comes out changed. Two first versions of 0.2.7 ended otherwise on 32-bit Arm. One
+    XORed with a constant from a register: all 10 pairs that still made the combination pass on each
+    Cortex-M zeroed the code and flipped a bit of that XOR, which then read what the caller left in
+    r6 or r10, a pass code, and on each one pair of the comparison flipped bit 11 of the XOR before
+    it, which made it a load of a spare word of the pool, the complement of the pass code then, and
+    set the constant to all ones. The other complemented in the combination too: on the M0, M3 and
+    M4, 4 and 1 pairs set the code to all ones and made a later XOR read a pass code that the caller
+    left in r6, r7 or r10, or set a constant to all ones, which complemented a copy of the second
+    code, and flipped bit 3 of the complement, which then read that copy, and the complement made
+    each a pass. A function that saves no register reads registers one flipped bit from those of the
+    caller, r4 to r7 by bit 5, and the high ones by bit 10, which makes an XOR an `add`. A reverse
+    makes neither a pass code nor its complement the pass code, and as a permutation of the bits it
+    keeps a failure as far from the pass code. The comparison keeps the complement, since its later
+    XORs read its own registers by then. The spare words of its pool hold zero now.
+  - On 32-bit Arm the combination uses r0 to r3 alone and calls nothing, so that it saves no
+    register and pops nothing (24 of the 56 pairs of 0.2.6 were of a push and a pop). The comparison
+    needs r4 to r7 and keeps one `pop {r4, r5, r6, r7, pc}`, so that a pop that a flipped bit makes
+    load r0 as well loads pc from past the words it saved: a first version split the pops, so that
+    the return address could be checked between them, and two flipped bits, one that made a push
+    save the caller's r7 as well and one that made a pop load r0 as well, gave r0 what the caller
+    left in r7. Its prologue copies the return address into r12, and its epilogue compares the
+    stored one with that copy before the pop and traps on a difference (8 of the 21 pairs of the
+    Cortex-M0, which flipped bit 3 of it where the prologue stores it).
+  - The first loop of the comparison on 32-bit Arm loads the bytes of the two strings into registers
+    that hold two different values that no byte is, the complement of the OR of the differences and
+    the OR less 2, written before each pass and again at its end, so that two loads that faults turn
+    into stores write two different bytes, and a skip of one write leaves no byte of the pass before
+    (the other 5 pairs of the Cortex-M0 and the 5 of Thumb-2). With the writes before each pass
+    alone, one pair still passed on each Cortex-M: it skipped the write for the second string and
+    made its load a store of the byte before, which was the first string's byte where they differ.
+  - On RV32 the comparison zeroes the words 0 and 32 of its frame twice, three stores apart (its 10
+    pairs).
+  - The comparison on 32-bit Arm leaves in r1 to r3, before its `pop`, 0xd6, 0xb5 and 0xec, values
+    that are no length or address that a caller would pass, far from each other and from zero, and
+    checks that each lies above a bound of about half of it, which traps when it fails: the other 8
+    pairs of the Cortex-M0 flipped bit 3 or 4 of the return address where the `pop` loads it, after
+    any check, which sent the return back into the caller before its call, and a fault in the moves
+    into r1 to r3 or in the `movs r0, #0` of unequal lengths made the call again compare two empty
+    strings or a string with itself, and so did 8 of unequal lengths. No branch of the end is taken
+    when nothing failed, and each check branches to the traps after the `pop` when it fails, the
+    check of the return address last. Two first versions of 0.2.7 left pairs. Checks of equality,
+    `cmp r3, #0xd6` and a branch over a trap: one flipped bit 12 made it `subs r3, #0xd6`, which
+    zeroed r3 and passed the check, with the return address flipped where the `pop` loads it (one
+    pair of unequal lengths on the Cortex-M0, in a sample). And with checks of the bounds that
+    branched over a trap of their own when they held, a taken branch was one flipped bit 7 of its
+    offset, its sign, from a jump 256 bytes back into the loops of the comparison, which, with a
+    fault that changed the last part, made the comparison pass (22 pairs on the Cortex-M33, at the
+    branch of the check of the return address). The bound makes the check's one-bit neighbours
+    harmless: as `movs` it writes the bound, as `subs` the value less the bound, both far from zero,
+    and as a shift or a load it writes the register that the bound's low three bits name, one of r4
+    to r7, which the `pop` restores.
+
+  With them (`SIDE_CHANNEL_TOOLKIT_PAIRS=all`, 8 threads on the EPYC, rustc 1.100.0, 20 December
+  2026, RV32 and the Hazard3 in an earlier build whose RISC-V code is the same):
+
+  | | `eq_slices`, 16 bytes | two skips | 16 against 15 | `and`, first failed | second failed |
+  |---|---|---|---|---|---|
+  | Cortex-M0 | 0 of 422,990,482 | 0 of 1,511,190 | 0 of 1,813,163 | 0 of 20,442,247 | 0 of 20,442,247 |
+  | Cortex-M3 | 0 of 422,990,482 | 0 of 1,511,190 | 0 of 1,813,163 | 0 of 20,442,247 | 0 of 20,442,247 |
+  | Cortex-M4 | 0 of 422,990,482 | 0 of 1,511,190 | 0 of 1,813,163 | 0 of 20,442,247 | 0 of 20,442,247 |
+  | Cortex-M33 | 0 of 422,990,482 | 0 of 1,511,190 | 0 of 1,813,163 | 0 of 20,442,247 | 0 of 20,442,247 |
+  | RV32 | 0 of 758,607,618 | 0 of 1,749,384 | 0 of 6,173,735 | 0 of 39,727,052 | 0 of 39,727,052 |
+  | Hazard3 | 0 of 758,607,618 | 0 of 1,749,384 | 0 of 6,173,735 | 0 of 39,727,052 | 0 of 39,727,052 |
+
+  No pair of faults at two instructions makes the comparison or the combination pass on any of the
+  six now, where 0.2.6 left 21 and 5 of 362,784,995 in the comparison on the Cortex-M0 and on
+  Thumb-2 and 10 of 751,960,956 on RV32, 16 and 8 of unequal lengths on the Cortex-M0 and on RV32,
+  and 38 and 18 of 17,675,253 and 67 and 8 of 35,093,176 in the combination. That is of the pairs
+  measured: two faults at one instruction, three faults, and pairs on the other architectures, whose
+  countermeasures follow these by analogy and whose campaigns are native and of single faults, are
+  not measured.
 
   The numbers are of the simulation's models, not of a glitch on a chip, where two faults in one run
   take two glitches placed in time, and only a board can say how often those land. Delays of random
@@ -676,18 +777,25 @@ architectures run the gadgets in Rust, which no simulation checks.
   ubuntu-24.04-arm runners, and RISC-V 64, PowerPC 64, s390x and 32-bit Arm in 16 shards in the
   fault-vm workflow, on each change of the countermeasures and each Monday. The faults of each case,
   none of which makes the comparison or the combination pass, or the output of the release, what it
-  writes past it or whether a run crashes depend on the secret (0.2.6, rustc 1.100.1, QEMU 10.0.13,
-  19 December 2026):
+  writes past it or whether a run crashes depend on the secret (rustc 1.100.1, QEMU 10.0.13, the
+  code of 0.2.7, 20 December 2026: AArch64 in a virtual machine as well, RISC-V 64 in an earlier
+  build of the same code, x86-64 and 32-bit x86 in a container on the EPYC):
 
   | | `eq_slices`, 16 bytes | 3 bytes | 16 against 15 | `Verdict::and` | `release` |
   |---|---|---|---|---|---|
-  | x86-64 | 54,657 | 19,297 | 4,064 | 7,586 | 16,609 |
-  | AArch64 | 52,077 | 19,707 | 4,071 | 8,811 | 18,596 |
-  | x86 | 33,495 | 11,967 | 1,869 | 4,290 | 12,252 |
-  | RISC-V 64 | 56,433 | 20,826 | 4,610 | 12,633 | 18,906 |
-  | PowerPC 64 | 71,490 | 28,239 | 6,579 | 14,622 | 28,234 |
-  | s390x | 53,877 | 20,649 | 5,405 | 9,633 | 19,929 |
-  | 32-bit Arm (A32) | 37,675 | 14,041 | 2,110 | 7,733 | 48,525 |
+  | x86-64 | 54,772 | 19,412 | 4,064 | 8,471 | 16,609 |
+  | AArch64 | 52,182 | 19,812 | 4,071 | 9,126 | 18,596 |
+  | x86 | 33,578 | 12,050 | 1,869 | 4,647 | 12,252 |
+  | RISC-V 64 | 56,534 | 20,927 | 4,711 | 13,425 | 18,906 |
+  | PowerPC 64 | 71,762 | 28,511 | 6,579 | 16,662 | 28,234 |
+  | s390x | 53,942 | 20,714 | 5,405 | 10,466 | 19,929 |
+  | 32-bit Arm (A32) | 40,724 | 15,192 | 2,604 | 8,409 | 48,525 |
+
+  The combination runs more instructions than in 0.2.6, and so takes more faults, by its XORs with
+  ENTRY and its subtractions, on every architecture, and the comparison more too, by its XOR with
+  EXIT, and on 32-bit Arm, from 37,675 to 40,724, by the check of the return address, the second
+  writes of its loop's two values and the checks of r1 to r3 before its return (the pairs of
+  faults, above).
 
   In an earlier run of 0.2.6 one of the four machines of PowerPC 64 stopped with its kernel (`OS
   terminated`) partway through the comparison, for a cause not found, after its release and

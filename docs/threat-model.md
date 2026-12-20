@@ -238,17 +238,20 @@ No feature.
   faults in the caller's moves of the arguments, which can make both lengths zero or both pointers
   equal, are outside. A caller that checks the verdict again on the path that acts on a pass, acts
   on the code itself, or lets `release` act on it. Lengths are public.
-- **Does not protect.** Two faults in one run, in full: with the third check of 0.2.6 and the
-  changes that followed it, 21 of the 362,784,995 pairs of faults at two instructions of the
-  comparison still make unequal strings pass in the simulation of the Cortex-M0, by sending the
-  return back into the caller or by making a load of the first loop a store over a string, and 38
-  and 18 of 17,675,253 the combination, where the two checks of 0.2.5 left about one pair in 10,000
-  and two skips were enough ([testing.md](testing.md#fault-countermeasures-fault)). The caller's
-  branch on the verdict, which one fault can skip. Faults in the code that computed the operands or
-  the verdict. Floating-point instructions that a flipped bit makes in the simulation, whose
-  interpreters do not run them and count them apart. Other architectures, where the countermeasures
-  are compiled code that nothing checks. Real fault injection, which may do things that these models
-  do not, and only a board can say which.
+- **Does not protect.** Two faults in one run, in full: with the changes of 0.2.7 no pair of faults
+  at two instructions makes the comparison or the combination pass in the simulation, on any of the
+  six cores that it runs, where the two checks of 0.2.5 left about one pair in 10,000 and two skips
+  were enough, and 0.2.6 21 of 362,784,995 in the comparison on the Cortex-M0, but two faults at one
+  instruction and three faults are not measured
+  ([testing.md](testing.md#fault-countermeasures-fault)). Pairs on the architectures that the
+  simulation does not run, which nothing measures: x86-64, AArch64, 32-bit x86, PowerPC 64 and s390x
+  have the changes of 0.2.7 to the comparison and the combination by analogy, and RISC-V 64 those of
+  RV32, but their native campaigns inject single faults alone. The caller's branch on the verdict,
+  which one fault can skip. Faults in the code that computed the operands or the verdict.
+  Floating-point instructions that a flipped bit makes in the simulation, whose interpreters do not
+  run them and count them apart. Other architectures, where the countermeasures are compiled code
+  that nothing checks. Real fault injection, which may do things that these models do not, and only
+  a board can say which.
 
 - **Evidence.** Every single fault of every model at every instruction of a run of each function,
   on unequal strings of 16 and 3 bytes and on 16 bytes against their first 15 for `eq_slices`, on
@@ -310,19 +313,20 @@ Feature `asmcheck`, which needs `std`, for the module and the binary.
   checker now reads it right (CHANGELOG): the fix of yaxpeax-arm, its pull request 35, was still
   open on 18 December 2026, and 0.5.0 still its latest release.
 - **Does not protect.** Declassification outside a build with `--cfg side_channel_toolkit_asmcheck`,
-  where `ctgrind::declassify` leaves no mark, in a file that does not name the mark, such as a
-  library of MSVC, which names only its exports, or a stripped one, and of bytes away from the
-  stack: a branch on a value revealed on purpose is a finding there. Instructions whose time depends
-  on their operands other than division, and the microarchitecture. Calls through a procedure
-  linkage table into the file's own functions, and calls deeper than 16. The elements of a vector
-  register of RISC-V apart: a secret element makes its register secret. An index of unknown value
-  into the stack makes the whole stack secret, which gives false findings in loops that it cannot
-  bound. A loop in a loop of more passes than it keeps apart (4,096 states at a head by default,
-  more with `--states`) joins the passes of one of the two, by a choice that keeps the probes clean,
-  the drawing of a shuffled order of 128 among them, but may lose what another loop needed, a cause
-  of false findings too. Of the calls into other files of a library or an executable it knows
-  `memcpy`, `memmove`, `memset`, `bzero` and the probe of the stack of Windows only. A function
-  without findings is evidence about that build, not a proof about others.
+  where `ctgrind::declassify` leaves no mark, in an ELF file stripped of its symbols, which names no
+  mark (on Windows and Apple's systems the mark is exported since 0.2.7), and of bytes away from the
+  stack: a branch on a value revealed on purpose is a finding there. A stripped file of 32-bit Arm,
+  whose calls into its own functions are not followed. Instructions whose time depends on their
+  operands other than division, and the microarchitecture. Calls through a procedure linkage table
+  into the file's own functions, and calls deeper than 16. The elements of a vector register of
+  RISC-V apart: a secret element makes its register secret. An index of unknown value into the stack
+  makes the whole stack secret, which gives false findings in loops that it cannot bound. A loop in
+  a loop of more passes than it keeps apart (4,096 states at a head by default, more with
+  `--states`) joins the passes of one of the two, by a choice that keeps the probes clean, the
+  drawing of a shuffled order of 128 among them, but may lose what another loop needed, a cause of
+  false findings too. Of the calls into other files of a library or an executable it knows `memcpy`,
+  `memmove`, `memset`, `bzero` and the probe of the stack of Windows only. A function without
+  findings is evidence about that build, not a proof about others.
 - **Evidence.** Its tests on machine code that LLVM assembled for each case (`tests/asmcheck.rs`),
   the probes of `ct` and `mask` in CI with both back ends: as libraries on x86-64 and arm64 Linux,
   macOS and Windows and on 32-bit Arm and RISC-V 64 Linux, and as objects on eight embedded and
