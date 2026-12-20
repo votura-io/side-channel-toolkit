@@ -157,19 +157,25 @@ jobs:
       - run: cargo build --locked --release --features asmcheck --bin ct-asmcheck
       - run: cargo build --locked --release --example asmcheck_probes
       - run: target/release/ct-asmcheck "$PROBES" --clean ct_probe_ --leaky ct_leaky_
+      # The same library stripped of its symbols, whose functions the checker finds in the
+      # descriptions of frames of ELF and in LC_FUNCTION_STARTS of Mach-O (since 0.2.7). Not on
+      # Windows, whose library of MSVC names only its exports anyway.
+      - run: >-
+          cp "$PROBES" stripped-probes
+          && strip ${{ matrix.os == 'macos-latest' && '-x' || '--strip-all' }} stripped-probes
+          && target/release/ct-asmcheck stripped-probes --clean ct_probe_ --leaky ct_leaky_
+        if: matrix.os != 'windows-latest'
       - run: cargo build --locked --release --example asmcheck_probes
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_portable
       - run: target/release/ct-asmcheck "$PROBES" --clean ct_probe_ --leaky ct_leaky_
       # With the marks that `ctgrind::declassify` leaves for the checker, and a probe that branches
-      # on a declassified comparison, which must have no finding. Not on Windows: the checker knows
-      # the mark by its name, which a library of MSVC does not give, naming only its exports.
+      # on a declassified comparison, which must have no finding: on Windows too since 0.2.7, where
+      # the library of MSVC names the mark among its exports.
       - run: cargo build --locked --release --example asmcheck_probes
-        if: matrix.os != 'windows-latest'
         env:
           RUSTFLAGS: --cfg side_channel_toolkit_asmcheck
       - run: target/release/ct-asmcheck "$PROBES" --clean ct_probe_ --leaky ct_leaky_
-        if: matrix.os != 'windows-latest'
 
   timing:
     strategy:
